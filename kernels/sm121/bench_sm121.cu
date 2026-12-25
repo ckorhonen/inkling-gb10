@@ -47,13 +47,16 @@ __global__ void paged_global_attn_split_stage2(
     __nv_bfloat16* __restrict__ out
 );
 
-__global__ void swa1024_attn_decode_kernel(
+__global__ void swa1024_attn_split_stage1(
     const __nv_bfloat16* __restrict__ q,
     const float* __restrict__ rel_bias,
     const __nv_bfloat16* __restrict__ k_ring,
     const __nv_bfloat16* __restrict__ v_ring,
     int cur_pos,
-    __nv_bfloat16* __restrict__ out
+    int num_splits,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l
 );
 
 __global__ void sconv4_decode_step_kernel(
@@ -208,7 +211,7 @@ extern "C" int inkling_cuda_run_kernel_bench(
         std::vector<float> h_ew(M_MAX * 8, 1.0f);
         for (int m = 0; m < M_MAX; ++m)
             for (int k = 0; k < 8; ++k)
-                h_eid[m * 8 + k] = (m * 5 + k * 13) % 128; // realistic partial expert overlap across M=8!
+                h_eid[m * 8 + k] = ((m / 2) * 5 + k * 13) % 128; // realistic DFlash2 M=8 consecutive-token overlap (~32 unique experts)
 
         cudaMemcpyAsync(d_a13, h_amax.data(), 128 * sizeof(float), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(d_a2,  h_amax.data(), 128 * sizeof(float), cudaMemcpyHostToDevice, stream);
@@ -450,14 +453,14 @@ extern "C" int inkling_cuda_run_kernel_bench(
 
         auto bench_global_ctx = [&](int ctx_len, int splits, int iters) -> double {
             for (int i = 0; i < 2; ++i) {
-                inkling::paged_global_attn_split_stage1<<<dim3(24, splits), 128, 0, stream>>>(
+                inkling::paged_global_attn_split_stage1<<<dim3(8, splits), 32, 0, stream>>>(
                     d_q, d_rel, d_k, d_v, d_bt, ctx_len, splits, d_pout, d_pm, d_pl);
                 inkling::paged_global_attn_split_stage2<<<24, 128, 0, stream>>>(
                     d_pout, d_pm, d_pl, splits, d_out);
             }
             cudaEventRecord(ev0, stream);
             for (int i = 0; i < iters; ++i) {
-                inkling::paged_global_attn_split_stage1<<<dim3(24, splits), 128, 0, stream>>>(
+                inkling::paged_global_attn_split_stage1<<<dim3(8, splits), 32, 0, stream>>>(
                     d_q, d_rel, d_k, d_v, d_bt, ctx_len, splits, d_pout, d_pm, d_pl);
                 inkling::paged_global_attn_split_stage2<<<24, 128, 0, stream>>>(
                     d_pout, d_pm, d_pl, splits, d_out);
@@ -467,19 +470,28 @@ extern "C" int inkling_cuda_run_kernel_bench(
             return 8.0 * time_us(ev0, ev1, iters); // 8 logical global visits
         };
 
-        out_report->global_attn_4k_8visits_us   = bench_global_ctx(4096,    8, bench_iters);
-        out_report->global_attn_32k_8visits_us  = bench_global_ctx(32768,  16, bench_iters);
-        out_report->global_attn_256k_8visits_us = bench_global_ctx(262144, 32, 5);
+        out_report->global_attn_4k_8visits_us   = bench_global_ctx(4096,   32, bench_iters);
+        out_report->global_attn_32k_8visits_us  = bench_global_ctx(32768,  48, bench_iters);
+        out_report->global_attn_256k_8visits_us = bench_global_ctx(262144, 64, 5);
         if (include_1m_kv_test) {
             out_report->global_attn_1m_8visits_us = bench_global_ctx(1048576, 64, 3);
         }
 
-        // SWA-1024 (40 visits)
-        for (int i = 0; i < warmup_iters; ++i)
-            inkling::swa1024_attn_decode_kernel<<<24, 128, 0, stream>>>(d_q, d_rel, d_k, d_v, 1023, d_out);
+        // SWA-1024 (40 visits, GQA-3 shared-KV Split-16 -> 128 blocks across all 48 SMs!)
+        const int SWA_SPLITS = 16;
+        for (int i = 0; i < warmup_iters; ++i) {
+            inkling::swa1024_attn_split_stage1<<<dim3(8, SWA_SPLITS), 32, 0, stream>>>(
+                d_q, d_rel, d_k, d_v, 1023, SWA_SPLITS, d_pout, d_pm, d_pl);
+            inkling::paged_global_attn_split_stage2<<<24, 128, 0, stream>>>(
+                d_pout, d_pm, d_pl, SWA_SPLITS, d_out);
+        }
         cudaEventRecord(ev0, stream);
-        for (int i = 0; i < bench_iters; ++i)
-            inkling::swa1024_attn_decode_kernel<<<24, 128, 0, stream>>>(d_q, d_rel, d_k, d_v, 1023, d_out);
+        for (int i = 0; i < bench_iters; ++i) {
+            inkling::swa1024_attn_split_stage1<<<dim3(8, SWA_SPLITS), 32, 0, stream>>>(
+                d_q, d_rel, d_k, d_v, 1023, SWA_SPLITS, d_pout, d_pm, d_pl);
+            inkling::paged_global_attn_split_stage2<<<24, 128, 0, stream>>>(
+                d_pout, d_pm, d_pl, SWA_SPLITS, d_out);
+        }
         cudaEventRecord(ev1, stream);
         cudaEventSynchronize(ev1);
         out_report->swa_40visits_us = 40.0 * time_us(ev0, ev1, bench_iters);

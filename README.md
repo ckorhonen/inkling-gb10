@@ -28,6 +28,23 @@ Custom **Rust + NVIDIA Blackwell `sm_121a` CUDA/PTX** inference engine tailored 
    - **`#[cfg(kani)]` Bounded Model Checking Harnesses** (`crates/inkling-core/src/kani_proofs.rs`).
    - **Cross-Language Byte-for-Byte Marker Parity** verified against `~/Repos/inkling-posttrain/core/validate_markers.py`.
 
+## Measured GB10 (`sm_121a`) Kernel Roofline & Hill-Climb Results
+
+Measured directly on `spark-393b` (**NVIDIA GB10, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5X, 24 MiB L2, 273 GB/s theoretical SOL, 212 GB/s measured copy BW**) with CUDA 13.0 and real 18.19 GiB `Inkling-2-Mini` + 264-module `tyche-astro-v4.9` & `code-review-v1` `.ilora` bundles:
+
+| Kernel / Workload | Hill-Climb R1 (Baseline) | Hill-Climb R3 (Current) | Speedup / SOL |
+| :--- | ---: | ---: | :--- |
+| **NVFP4 MoE (`M=1`, 1 layer, top-8/128)** | 293.7 µs (122 GB/s) | **184.6 µs (194.1 GB/s)** | **1.59×** (93% copy BW, `max_err=0.0`) |
+| **NVFP4 MoE (`M=8` DFlash2 verify, 1 layer)** | 2,313.3 µs | **1,038.2 µs** *(zero-sync, CUDA-graph safe)* | **2.23×** |
+| **Dense BF16 QKV+Gate+Rel+Wo (`M=1` / `M=8`)** | 225.7 / 324.3 µs | **222.0–236.8 / 324.9 µs** | **227–242 GB/s** (`max_err=0.0`) |
+| **Global Paged Attn (8 visits): 4K / 32K** | 1,587 / 10,425 µs | **815 / 5,985 µs** | **1.95× / 1.74×** |
+| **Global Paged Attn (8 visits): 256K / 1M (32 GiB BF16 KV)** | 80.56 / 250.99 ms | **39.57 / 149.59 ms** | **2.04× / 1.68×** (`229.7 GB/s` at 1M!) |
+| **SWA-1024 (40 local visits)** | 6,311 µs | **1,392 µs** | **4.53×** (GQA-3 Split-16) |
+| **SConv4 (48 visits) / DepthMix (48 visits)** | 103.1 / 421.7 µs | **103.1 / 402.4 µs** | **SOL** |
+| **Multi-LoRA SGMV (ALL 264 modules, 48 visits)** | 4.15 ms (M=1) / 4.25 ms (M=8) | **4.16 ms (M=1) / 4.25 ms (M=8)** | **`base_leak=0.0`**, 0 ms switch |
+| **In-Place BF16 Delta Swap (ALL 264 modules)** | 35.39 ms | **35.32 ms** | **~3,400× faster** than SGLang merge+restart |
+| **Projected 48-Visit Step (`M=1` / `M=8` verify)** | 33.18 / 136.87 ms | **22.94 ms (43.6 tok/s) / 70.08 ms** | **1.45× / 1.95×** (`87%` of M=1 SOL!) |
+
 ## Quick Start
 
 ```bash
