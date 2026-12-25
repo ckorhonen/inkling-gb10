@@ -1,6 +1,8 @@
 //! CLI entrypoint for `inkling-gb10` (NVIDIA DGX Spark GB10 `sm_121a` Inkling-2-Mini Engine).
 
+mod runtime;
 mod scheduler;
+mod server;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -10,6 +12,7 @@ use inkling_core::smt_export::{all_theorems, export_all_theorems};
 use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
 use inkling_weights::lora_loader::IloraBundle;
 use inkling_weights::safetensors::SafeTensorsFile;
+use runtime::InklingEngineRuntime;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -82,6 +85,34 @@ enum Commands {
         include_1m_kv: bool,
         #[arg(long)]
         json_out: Option<PathBuf>,
+    },
+    /// Run real end-to-end 48-visit Inkling-2-Mini forward pass & dump logits for HF verification.
+    VerifyLogits {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long = "adapter", value_name = "ALIAS=PATH")]
+        adapters: Vec<String>,
+        #[arg(long, default_value = "Compute 17 * 23 and return only the integer.")]
+        prompt: String,
+        #[arg(long, default_value_t = 32)]
+        max_new_tokens: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Launch the OpenAI-compatible Multi-LoRA HTTP/SSE server on DGX Spark GB10.
+    Serve {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long = "adapter", value_name = "ALIAS=PATH")]
+        adapters: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8889)]
+        port: u16,
+        #[arg(long, default_value_t = 262_144)]
+        min_context: u64,
+        #[arg(long, default_value_t = 16)]
+        resident_loras: u32,
     },
 }
 
@@ -264,6 +295,137 @@ fn main() -> anyhow::Result<()> {
                 std::fs::write(&p, serde_json::to_string_pretty(&payload)?)?;
                 println!("Wrote kernel benchmark receipt -> {}", p.display());
             }
+        }
+        Commands::VerifyLogits {
+            model_dir,
+            adapters,
+            prompt,
+            max_new_tokens,
+            json_out,
+        } => {
+            let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+            req.min_global_kv_tokens = 262_144;
+            req.max_global_kv_tokens = Some(262_144);
+            let mut rt = InklingEngineRuntime::load(&model_dir, &req)?;
+            for spec in &adapters {
+                let (alias, path) = spec
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--adapter must be ALIAS=PATH, got {}", spec))?;
+                rt.load_ilora(alias, PathBuf::from(path).as_path())?;
+            }
+
+            let msgs = vec![ChatMessage {
+                role: "user".into(),
+                content: Some(serde_json::Value::String(prompt.clone())),
+                name: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                tool_calls: None,
+            }];
+            let rendered = render_chat_template(&msgs, None, Some(ReasoningEffort::None), true);
+            let enc = rt
+                .tokenizer
+                .encode(rendered.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("encode failed: {}", e))?;
+            let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+            println!("[VERIFY] Rendered prompt ({} tokens): {:?}", prompt_ids.len(), rendered);
+
+            let mut results = serde_json::Map::new();
+            let mut targets: Vec<(String, i32)> = vec![("base".to_string(), -1)];
+            for (alias, &slot) in &rt.adapter_slots {
+                targets.push((alias.clone(), slot));
+            }
+
+            for (name, slot) in targets {
+                let (next_tok, logits) = rt.eval_next_token_logits(&prompt_ids, slot)?;
+                let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+                indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top10: Vec<serde_json::Value> = indexed[..10]
+                    .iter()
+                    .map(|&(id, val)| {
+                        let piece = rt.tokenizer.decode(&[id as u32], false).unwrap_or_default();
+                        serde_json::json!({"id": id, "logit": val, "text": piece})
+                    })
+                    .collect();
+
+                let (gen_ids, ttft_ms, decode_tps) = rt.generate_greedy(&prompt_ids, max_new_tokens, slot)?;
+                let gen_text = rt.tokenizer.decode(&gen_ids, false).unwrap_or_default();
+
+                // Also measure 12ms in-place swap path if adapter slot >= 0
+                let mut inplace_swap_ms = 0.0f64;
+                let mut inplace_decode_tps = 0.0f64;
+                let mut inplace_top1 = next_tok;
+                if slot >= 0 {
+                    inplace_swap_ms = rt.swap_inplace(slot)?;
+                    let (sw_tok, _) = rt.eval_next_token_logits(&prompt_ids, slot)?;
+                    inplace_top1 = sw_tok;
+                    let (_, _, sw_tps) = rt.generate_greedy(&prompt_ids, max_new_tokens, slot)?;
+                    inplace_decode_tps = sw_tps;
+                    let _ = rt.swap_inplace(-1)?;
+                }
+
+                println!(
+                    "  [{}] top1={} ({:?}, logit={:.3}) | SGMV ttft={:.1}ms decode={:.2} tok/s | inplace_swap={:.2}ms inplace_tps={:.2} (top1_match={}) | gen={:?}",
+                    name,
+                    next_tok,
+                    rt.tokenizer.decode(&[next_tok], false).unwrap_or_default(),
+                    logits[next_tok as usize],
+                    ttft_ms,
+                    decode_tps,
+                    inplace_swap_ms,
+                    inplace_decode_tps,
+                    inplace_top1 == next_tok,
+                    gen_text
+                );
+
+                results.insert(
+                    name,
+                    serde_json::json!({
+                        "adapter_slot": slot,
+                        "top1_id": next_tok,
+                        "top10": top10,
+                        "sgmv_ttft_ms": ttft_ms,
+                        "sgmv_decode_tps": decode_tps,
+                        "inplace_swap_ms": inplace_swap_ms,
+                        "inplace_decode_tps": inplace_decode_tps,
+                        "inplace_top1_exact_match": inplace_top1 == next_tok,
+                        "generated_ids": gen_ids,
+                        "generated_text": gen_text,
+                    }),
+                );
+            }
+
+            if let Some(p) = json_out {
+                let payload = serde_json::json!({
+                    "prompt": prompt,
+                    "rendered": rendered,
+                    "prompt_ids": prompt_ids,
+                    "results": results,
+                });
+                std::fs::write(&p, serde_json::to_string_pretty(&payload)?)?;
+                println!("Wrote end-to-end logit verification receipt -> {}", p.display());
+            }
+        }
+        Commands::Serve {
+            model_dir,
+            adapters,
+            host,
+            port,
+            min_context,
+            resident_loras,
+        } => {
+            let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+            req.min_global_kv_tokens = min_context;
+            req.max_global_kv_tokens = Some(min_context);
+            req.max_resident_loras = resident_loras;
+            let mut rt = InklingEngineRuntime::load(&model_dir, &req)?;
+            for spec in &adapters {
+                let (alias, path) = spec
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--adapter must be ALIAS=PATH, got {}", spec))?;
+                rt.load_ilora(alias, PathBuf::from(path).as_path())?;
+            }
+            server::serve_http(rt, &host, port)?;
         }
     }
     Ok(())

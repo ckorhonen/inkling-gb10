@@ -358,14 +358,20 @@ extern "C" int inkling_cuda_run_kernel_bench(
         }
         out_report->max_abs_err_lora = base_leak;
 
+        __nv_bfloat16 *d_y_qkvg = nullptr;
+        cudaMalloc(&d_y_qkvg, 8 * 8192 * sizeof(__nv_bfloat16));
+        const void* h_ap4[8] = {d_a0, d_a1, d_a0, d_a1, d_a0, d_a1, d_a0, d_a1};
+        const void* h_bp4[8] = {d_b0, d_b1, d_b0, d_b1, d_b0, d_b1, d_b0, d_b1};
+        void **d_ap4 = nullptr, **d_bp4 = nullptr;
+        cudaMalloc(&d_ap4, 8 * sizeof(void*));
+        cudaMalloc(&d_bp4, 8 * sizeof(void*));
+        cudaMemcpyAsync(d_ap4, h_ap4, 8 * sizeof(void*), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(d_bp4, h_bp4, 8 * sizeof(void*), cudaMemcpyHostToDevice, stream);
+
         auto bench_sgmv_one_visit = [&](int M) -> double {
-            // 48 visits: 48 * (2x [3072,2304] + 2x [1024,2304] + 1x [2304,3072] at r=64)
-            //          + 24 active loop-gate visits * (4x [64,4608] + 8x [2304,64] at r=16)
+            // Hill-Climb R5: Fused 4-Way QKV+Gate + Wo (only 2 SGMV calls per visit instead of 5!)
             auto run_once = [&]() {
-                inkling_cuda_multi_lora_sgmv_bf16(d_x, d_y, d_ap, d_bp, d_sc, d_slots, M, 2304, 3072, 64, stream);
-                inkling_cuda_multi_lora_sgmv_bf16(d_x, d_y, d_ap, d_bp, d_sc, d_slots, M, 2304, 3072, 64, stream);
-                inkling_cuda_multi_lora_sgmv_bf16(d_x, d_y, d_ap, d_bp, d_sc, d_slots, M, 2304, 1024, 64, stream);
-                inkling_cuda_multi_lora_sgmv_bf16(d_x, d_y, d_ap, d_bp, d_sc, d_slots, M, 2304, 1024, 64, stream);
+                inkling_cuda_multi_lora_qkvg_fused_bf16(d_x, d_y_qkvg, d_ap4, d_bp4, d_sc, d_slots, M, 2, 64, stream);
                 inkling_cuda_multi_lora_sgmv_bf16(d_x, d_y, d_ap, d_bp, d_sc, d_slots, M, 3072, 2304, 64, stream);
             };
             for (int i = 0; i < warmup_iters; ++i) run_once();
@@ -394,6 +400,7 @@ extern "C" int inkling_cuda_run_kernel_bench(
 
         out_report->multi_lora_sgmv_m1_total_us = bench_sgmv_one_visit(1);
         out_report->multi_lora_sgmv_m8_total_us = bench_sgmv_one_visit(8);
+        cudaFree(d_y_qkvg); cudaFree(d_ap4); cudaFree(d_bp4);
 
         // Benchmark fast In-Place BF16 Delta Swap across ALL 264 modules (24 layers attn + 12 core layers ctrl)
         auto run_swap_full = [&]() {

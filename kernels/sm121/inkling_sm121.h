@@ -93,6 +93,19 @@ int inkling_cuda_nvfp4_moe_layer(
     void* cuda_stream
 );
 
+int inkling_cuda_mxfp8_moe_layer(
+    const void* x_bf16,            // [M, 2304]
+    const int32_t* expert_ids,     // [M, 8]
+    const float* expert_weights,   // [M, 8]
+    const uint8_t* w13_fp8,        // [128, 2304, 2304] F8_E4M3
+    const uint8_t* w13_scale_ue8m0,// [128, 2304, 72] U8 (block 32)
+    const uint8_t* w2_fp8,         // [128, 2304, 1152] F8_E4M3
+    const uint8_t* w2_scale_ue8m0, // [128, 2304, 36] U8 (block 32)
+    void* out_bf16,                // [M, 2304]
+    int M,
+    void* cuda_stream
+);
+
 int inkling_cuda_multi_lora_sgmv_bf16(
     const void* x_bf16,            // [M, in_features]
     void* y_bf16,                  // [M, out_features] (in-place accumulate)
@@ -107,6 +120,19 @@ int inkling_cuda_multi_lora_sgmv_bf16(
     void* cuda_stream
 );
 
+int inkling_cuda_multi_lora_qkvg_fused_bf16(
+    const void* x_bf16,               // [M, 2304]
+    void* y_qkvg_bf16,                // [M, 8192] (Q:3072 | K:1024 | V:1024 | Gate:3072)
+    const void* const* lora_a_ptrs_4x,// [4 * num_slots]
+    const void* const* lora_b_ptrs_4x,// [4 * num_slots]
+    const float* scales,              // [num_slots]
+    const int32_t* token_slots,       // [M]
+    int M,
+    int num_slots,
+    int rank,
+    void* cuda_stream
+);
+
 int inkling_cuda_inplace_delta_apply_bf16(
     void* w_base_bf16,             // [out_features, in_features]
     const void* lora_a_bf16,       // [rank, in_features]
@@ -117,6 +143,81 @@ int inkling_cuda_inplace_delta_apply_bf16(
     int rank,
     void* cuda_stream
 );
+
+// End-to-End 48-Visit Inkling-2-Mini GPU Runtime C ABI
+typedef struct {
+    const void* attn_norm;
+    const void* q_input_norm;
+    const void* k_input_norm;
+    const void* v_input_norm;
+    const void* mlp_norm;
+    const void* wq;
+    const void* wk;
+    const void* wv;
+    const void* wr;
+    const void* gate_attn;
+    const void* wo;
+    const void* attn_sink_proj;
+    const void* q_l2_clip;
+    const void* rel_l2_clip;
+    const void* rel_logits_proj;
+    const void* k_sconv;
+    const void* v_sconv;
+    const void* k_sconv_proj;
+    const void* v_sconv_proj;
+    const void* attn_sconv;
+    const void* mlp_sconv;
+    const void* ctrl_down[4];
+    const void* ctrl_forget[4];
+    const void* ctrl_gain[4];
+    const void* mlp_gate_w;
+    const void* mlp_gate_bias;
+    int is_mxfp8;
+    const void* w13_fp4;
+    const void* w13_scale;
+    const void* w13_amax;
+    float w13_outer_denom;
+    const void* w2_fp4;
+    const void* w2_scale;
+    const void* w2_amax;
+    float w2_outer_denom;
+} InklingLayerUpload;
+
+void* inkling_runtime_create(int max_global_pages, int max_lora_slots);
+int inkling_runtime_reset_kv(void* handle);
+int inkling_runtime_upload_root(
+    void* handle,
+    const void* embed, size_t embed_bytes,
+    const void* embed_norm,
+    const void* final_norm,
+    const void* unembed, size_t unembed_bytes,
+    const void* output_q,
+    const void* cross_pass_q,
+    const void* cross_pass_kv_q
+);
+int inkling_runtime_upload_attn_res_query(
+    void* handle, int is_mlp, int idx, const void* data, size_t nbytes
+);
+int inkling_runtime_upload_layer(
+    void* handle, int phys, int is_global, const InklingLayerUpload* up
+);
+int inkling_runtime_upload_lora_module(
+    void* handle, int slot, int is_ctrl, int phys_layer, int sub_idx,
+    int rank, float scale,
+    const void* a_bf16, size_t a_bytes,
+    const void* b_bf16, size_t b_bytes
+);
+int inkling_runtime_swap_inplace_adapter(void* handle, int target_slot);
+int inkling_runtime_forward_token(
+    void* handle,
+    int token_id,
+    int pos,
+    int adapter_slot,
+    int compute_logits,
+    int32_t* out_argmax_token,
+    float* out_logits_host
+);
+void inkling_runtime_destroy(void* handle);
 
 #ifdef __cplusplus
 }
