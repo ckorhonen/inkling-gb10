@@ -28,7 +28,40 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     chat_template_kwargs: Option<Value>,
+}
+
+/// Split raw Inkling-2-Mini decoded output into `(reasoning_content, clean_content)`,
+/// stripping `<|content_thinking|>`, `<|content_text|>`, `<|content_model_end_sampling|>`,
+/// and `<|end_message|>` markers per OpenAI/vLLM convention.
+fn split_inkling_output(raw: &str) -> (Option<String>, String) {
+    let trim_stops = |s: &str| -> String {
+        let mut out = s;
+        for stop in ["<|content_model_end_sampling|>", "<|end_message|>"] {
+            if let Some((head, _)) = out.split_once(stop) {
+                out = head;
+            }
+        }
+        out.trim().to_string()
+    };
+
+    if let Some((before_text, after_text)) = raw.rsplit_once("<|content_text|>") {
+        let thought_raw = before_text
+            .strip_prefix("<|content_thinking|>")
+            .unwrap_or(before_text)
+            .replace("<|content_thinking|>", "");
+        let thought = trim_stops(&thought_raw);
+        let content = trim_stops(after_text);
+        let reasoning = if thought.is_empty() { None } else { Some(thought) };
+        (reasoning, content)
+    } else {
+        let cleaned = raw
+            .replace("<|content_thinking|>", "")
+            .replace("<|content_text|>", "");
+        (None, trim_stops(&cleaned))
+    }
 }
 
 fn default_model() -> String {
@@ -129,10 +162,14 @@ fn handle_client(mut stream: TcpStream, rt: Arc<Mutex<InklingEngineRuntime>>) {
                 return;
             };
             let effort = req
-                .chat_template_kwargs
-                .as_ref()
-                .and_then(|v| v.get("reasoning_effort"))
-                .and_then(|v| v.as_str())
+                .reasoning_effort
+                .as_deref()
+                .or_else(|| {
+                    req.chat_template_kwargs
+                        .as_ref()
+                        .and_then(|v| v.get("reasoning_effort"))
+                        .and_then(|v| v.as_str())
+                })
                 .map(ReasoningEffort::from_str_level)
                 .unwrap_or(ReasoningEffort::None);
 
@@ -151,12 +188,25 @@ fn handle_client(mut stream: TcpStream, rt: Arc<Mutex<InklingEngineRuntime>>) {
                 return;
             };
             let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
-            let res = guard.generate_greedy(&prompt_ids, req.max_tokens, slot);
-            let Ok((gen_ids, ttft_ms, decode_tps)) = res else {
-                let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": res.unwrap_err().to_string()}));
-                return;
+            let (gen_ids, ttft_ms, decode_tps, mean_accept_len) = if guard.dflash_loaded {
+                match guard.generate_speculative_dflash2(&prompt_ids, req.max_tokens, slot, true) {
+                    Ok(spec) => (spec.generated_tokens, spec.ttft_ms, spec.decode_tps, Some(spec.mean_accept_len)),
+                    Err(e) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                        return;
+                    }
+                }
+            } else {
+                match guard.generate_greedy_graph(&prompt_ids, req.max_tokens, slot) {
+                    Ok((ids, ttft, tps)) => (ids, ttft, tps, None),
+                    Err(e) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                        return;
+                    }
+                }
             };
-            let text = guard.tokenizer.decode(&gen_ids, false).unwrap_or_default();
+            let raw_text = guard.tokenizer.decode(&gen_ids, false).unwrap_or_default();
+            let (reasoning_content, text) = split_inkling_output(&raw_text);
 
             if req.stream {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -165,13 +215,13 @@ fn handle_client(mut stream: TcpStream, rt: Arc<Mutex<InklingEngineRuntime>>) {
                     "id": "chatcmpl-inkling-gb10",
                     "object": "chat.completion.chunk",
                     "model": req.model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": text, "reasoning_content": reasoning_content}, "finish_reason": "stop"}],
                     "usage": {
                         "prompt_tokens": prompt_ids.len(),
                         "completion_tokens": gen_ids.len(),
                         "total_tokens": prompt_ids.len() + gen_ids.len()
                     },
-                    "inkling_metrics": {"ttft_ms": ttft_ms, "decode_tps": decode_tps, "adapter_slot": slot}
+                    "inkling_metrics": {"ttft_ms": ttft_ms, "decode_tps": decode_tps, "adapter_slot": slot, "mean_accept_len": mean_accept_len}
                 });
                 let _ = write!(stream, "data: {}\n\ndata: [DONE]\n\n", chunk);
                 let _ = stream.flush();
@@ -182,7 +232,7 @@ fn handle_client(mut stream: TcpStream, rt: Arc<Mutex<InklingEngineRuntime>>) {
                     "model": req.model,
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": text},
+                        "message": {"role": "assistant", "content": text, "reasoning_content": reasoning_content},
                         "finish_reason": "stop"
                     }],
                     "usage": {
@@ -190,7 +240,7 @@ fn handle_client(mut stream: TcpStream, rt: Arc<Mutex<InklingEngineRuntime>>) {
                         "completion_tokens": gen_ids.len(),
                         "total_tokens": prompt_ids.len() + gen_ids.len()
                     },
-                    "inkling_metrics": {"ttft_ms": ttft_ms, "decode_tps": decode_tps, "adapter_slot": slot}
+                    "inkling_metrics": {"ttft_ms": ttft_ms, "decode_tps": decode_tps, "adapter_slot": slot, "mean_accept_len": mean_accept_len}
                 });
                 let _ = send_json(&mut stream, "200 OK", &resp);
             }
@@ -211,4 +261,25 @@ pub fn serve_http(rt: InklingEngineRuntime, host: &str, port: u16) -> Result<()>
         handle_client(conn, rt_clone);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_inkling_output;
+
+    #[test]
+    fn splits_thinking_and_text_markers_cleanly() {
+        let raw = "<|content_thinking|>check null ptr<|content_text|>{\"verdict\":\"approve\",\"findings\":[]}<|content_model_end_sampling|>";
+        let (reasoning, content) = split_inkling_output(raw);
+        assert_eq!(reasoning.as_deref(), Some("check null ptr"));
+        assert_eq!(content, "{\"verdict\":\"approve\",\"findings\":[]}");
+    }
+
+    #[test]
+    fn strips_stop_markers_when_no_thinking_block() {
+        let raw = "42<|content_model_end_sampling|><|end_message|>";
+        let (reasoning, content) = split_inkling_output(raw);
+        assert_eq!(reasoning, None);
+        assert_eq!(content, "42");
+    }
 }

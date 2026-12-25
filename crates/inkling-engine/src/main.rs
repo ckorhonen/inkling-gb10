@@ -435,6 +435,11 @@ fn main() -> anyhow::Result<()> {
             req.max_global_kv_tokens = Some(min_context);
             req.max_resident_loras = resident_loras;
             let mut rt = InklingEngineRuntime::load(&model_dir, &req)?;
+            if model_dir.join("mtp.safetensors").exists() {
+                if let Err(e) = rt.load_dflash(&model_dir, None, 8192) {
+                    eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({}); falling back to M=1 CUDA Graph", e);
+                }
+            }
             for spec in &adapters {
                 let (alias, path) = spec
                     .split_once('=')
