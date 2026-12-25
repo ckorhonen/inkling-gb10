@@ -184,6 +184,7 @@ typedef struct {
 } InklingLayerUpload;
 
 void* inkling_runtime_create(int max_global_pages, int max_lora_slots);
+void* inkling_runtime_create_ex(int max_global_pages, int max_lora_slots, int use_pico12, int use_kv12s);
 int inkling_runtime_reset_kv(void* handle);
 int inkling_runtime_upload_root(
     void* handle,
@@ -251,6 +252,40 @@ typedef struct {
 } InklingDFlashUpload;
 
 int inkling_runtime_upload_dflash(void* handle, const InklingDFlashUpload* up, int ctx_cap);
+
+typedef struct {
+    const void* input_ln;
+    const void* post_attn_ln;
+    const void* q_proj;
+    const void* k_proj;
+    const void* v_proj;
+    const void* o_proj;
+    const void* q_norm;
+    const void* k_norm;
+    const void* attn_conv_base; // [2, 2, 2304] BF16
+    const void* attn_conv_proj; // [576, 2304] BF16
+    const void* mlp_conv_base;  // [2, 2, 2304] BF16
+    const void* mlp_conv_proj;  // [576, 2304] BF16
+    const void* gate_proj;      // [6912, 2304] BF16
+    const void* up_proj;        // [6912, 2304] BF16
+    const void* down_proj;      // [2304, 6912] BF16
+} InklingDFlash2V5LayerUpload;
+
+typedef struct {
+    const void* fc_weight;       // [2304, 9216] BF16
+    const void* hidden_norm;     // [2304] BF16
+    const void* final_norm;      // [2304] BF16
+    InklingDFlash2V5LayerUpload layers[5];
+    const void* sel_hidden_proj; // [256, 2304] BF16
+    const void* sel_pred_cb;     // [201024, 256] BF16
+    const void* sel_succ_cb;     // [201024, 256] BF16
+    float final_logit_softcap;   // 30.0
+    int mask_token_id;           // 200056
+    const int32_t* hot_vocab_ids;// optional [hot_vocab_n] (e.g. 65536)
+    int hot_vocab_n;             // 0 => fallback full 200,058 FP8
+} InklingDFlash2V5Upload;
+
+int inkling_runtime_upload_dflash2_v5(void* handle, const InklingDFlash2V5Upload* up, int ctx_cap);
 int inkling_runtime_forward_batch(
     void* handle,
     const int32_t* tokens_host, // [M], M in 1..=8
@@ -273,6 +308,14 @@ int inkling_runtime_draft_block8(
     int anchor_pos,
     int last_f_rnn_idx,
     int32_t* out_draft8_host    // [8]
+);
+int inkling_runtime_draft_block8_conf(
+    void* handle,
+    int anchor_tok,
+    int anchor_pos,
+    int last_f_rnn_idx,
+    int32_t* out_draft8_host,   // [8]
+    float* out_mean_margin_host // optional [1] mean top1-top2 margin (0.0 if v3)
 );
 void inkling_runtime_destroy(void* handle);
 

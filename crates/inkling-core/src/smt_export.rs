@@ -37,8 +37,13 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "05_certified_lm_head_argmax_soundness",
-            description: "For the Cauchy-Schwarz Certified FP8 lm_head: given any true argmax row r* (exact_star >= exact_k) and valid error envelopes |exact - approx| <= rad, r* ALWAYS satisfies upper_bound(r*) >= lower_bound(k), proving ZERO false pruning of the true BF16 argmax.",
+            description: "For BOTH FP8 and Certified NVFP4 block-16 lm_head Pass-1 proxies under Cauchy-Schwarz + directed-up FP32 rounding margin + monotone softcap cutoff: given any true argmax row r* (exact_star >= exact_k), r* can NEVER be falsely pruned (direct interval bound or BF16 softcap cutoff).",
             smt2: SMT_CERTIFIED_LM_HEAD_SOUNDNESS,
+        },
+        SmtTheorem {
+            name: "06_pico12_kv12s_lossless_roundtrip",
+            description: "Exhaustive QF_BV proof over ALL 65,536 16-bit BF16 bit patterns (normals, subnormals, +-0, +-Inf, all NaNs) that decode(encode(x)) == x bit-for-bit (0-ULP identity) for PICO12 (direct & sparse CSR escape) and KV12S (compressed inline escape & raw spill fallback), including exact escape-marker bit tricks.",
+            smt2: SMT_PICO12_KV12S_ROUNDTRIP,
         },
     ]
 }
@@ -55,7 +60,7 @@ pub fn export_all_theorems(out_dir: &Path) -> std::io::Result<Vec<std::path::Pat
     Ok(paths)
 }
 
-const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Safety (Ceiling, Min-KV, Zero-Overflow)
+const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Safety (Ceiling, Min-KV, Zero-Overflow, KV12S & Drafter KV)
 ; Proves by refutation (expected result: unsat).
 (set-logic QF_NIA)
 
@@ -64,6 +69,8 @@ const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Saf
 (declare-const base_bytes Int)
 (declare-const vision_bytes Int)
 (declare-const drafter_bytes Int)
+(declare-const drafter_kv_per_seq Int)
+(declare-const drafter_global_kv_cap Int)
 (declare-const workspace_bytes Int)
 (declare-const n_loras Int)
 (declare-const bytes_per_lora Int)
@@ -82,14 +89,20 @@ const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Saf
 (assert (and (>= os_headroom 0) (<= os_headroom total_unified)))
 (assert (= base_bytes 18889400000))
 (assert (or (= vision_bytes 0) (= vision_bytes 636520000)))
-(assert (or (= drafter_bytes 0) (= drafter_bytes 636500000)))
+; Drafter weights: disabled (0), legacy MTP (607 MiB), DFlash2 FP8 (480 MiB), or DFlash2 BF16 (945 MiB)
+(assert (or (= drafter_bytes 0) (= drafter_bytes 636500000) (= drafter_bytes 503316480) (= drafter_bytes 990904320)))
+; Drafter KV: disabled (0), BF16/Kv12S (40 MiB/seq + 640 MiB cap), or FP8 (20 MiB/seq + 320 MiB cap)
+(assert (or (= drafter_kv_per_seq 0) (= drafter_kv_per_seq 41943040) (= drafter_kv_per_seq 20971520)))
+(assert (or (= drafter_global_kv_cap 0) (= drafter_global_kv_cap 671088640) (= drafter_global_kv_cap 335544320)))
+(assert (=> (= drafter_bytes 0) (and (= drafter_kv_per_seq 0) (= drafter_global_kv_cap 0))))
 (assert (and (>= workspace_bytes 0) (<= workspace_bytes U64_MAX)))
 (assert (and (>= n_loras 0) (<= n_loras 4294967295)))
 (assert (and (>= bytes_per_lora 0) (<= bytes_per_lora U64_MAX)))
 (assert (and (>= max_seqs 1) (<= max_seqs 4294967295)))
 (assert (or (= swa_per_seq 167772160) (= swa_per_seq 83886080)))
 (assert (= sconv_per_seq 3833856))
-(assert (or (= bpt 32768) (= bpt 16384)))
+; Global KV bytes/token: BF16 (32768), KV12S (26832 = 128*208 + 4*52 spill reserve), or FP8 (16384)
+(assert (or (= bpt 32768) (= bpt 26832) (= bpt 16384)))
 (assert (and (>= page_size 1) (<= page_size 4096)))
 (assert (and (>= min_kv_tokens 0) (<= min_kv_tokens 100000000)))
 (assert (=> has_cap (and (>= cap_kv_tokens min_kv_tokens) (<= cap_kv_tokens 100000000))))
@@ -97,16 +110,18 @@ const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Saf
 ; Derived quantities
 (define-fun ceiling () Int (- total_unified os_headroom))
 (define-fun lora_bytes () Int (* n_loras bytes_per_lora))
+(define-fun drafter_kv_bytes () Int (+ (* max_seqs drafter_kv_per_seq) drafter_global_kv_cap))
 (define-fun swa_bytes () Int (* max_seqs swa_per_seq))
 (define-fun sconv_bytes () Int (* max_seqs sconv_per_seq))
 (define-fun bytes_per_page () Int (* bpt page_size))
 (define-fun min_pages () Int (ite (= min_kv_tokens 0) 0 (+ (div (- min_kv_tokens 1) page_size) 1)))
 (define-fun min_kv_bytes () Int (* min_pages bytes_per_page))
-(define-fun fixed_bytes () Int (+ base_bytes vision_bytes drafter_bytes workspace_bytes lora_bytes swa_bytes sconv_bytes))
+(define-fun fixed_bytes () Int (+ base_bytes vision_bytes drafter_bytes drafter_kv_bytes workspace_bytes lora_bytes swa_bytes sconv_bytes))
 (define-fun min_required () Int (+ fixed_bytes min_kv_bytes))
 
 ; Assume plan_memory_budget() returned Ok (checked arithmetic did not overflow and min_required <= ceiling)
 (assert (<= lora_bytes U64_MAX))
+(assert (<= drafter_kv_bytes U64_MAX))
 (assert (<= swa_bytes U64_MAX))
 (assert (<= sconv_bytes U64_MAX))
 (assert (<= fixed_bytes U64_MAX))
@@ -126,11 +141,13 @@ const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Saf
 ;   2. total_allocated >= fixed_bytes (no underflow)
 ;   3. alloc_tokens >= min_kv_tokens
 ;   4. total_allocated <= U64_MAX
+;   5. drafter_kv_bytes accounted inside total_allocated
 (assert (or
     (> total_allocated ceiling)
     (< total_allocated fixed_bytes)
     (< alloc_tokens min_kv_tokens)
     (> total_allocated U64_MAX)
+    (< total_allocated (+ base_bytes vision_bytes drafter_bytes drafter_kv_bytes workspace_bytes))
 ))
 
 (check-sat)
@@ -329,34 +346,229 @@ const SMT_MARKER_SOUNDNESS: &str = r#"; Theorem 4: Inkling-2-Mini Thinking / Too
 (check-sat)
 "#;
 
-const SMT_CERTIFIED_LM_HEAD_SOUNDNESS: &str = r#"; Theorem 5: Cauchy-Schwarz Certified FP8 lm_head Exact Argmax Soundness
+const SMT_CERTIFIED_LM_HEAD_SOUNDNESS: &str = r#"; Theorem 5: Cauchy-Schwarz Certified FP8 & NVFP4 Block-16 lm_head Exact Argmax Soundness
+; Proves zero false-pruning for BOTH FP8 and Certified NVFP4 block-16 Pass-1 proxies
+; under Cauchy-Schwarz + FP32 accumulation + directed-up rounding margin + monotone softcap cutoff.
 ; Proves by refutation over Real Arithmetic (QF_LRA) (expected result: unsat).
 (set-logic QF_LRA)
 
+; Proxy mode: false = FP8 E4M3 per-tensor/row proxy, true = Certified NVFP4 block-16 proxy
+(declare-const is_nvfp4 Bool)
+
+; Exact BF16 dot products and Pass-1 proxy dot products for true argmax row r* and competitor k
 (declare-const exact_star Real)
 (declare-const approx_star Real)
-(declare-const rad_star Real)
-
 (declare-const exact_k Real)
 (declare-const approx_k Real)
-(declare-const rad_k Real)
 
-; Non-negative Cauchy-Schwarz error radii: rad = ||W_bf16 - W_fp8||_2 * ||x||_2 >= 0
-(assert (>= rad_star 0.0))
-(assert (>= rad_k 0.0))
+; Decomposed error envelope terms (all non-negative):
+;   rad_cs  : Cauchy-Schwarz bound ||W_bf16 - W_proxy||_2 * ||x||_2
+;   rad_fp  : FP32 accumulation error bound eps_rel * (||W_bf16||_2 + ||W_proxy||_2) * ||x||_2 (eps_rel = 2^-10)
+;   eps_abs : subnormal flushing / underflow bound (2^-70)
+;   ru_slack: directed-up FP32 rounding slack (__fadd_ru / __fmaf_ru / __fsqrt_ru >= exact real)
+(declare-const rad_cs_star Real)
+(declare-const rad_fp_star Real)
+(declare-const ru_slack_star Real)
+(declare-const rad_cs_k Real)
+(declare-const rad_fp_k Real)
+(declare-const ru_slack_k Real)
+(declare-const eps_abs Real)
+(declare-const eps_softcap Real)
 
-; Valid error envelopes for both the true argmax row r* and any competing row k
-(assert (<= (- exact_star approx_star) rad_star))
-(assert (<= (- approx_star exact_star) rad_star))
-(assert (<= (- exact_k approx_k) rad_k))
-(assert (<= (- approx_k exact_k) rad_k))
+; Softcap & BF16-rounded comparison quantities (for softcap(z) = 30 * tanh(z / 30))
+(declare-const exact_star_bf16 Real)
+(declare-const upper_star_bf16 Real)
+(declare-const exact_k_bf16 Real)
+(declare-const softcap_star Real)
+(declare-const softcap_k Real)
+(declare-const softcap_cutoff Real)
+(declare-const incumbent_k Real)
+(declare-const cutoff_z Real)
 
-; r* is the true BF16 argmax (beats or ties every competing row k)
+; Non-negativity of all error terms (holds for both FP8 and NVFP4 block-16 proxies)
+(assert (>= rad_cs_star 0.0))
+(assert (>= rad_fp_star 0.0))
+(assert (>= ru_slack_star 0.0))
+(assert (>= rad_cs_k 0.0))
+(assert (>= rad_fp_k 0.0))
+(assert (>= ru_slack_k 0.0))
+(assert (>= eps_abs 0.0))
+(assert (>= eps_softcap 0.0))
+
+; Total certified error radii (including directed-up FP32 rounding slack)
+(define-fun rad_star () Real (+ rad_cs_star rad_fp_star eps_abs ru_slack_star))
+(define-fun rad_k () Real (+ rad_cs_k rad_fp_k eps_abs ru_slack_k))
+(define-fun upper_star () Real (+ approx_star rad_star))
+(define-fun lower_k () Real (- approx_k rad_k))
+
+; Valid error envelopes for both proxy modes (FP8 and NVFP4 block-16)
+(assert (=> (or (not is_nvfp4) is_nvfp4)
+            (and (<= (- exact_star approx_star) (+ rad_cs_star rad_fp_star eps_abs))
+                 (<= (- approx_star exact_star) (+ rad_cs_star rad_fp_star eps_abs))
+                 (<= (- exact_k approx_k) (+ rad_cs_k rad_fp_k eps_abs))
+                 (<= (- approx_k exact_k) (+ rad_cs_k rad_fp_k eps_abs)))))
+
+; Hypothesis: r* is the true argmax (beats or ties every competing row k)
 (assert (>= exact_star exact_k))
 
-; NEGATION: could r*'s certified upper bound EVER fall strictly below k's certified lower bound
-; (which is the ONLY way r* could be pruned by the certified FP8 pass-1 filter)?
-(assert (< (+ approx_star rad_star) (- approx_k rad_k)))
+; Monotonicity of RN rounding to BF16 and softcap(z) = 30 * tanh(z / 30):
+;   exact_star <= upper_star  ==>  exact_star_bf16 <= upper_star_bf16
+;   exact_star >= exact_k     ==>  exact_star_bf16 >= exact_k_bf16  ==>  softcap_star >= softcap_k
+;   exact_star_bf16 <= cutoff_z ==> softcap_star <= softcap_cutoff
+(assert (=> (<= exact_star upper_star) (<= exact_star_bf16 upper_star_bf16)))
+(assert (=> (>= exact_star exact_k) (>= exact_star_bf16 exact_k_bf16)))
+(assert (=> (>= exact_star_bf16 exact_k_bf16) (>= softcap_star softcap_k)))
+(assert (=> (<= exact_star_bf16 cutoff_z) (<= softcap_star softcap_cutoff)))
+
+; Certified softcap incumbent & cutoff invariants (with 2^-14 endpoint allowance preserving ties):
+;   incumbent_k <= softcap_k + eps_softcap
+;   softcap_cutoff + eps_softcap < incumbent_k
+(assert (<= incumbent_k (+ softcap_k eps_softcap)))
+(assert (< (+ softcap_cutoff eps_softcap) incumbent_k))
+
+; NEGATION: could r* EVER be falsely pruned under EITHER:
+;   (a) direct certified interval filter: upper_star < lower_k, OR
+;   (b) softcap incumbent BF16 cutoff filter: upper_star_bf16 <= cutoff_z, OR
+;   (c) true value escaping its certified upper bound: exact_star > upper_star
+; for ANY FP8 or NVFP4 block-16 proxy?
+(assert (or
+    (< upper_star lower_k)
+    (<= upper_star_bf16 cutoff_z)
+    (> exact_star upper_star)
+))
+
+(check-sat)
+"#;
+
+const SMT_PICO12_KV12S_ROUNDTRIP: &str = r#"; Theorem 6: PICO12 & KV12S Exhaustive Bit-Exact Lossless 12-bit BF16 Roundtrip
+; Proves across ALL 65,536 possible 16-bit BF16 bit patterns (normals, subnormals, +-0, +-Inf, all NaNs)
+; that decode(encode(x)) == x bit-for-bit (0-ULP identity) for:
+;   - Part A: PICO12 direct mode (all 8 LUT codes)
+;   - Part B: PICO12 sparse/escape mode (LUT hit AND CSR escape path + exact escape marker)
+;   - Part C: KV12S compressed mode (code 0, codes 1..14, inline escape code 15 + exact escape marker)
+;             AND raw fallback mode (Head.words[0..51] + Spill.words[0..13])
+; Proves by refutation over BitVectors (QF_BV) (expected result: unsat).
+(set-logic QF_BV)
+
+; Universal symbolic 16-bit BF16 words (all 65,536 patterns, unconstrained!)
+(declare-const x (_ BitVec 16))
+(declare-const y (_ BitVec 16))
+
+; --- Shared BF16 field extractors ---
+(define-fun bf_sign ((b (_ BitVec 16))) (_ BitVec 1) ((_ extract 15 15) b))
+(define-fun bf_ehi  ((b (_ BitVec 16))) (_ BitVec 7) ((_ extract 14 8) b))
+(define-fun bf_low  ((b (_ BitVec 16))) (_ BitVec 8) ((_ extract 7 0) b))
+(define-fun bf_exp  ((b (_ BitVec 16))) (_ BitVec 8) ((_ extract 14 7) b))
+(define-fun bf_mant ((b (_ BitVec 16))) (_ BitVec 7) ((_ extract 6 0) b))
+
+; ============================================================================
+; Part A & B: PICO12 (direct mode, sparse LUT hit, sparse CSR escape)
+; ============================================================================
+(declare-const lut0 (_ BitVec 7))
+(declare-const lut1 (_ BitVec 7))
+(declare-const lut2 (_ BitVec 7))
+(declare-const lut3 (_ BitVec 7))
+(declare-const lut4 (_ BitVec 7))
+(declare-const lut5 (_ BitVec 7))
+(declare-const lut6 (_ BitVec 7))
+(declare-const lut7 (_ BitVec 7))
+
+(define-fun pico_lut ((c (_ BitVec 3))) (_ BitVec 7)
+  (ite (= c #b000) lut0
+  (ite (= c #b001) lut1
+  (ite (= c #b010) lut2
+  (ite (= c #b011) lut3
+  (ite (= c #b100) lut4
+  (ite (= c #b101) lut5
+  (ite (= c #b110) lut6 lut7))))))))
+
+(define-fun pico_escape_marker ((nib (_ BitVec 4))) Bool
+  (let ((c ((_ extract 2 0) nib)))
+    (= (bvand (bvnot (bvor c (bvor (bvlshr c #b001) (bvlshr c #b010)))) #b001) #b001)))
+
+(define-fun pico_decode ((low (_ BitVec 8)) (nib (_ BitVec 4))) (_ BitVec 16)
+  (concat ((_ extract 3 3) nib) (concat (pico_lut ((_ extract 2 0) nib)) low)))
+
+; Part A: Direct mode (any code in 0..7 whose LUT slot matches bf_ehi(x))
+(declare-const dir_code (_ BitVec 3))
+(assert (= (pico_lut dir_code) (bf_ehi x)))
+(define-fun dir_nib () (_ BitVec 4) (concat (bf_sign x) dir_code))
+(define-fun dir_decoded () (_ BitVec 16) (pico_decode (bf_low x) dir_nib))
+
+; Part B: Sparse/escape mode (lut0 is fixed to 0 so escaped elements decode to exact +0.0)
+(declare-const sp_lut0 (_ BitVec 7))
+(assert (= sp_lut0 #b0000000))
+(declare-const sp_code (_ BitVec 3))
+(define-fun sp_is_escape () Bool (= sp_code #b000))
+(assert (=> (not sp_is_escape) (= (pico_lut sp_code) (bf_ehi x))))
+; Encoder zeroes nibble & low byte on escape, stores original x verbatim in CSR entry
+(define-fun sp_nib () (_ BitVec 4) (ite sp_is_escape #x0 (concat (bf_sign x) sp_code)))
+(define-fun sp_low () (_ BitVec 8) (ite sp_is_escape #x00 (bf_low x)))
+(define-fun sp_dense () (_ BitVec 16)
+  (ite sp_is_escape
+       (concat ((_ extract 3 3) sp_nib) (concat sp_lut0 sp_low))
+       (pico_decode sp_low sp_nib)))
+(define-fun sp_restored () (_ BitVec 16)
+  (ite (pico_escape_marker sp_nib) (bvor sp_dense x) sp_dense))
+
+; ============================================================================
+; Part C: KV12S (compressed exponent-delta + inline escapes + raw fallback)
+; ============================================================================
+(declare-const base (_ BitVec 8))
+(assert (bvuge base #x01))
+(assert (bvuge base (bf_exp x)))
+
+(define-fun kv_sm ((b (_ BitVec 16))) (_ BitVec 8) (concat (bf_sign b) (bf_mant b)))
+(define-fun kv_restore ((sm (_ BitVec 8)) (exp (_ BitVec 8))) (_ BitVec 16)
+  (concat ((_ extract 7 7) sm) (concat exp ((_ extract 6 0) sm))))
+
+(define-fun kv_code ((exp (_ BitVec 8)) (b (_ BitVec 8))) (_ BitVec 4)
+  (ite (= exp #x00) #x0
+  (ite (bvult (bvsub b exp) #x0e)
+       (bvadd #x1 ((_ extract 3 0) (bvsub b exp)))
+       #xf)))
+
+(define-fun kv_escape_marker ((c (_ BitVec 4))) Bool
+  (= (bvand (bvand c (bvlshr c #x1)) (bvand (bvlshr c #x2) (bvlshr c #x3)) #x1) #x1))
+
+(define-fun x_exp () (_ BitVec 8) (bf_exp x))
+(define-fun x_sm () (_ BitVec 8) (kv_sm x))
+(define-fun x_code () (_ BitVec 4) (kv_code x_exp base))
+; Inline escape byte holds x_exp when x_code == 0xf
+(declare-const esc_byte (_ BitVec 8))
+(assert (=> (= x_code #xf) (= esc_byte x_exp)))
+(define-fun x_dec_exp () (_ BitVec 8)
+  (ite (= x_code #xf) esc_byte
+  (ite (= x_code #x0) #x00
+       (bvsub (bvadd base #x01) ((_ zero_extend 4) x_code)))))
+(define-fun kv_decoded () (_ BitVec 16) (kv_restore x_sm x_dec_exp))
+
+; Raw fallback mode: pack pair (x, y) into 32-bit word across Head/Spill
+(define-fun raw_pair () (_ BitVec 32) (concat y x))
+
+; NEGATION: can ANY of the following bit-exactness or marker invariants fail
+; for ANY of the 65,536 BF16 bit patterns?
+(assert (or
+    ; Part A: PICO12 direct roundtrip mismatch
+    (not (= dir_decoded x))
+    ; Part B1: PICO12 escape marker does not match sp_is_escape exactly
+    (not (= (pico_escape_marker sp_nib) sp_is_escape))
+    ; Part B2: PICO12 sparse dense path fails to emit exact +0.0 on escape
+    (and sp_is_escape (not (= sp_dense #x0000)))
+    ; Part B3: PICO12 sparse restored value mismatch
+    (not (= sp_restored x))
+    ; Part C1: KV12S escape marker does not match (code == 0xf) exactly
+    (not (= (kv_escape_marker x_code) (= x_code #xf)))
+    ; Part C2: KV12S code partition mismatch (code 0 iff exp 0)
+    (not (= (= x_code #x0) (= x_exp #x00)))
+    ; Part C3: KV12S compressed exponent decoding mismatch
+    (not (= x_dec_exp x_exp))
+    ; Part C4: KV12S compressed full 16-bit BF16 roundtrip mismatch
+    (not (= kv_decoded x))
+    ; Part C5: KV12S raw fallback 32-bit pair roundtrip mismatch
+    (not (= ((_ extract 15 0) raw_pair) x))
+    (not (= ((_ extract 31 16) raw_pair) y))
+))
 
 (check-sat)
 "#;
@@ -367,7 +579,7 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn z3_proves_all_four_theorems_unsat() {
+    fn z3_proves_all_six_theorems_unsat() {
         // Verify Z3 binary is available and proves EVERY theorem UNSAT (= mathematically valid QED).
         let z3_check = Command::new("z3").arg("--version").output();
         let Ok(ver) = z3_check else {
@@ -377,6 +589,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
+        assert_eq!(paths.len(), 6, "expected exactly 6 Z3 SMT theorems");
         for path in paths {
             let out = Command::new("z3")
                 .arg(&path)

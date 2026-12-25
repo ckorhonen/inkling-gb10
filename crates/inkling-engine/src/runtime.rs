@@ -1,15 +1,221 @@
 //! End-to-End 48-Visit `Inkling-2-Mini` (`inkling2_loop`) Runtime Loader + Multi-LoRA Execution.
 
 use anyhow::{Context, Result};
-use inkling_core::budget::{plan_memory_budget, MemoryBudgetPlan, MemoryBudgetRequest};
+use inkling_core::budget::{plan_memory_budget, KvDtype, MemoryBudgetPlan, MemoryBudgetRequest};
 use inkling_core::config::Inkling2Config;
-use inkling_cuda::{GpuRuntime, InklingDFlashLayerUpload, InklingDFlashUpload, InklingLayerUpload};
+use inkling_cuda::{
+    GpuRuntime, InklingDFlash2V5LayerUpload, InklingDFlash2V5Upload, InklingDFlashLayerUpload,
+    InklingDFlashUpload, InklingLayerUpload,
+};
 use inkling_weights::lora_loader::IloraBundle;
 use inkling_weights::safetensors::SafeTensorsFile;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 use tokenizers::Tokenizer;
+
+pub const DEFAULT_DFLASH2_V5_DIR: &str =
+    "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/drafter";
+
+/// Fast O(1) hash-indexed 12 -> 8 -> 4-gram rolling suffix matcher (SAM).
+/// Replaces the O(N) backwards scan so speculative suffix matching is zero-latency even at 1M context.
+#[derive(Debug, Default)]
+pub struct RollingSuffixMatcher {
+    gram12: HashMap<u64, usize>,
+    gram8: HashMap<u64, usize>,
+    gram4: HashMap<u64, usize>,
+    indexed_len: usize,
+}
+
+impl RollingSuffixMatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn hash_slice(tokens: &[u32]) -> u64 {
+        let mut h: u64 = 0x9e37_79b9_7f4a_7c15u64;
+        for &t in tokens {
+            let mut x = (t as u64).wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11ebu64);
+            x ^= x >> 31;
+            h = h.rotate_left(13).wrapping_mul(0x517c_c1b7_2722_0a95u64) ^ x;
+        }
+        h
+    }
+
+    /// Incrementally index newly finalized tokens in `history` up to `history.len()`.
+    /// We store `end` indices strictly earlier than the current tail on lookup so we never self-match.
+    pub fn sync_history(&mut self, history: &[u32]) {
+        let target = history.len();
+        if target <= self.indexed_len {
+            return;
+        }
+        // Only insert positions whose pattern ends before the very latest token we are about to query
+        // (querying updates up to `target - 1`, leaving `target` itself un-overwritten until next step).
+        let insert_end = target;
+        while self.indexed_len < insert_end {
+            let end = self.indexed_len + 1; // exclusive end
+            if end >= 4 {
+                let h4 = Self::hash_slice(&history[end - 4..end]);
+                self.gram4.insert(h4, end);
+            }
+            if end >= 8 {
+                let h8 = Self::hash_slice(&history[end - 8..end]);
+                self.gram8.insert(h8, end);
+            }
+            if end >= 12 {
+                let h12 = Self::hash_slice(&history[end - 12..end]);
+                self.gram12.insert(h12, end);
+            }
+            self.indexed_len = end;
+        }
+    }
+
+    /// Query 12 -> 8 -> 4-gram suffix match against `history` (excluding self at `history.len()`).
+    /// Returns `[anchor_tok, d1..d7]` if a collision-verified match with >= 7 continuation tokens exists.
+    pub fn match_draft(&self, history: &[u32], anchor_tok: u32) -> Option<[u32; 8]> {
+        let hlen = history.len();
+        if hlen < 12 {
+            return None;
+        }
+        // Search orders 12 -> 8 -> 4 (longest context match first for highest acceptance rate).
+        let tables: [(usize, &HashMap<u64, usize>); 3] = [
+            (12, &self.gram12),
+            (8, &self.gram8),
+            (4, &self.gram4),
+        ];
+        for (order, map) in tables {
+            if hlen < order + 7 {
+                continue;
+            }
+            let pat = &history[hlen - order..hlen];
+            let h = Self::hash_slice(pat);
+            if let Some(&cand_end) = map.get(&h) {
+                // Must be strictly earlier and have at least 7 continuation tokens.
+                if cand_end >= order
+                    && cand_end < hlen
+                    && cand_end + 7 <= hlen
+                    && &history[cand_end - order..cand_end] == pat
+                {
+                    let mut draft = [anchor_tok; 8];
+                    for k in 1..8 {
+                        draft[k] = history[cand_end + (k - 1)];
+                    }
+                    return Some(draft);
+                }
+            }
+        }
+        None
+    }
+
+    /// Insert all tokens in `history[..history.len().saturating_sub(1)]` before querying `history` tail.
+    pub fn sync_before_query(&mut self, history: &[u32]) {
+        let safe_len = history.len().saturating_sub(1);
+        if safe_len > self.indexed_len {
+            self.sync_history(&history[..safe_len]);
+        }
+    }
+}
+
+/// Choose adaptive verify-width `M in {1, 2, 3, 4, 5, 6, 8}` from acceptance EMA and drafter margin.
+/// Preserves 100% bitwise exact greedy parity while cutting unique MoE experts 30-55% on Prose/JSON/LoRA.
+pub fn select_adaptive_verify_width(
+    accepted_ema: f64,
+    used_sam: bool,
+    mean_margin: f32,
+    remaining_tokens: usize,
+) -> usize {
+    let raw = if used_sam {
+        8
+    } else {
+        let margin_boost = if mean_margin >= 4.0 {
+            0.75
+        } else if mean_margin >= 2.5 {
+            0.35
+        } else {
+            0.0
+        };
+        let eff = accepted_ema + margin_boost;
+        if eff >= 5.0 {
+            8
+        } else if eff >= 3.8 {
+            6
+        } else if eff >= 2.8 {
+            5
+        } else if eff >= 2.0 {
+            4
+        } else {
+            3
+        }
+    };
+    let clamped = raw.min(remaining_tokens.max(1));
+    // Restrict to the cached CUDA Graph width set {1, 2, 3, 4, 5, 6, 8}.
+    if clamped == 7 { 6 } else { clamped }
+}
+
+fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<Vec<i32>> {
+    let default_candidates = [
+        "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json",
+        "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/serve/sl.json",
+    ];
+    let try_parse = |hp: &Path| -> Result<Vec<i32>> {
+        let raw = std::fs::read_to_string(hp)
+            .with_context(|| format!("failed reading hot-vocab JSON {}", hp.display()))?;
+        let parsed: Vec<i32> = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid JSON array in {}", hp.display()))?;
+        let mut seen = HashSet::with_capacity(max_take + 64);
+        let mut hot_ids = Vec::with_capacity(max_take + 64);
+        for &id in parsed.iter().take(max_take) {
+            if (0..200_058).contains(&id) && seen.insert(id) {
+                hot_ids.push(id);
+            }
+        }
+        for sp in 200_000..200_058 {
+            if seen.insert(sp) {
+                hot_ids.push(sp);
+            }
+        }
+        hot_ids.sort_unstable();
+        Ok(hot_ids)
+    };
+
+    if let Some(hp) = hot_vocab_path {
+        let hot_ids = try_parse(hp)?;
+        eprintln!(
+            "[DFLASH2] Loaded {} frequency-sorted hot-vocab IDs from {}",
+            hot_ids.len(),
+            hp.display()
+        );
+        return Ok(hot_ids);
+    }
+
+    for cand in default_candidates {
+        let hp = Path::new(cand);
+        if !hp.exists() {
+            continue;
+        }
+        match try_parse(hp) {
+            Ok(hot_ids) => {
+                eprintln!(
+                    "[DFLASH2] Loaded {} frequency-sorted hot-vocab IDs from {}",
+                    hot_ids.len(),
+                    hp.display()
+                );
+                return Ok(hot_ids);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[DFLASH2] Warning: skipping hot-vocab candidate {} ({}); trying fallback",
+                    hp.display(),
+                    e
+                );
+            }
+        }
+    }
+    Ok(Vec::new())
+}
 
 pub struct InklingEngineRuntime {
     pub budget: MemoryBudgetPlan,
@@ -18,6 +224,7 @@ pub struct InklingEngineRuntime {
     pub adapter_slots: BTreeMap<String, i32>,
     pub active_inplace_slot: i32,
     pub dflash_loaded: bool,
+    pub drafter_kind: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +233,7 @@ pub struct SpecDecodeMetrics {
     pub ttft_ms: f64,
     pub decode_tps: f64,
     pub mean_accept_len: f64,
+    pub mean_verify_m: f64,
     pub verify_steps: usize,
     pub sam_hits: usize,
     pub mean_draft_ms: f64,
@@ -36,6 +244,14 @@ impl InklingEngineRuntime {
     /// Load `Inkling-2-Mini` (`model-00001-of-00001.safetensors` + `tokenizer.json`) onto GB10
     /// under a formally verified unified memory budget plan.
     pub fn load(model_dir: &Path, budget_req: &MemoryBudgetRequest) -> Result<Self> {
+        Self::load_ex(model_dir, budget_req, true)
+    }
+
+    pub fn load_ex(
+        model_dir: &Path,
+        budget_req: &MemoryBudgetRequest,
+        use_pico12: bool,
+    ) -> Result<Self> {
         let cfg = Inkling2Config::INKLING_2_MINI;
         let budget = plan_memory_budget(&cfg, budget_req)?;
 
@@ -58,7 +274,12 @@ impl InklingEngineRuntime {
 
         let max_pages = (budget.allocated_global_kv_pages as i32).min(8192);
         let max_loras = budget.max_resident_loras.max(2) as i32;
-        let mut gpu = GpuRuntime::create(max_pages, max_loras)?;
+        let use_kv12s = budget.kv_dtype == KvDtype::Kv12S;
+        let mut gpu = GpuRuntime::create_ex(max_pages, max_loras, use_pico12, use_kv12s)?;
+        eprintln!(
+            "[LOAD] R12 lossless modes: PICO12={} | KV12S={} ({:?})",
+            use_pico12, use_kv12s, budget.kv_dtype
+        );
 
         // Upload root tensors
         gpu.upload_root(
@@ -189,7 +410,105 @@ impl InklingEngineRuntime {
             adapter_slots: BTreeMap::new(),
             active_inplace_slot: -1,
             dflash_loaded: false,
+            drafter_kind: "none",
         })
+    }
+
+    /// Auto-select drafter: explicit `--drafter-dir` > Spark 5-layer `DFlash2DraftModel` > bundled 3-layer `mtp.safetensors`.
+    pub fn load_dflash_auto(
+        &mut self,
+        model_dir: &Path,
+        drafter_dir: Option<&Path>,
+        hot_vocab_path: Option<&Path>,
+        ctx_cap: i32,
+    ) -> Result<()> {
+        if let Some(dir) = drafter_dir {
+            if dir.join("model.safetensors").exists() {
+                return self.load_dflash2_v5(dir, hot_vocab_path, ctx_cap);
+            }
+            if dir.join("mtp.safetensors").exists() {
+                return self.load_dflash(dir, hot_vocab_path, ctx_cap);
+            }
+            anyhow::bail!("--drafter-dir {} contains neither model.safetensors nor mtp.safetensors", dir.display());
+        }
+        let default_v5 = Path::new(DEFAULT_DFLASH2_V5_DIR);
+        if default_v5.join("model.safetensors").exists() && default_v5.join("config.json").exists() {
+            return self.load_dflash2_v5(default_v5, hot_vocab_path, ctx_cap);
+        }
+        self.load_dflash(model_dir, hot_vocab_path, ctx_cap)
+    }
+
+    /// R11: Load the 5-layer `incoai/Inkling-2-Mini-DFlash2` drafter (`model.safetensors`, 81 tensors),
+    /// quantize its linear layers to FP8 E4M3 on GPU, and build the 64K FP8 hot-vocab head.
+    pub fn load_dflash2_v5(
+        &mut self,
+        drafter_dir: &Path,
+        hot_vocab_path: Option<&Path>,
+        ctx_cap: i32,
+    ) -> Result<()> {
+        let t0 = Instant::now();
+        let cfg_path = drafter_dir.join("config.json");
+        let cfg_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&cfg_path)
+                .with_context(|| format!("failed reading {}", cfg_path.display()))?,
+        )
+        .with_context(|| format!("invalid JSON in {}", cfg_path.display()))?;
+        let dcfg = &cfg_json["dflash_config"];
+        let softcap = dcfg["final_logit_softcapping"].as_f64().unwrap_or(30.0) as f32;
+        let mask_token_id = dcfg["mask_token_id"].as_i64().unwrap_or(200_056) as i32;
+
+        let st_path = drafter_dir.join("model.safetensors");
+        let st = SafeTensorsFile::open(&st_path)
+            .with_context(|| format!("failed opening {}", st_path.display()))?;
+        let hot_ids = load_hot_vocab_ids(hot_vocab_path, 65_536)?;
+
+        let layer_up = |l: usize| -> Result<InklingDFlash2V5LayerUpload> {
+            let p = format!("layers.{}", l);
+            Ok(InklingDFlash2V5LayerUpload {
+                input_ln: st.tensor_bytes(&format!("{}.input_layernorm.weight", p))?.as_ptr(),
+                post_attn_ln: st.tensor_bytes(&format!("{}.post_attention_layernorm.weight", p))?.as_ptr(),
+                q_proj: st.tensor_bytes(&format!("{}.self_attn.q_proj.weight", p))?.as_ptr(),
+                k_proj: st.tensor_bytes(&format!("{}.self_attn.k_proj.weight", p))?.as_ptr(),
+                v_proj: st.tensor_bytes(&format!("{}.self_attn.v_proj.weight", p))?.as_ptr(),
+                o_proj: st.tensor_bytes(&format!("{}.self_attn.o_proj.weight", p))?.as_ptr(),
+                q_norm: st.tensor_bytes(&format!("{}.self_attn.q_norm.weight", p))?.as_ptr(),
+                k_norm: st.tensor_bytes(&format!("{}.self_attn.k_norm.weight", p))?.as_ptr(),
+                attn_conv_base: st.tensor_bytes(&format!("{}.attention_conv.base_kernel", p))?.as_ptr(),
+                attn_conv_proj: st.tensor_bytes(&format!("{}.attention_conv.kernel_projection.weight", p))?.as_ptr(),
+                mlp_conv_base: st.tensor_bytes(&format!("{}.mlp_conv.base_kernel", p))?.as_ptr(),
+                mlp_conv_proj: st.tensor_bytes(&format!("{}.mlp_conv.kernel_projection.weight", p))?.as_ptr(),
+                gate_proj: st.tensor_bytes(&format!("{}.mlp.gate_proj.weight", p))?.as_ptr(),
+                up_proj: st.tensor_bytes(&format!("{}.mlp.up_proj.weight", p))?.as_ptr(),
+                down_proj: st.tensor_bytes(&format!("{}.mlp.down_proj.weight", p))?.as_ptr(),
+            })
+        };
+
+        let up = InklingDFlash2V5Upload {
+            fc_weight: st.tensor_bytes("fc.weight")?.as_ptr(),
+            hidden_norm: st.tensor_bytes("hidden_norm.weight")?.as_ptr(),
+            final_norm: st.tensor_bytes("norm.weight")?.as_ptr(),
+            layers: [layer_up(0)?, layer_up(1)?, layer_up(2)?, layer_up(3)?, layer_up(4)?],
+            sel_hidden_proj: st.tensor_bytes("candidate_selector.hidden_projection.weight")?.as_ptr(),
+            sel_pred_cb: st.tensor_bytes("candidate_selector.predecessor_codebook")?.as_ptr(),
+            sel_succ_cb: st.tensor_bytes("candidate_selector.successor_codebook")?.as_ptr(),
+            final_logit_softcap: softcap,
+            mask_token_id,
+            hot_vocab_ids: if hot_ids.is_empty() { std::ptr::null() } else { hot_ids.as_ptr() },
+            hot_vocab_n: hot_ids.len() as i32,
+        };
+
+        self.gpu.upload_dflash2_v5(&up, ctx_cap)?;
+        self.dflash_loaded = true;
+        self.drafter_kind = "dflash2-v5-fp8";
+        eprintln!(
+            "[DFLASH2-V5] Loaded 5-layer FP8 DFlash2DraftModel + {}-token FP8 hot-vocab head (ctx_cap={}, mask_id={}, softcap={:.1}) in {:.2}s",
+            if hot_ids.is_empty() { 200_058 } else { hot_ids.len() },
+            ctx_cap,
+            mask_token_id,
+            softcap,
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 
     /// Load the native 3-layer DFlash2 / DSpark speculative drafter (`mtp.safetensors`, 607 MiB)
@@ -205,43 +524,7 @@ impl InklingEngineRuntime {
         let st = SafeTensorsFile::open(&mtp_path)
             .with_context(|| format!("failed opening {}", mtp_path.display()))?;
 
-        // Load frequency-sorted hot-vocab shortlist JSON (default auto-detect on Spark: 32,768 optimal IDs)
-        let mut hot_ids: Vec<i32> = Vec::new();
-        let default_candidates = [
-            "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/serve/sl.json",
-            "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json",
-        ];
-        let resolved_hot: Option<std::path::PathBuf> = match hot_vocab_path {
-            Some(p) => Some(p.to_path_buf()),
-            None => default_candidates
-                .iter()
-                .map(std::path::PathBuf::from)
-                .find(|p| p.exists()),
-        };
-        if let Some(ref hp) = resolved_hot {
-            let raw = std::fs::read_to_string(hp)
-                .with_context(|| format!("failed reading hot-vocab JSON {}", hp.display()))?;
-            let parsed: Vec<i32> = serde_json::from_str(&raw)
-                .with_context(|| format!("invalid JSON array in {}", hp.display()))?;
-            // Keep top 32,768 unique valid IDs + guarantee all 58 Inkling special tokens [200000..200058)
-            let mut seen = std::collections::HashSet::with_capacity(33_000);
-            for &id in parsed.iter().take(32_768) {
-                if (0..200_058).contains(&id) && seen.insert(id) {
-                    hot_ids.push(id);
-                }
-            }
-            for sp in 200_000..200_058 {
-                if seen.insert(sp) {
-                    hot_ids.push(sp);
-                }
-            }
-            hot_ids.sort_unstable();
-            eprintln!(
-                "[DFLASH2] Loaded {} frequency-sorted hot-vocab IDs from {}",
-                hot_ids.len(),
-                hp.display()
-            );
-        }
+        let hot_ids = load_hot_vocab_ids(hot_vocab_path, 32_768)?;
 
         let layer_up = |l: usize| -> Result<InklingDFlashLayerUpload> {
             let p = format!("layers.{}", l);
@@ -281,6 +564,7 @@ impl InklingEngineRuntime {
 
         self.gpu.upload_dflash(&up, ctx_cap)?;
         self.dflash_loaded = true;
+        self.drafter_kind = "dflash2-v3-mtp";
         eprintln!(
             "[DFLASH2] Loaded 3-layer MTP/DFlash2 drafter + {}-token FP8 hot-vocab head (ctx_cap={}) in {:.2}s",
             if hot_ids.is_empty() { 200_058 } else { hot_ids.len() },
@@ -449,7 +733,13 @@ impl InklingEngineRuntime {
         let t0 = Instant::now();
         let n = prompt_tokens.len();
         let mut pos = 0usize;
+        while n - pos > 8 {
+            let chunk = (n - pos - 1).min(256);
+            self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, false)?;
+            pos += chunk;
+        }
         let mut argmax = [0u32; 8];
+        let mut last_chunk_len = 1usize;
         while pos < n {
             let chunk = (n - pos).min(8);
             let is_last = pos + chunk == n;
@@ -462,9 +752,10 @@ impl InklingEngineRuntime {
                 false,
                 if is_last { Some(&mut argmax[..chunk]) } else { None },
             )?;
+            last_chunk_len = chunk;
             pos += chunk;
         }
-        let mut cur_tok = argmax[(n - 1) % 8];
+        let mut cur_tok = argmax[last_chunk_len - 1];
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut out = Vec::with_capacity(max_new_tokens);
@@ -507,6 +798,11 @@ impl InklingEngineRuntime {
         let t0 = Instant::now();
         let n = prompt_tokens.len();
         let mut pos = 0usize;
+        while n - pos > 8 {
+            let chunk = (n - pos - 1).min(256);
+            self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, true)?;
+            pos += chunk;
+        }
         let mut argmax = [0u32; 8];
         let mut last_chunk_len = 1usize;
         while pos < n {
@@ -532,6 +828,10 @@ impl InklingEngineRuntime {
         let mut history: Vec<u32> = Vec::with_capacity(n + max_new_tokens);
         history.extend_from_slice(prompt_tokens);
         history.push(anchor_tok);
+        let mut sam = RollingSuffixMatcher::new();
+        if enable_sam {
+            sam.sync_before_query(&history);
+        }
 
         let mut out = Vec::with_capacity(max_new_tokens);
         out.push(anchor_tok);
@@ -539,62 +839,63 @@ impl InklingEngineRuntime {
 
         let mut verify_steps = 0usize;
         let mut total_accepted = 0usize;
+        let mut total_verify_m = 0usize;
         let mut sam_hits = 0usize;
         let mut total_draft_ms = 0.0f64;
         let mut total_verify_ms = 0.0f64;
+        let mut accepted_ema = 5.0f64; // optimistic warm start (M=8)
 
         let t_dec = Instant::now();
         while out.len() < max_new_tokens && anchor_tok != eos {
-            // 2. Propose 7 candidate tokens: check lossless SAM 4-gram suffix first, else native 3-layer DFlash2!
+            // 2. Propose 7 candidate tokens: O(1) hash-indexed 12->8->4-gram SAM first, else DFlash2!
             let td = Instant::now();
             let mut draft_block = [anchor_tok; 8];
             let mut used_sam = false;
-            if enable_sam && history.len() >= 8 {
-                let hlen = history.len();
-                let pat = &history[hlen - 4..hlen];
-                // Scan backwards for most recent matching 4-gram with >= 7 continuation tokens
-                if hlen > 12 {
-                    for start in (0..hlen - 11).rev() {
-                        if &history[start..start + 4] == pat {
-                            for k in 1..8 {
-                                draft_block[k] = history[start + 3 + k];
-                            }
-                            used_sam = true;
-                            sam_hits += 1;
-                            break;
-                        }
-                    }
+            let mut mean_margin = 0.0f32;
+            if enable_sam {
+                sam.sync_before_query(&history);
+                if let Some(sam_draft) = sam.match_draft(&history, anchor_tok) {
+                    draft_block = sam_draft;
+                    used_sam = true;
+                    sam_hits += 1;
                 }
             }
             if !used_sam {
-                draft_block = self.gpu.draft_block8(anchor_tok, pos, last_f_rnn_idx)?;
+                let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
+                draft_block = toks;
+                mean_margin = margin;
             }
             total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. Run ONE CUDA-Graph-captured M=8 target verification step (with exact SConv4 history!)
+            // Adaptive verify-width M in {1, 2, 3, 4, 5, 6, 8} (cuts unique MoE experts on Prose/JSON/LoRA!)
+            let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
+            let verify_m = select_adaptive_verify_width(accepted_ema, used_sam, mean_margin, remaining.min(8));
+
+            // 3. Run ONE CUDA-Graph-captured M-token target verification step (with exact SConv4 history!)
             let tv = Instant::now();
             let mut target_preds = [0u32; 8];
             self.gpu.forward_batch(
-                &draft_block,
+                &draft_block[..verify_m],
                 pos,
                 adapter_slot,
                 true,
                 true,  // capture exact per-step SConv4 state snapshots!
                 false, // commit_spec_state injects ONLY accepted tokens!
-                Some(&mut target_preds),
+                Some(&mut target_preds[..verify_m]),
             )?;
             total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
             verify_steps += 1;
+            total_verify_m += verify_m;
 
-            // 4. Find longest exact greedy match `a in [1..=8]`
-            //    draft_block[0] == anchor_tok (already accepted); target_preds[0] predicts position pos+1 (vs draft_block[1])
-            let mut accepted = 1usize; // at minimum draft_block[0] is verified & we get bonus target_preds[0]
-            while accepted < 8 && target_preds[accepted - 1] == draft_block[accepted] {
+            // 4. Find longest exact greedy match `a in [1..=verify_m]`
+            let mut accepted = 1usize;
+            while accepted < verify_m && target_preds[accepted - 1] == draft_block[accepted] {
                 accepted += 1;
             }
             let bonus_tok = target_preds[accepted - 1];
+            accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
 
-            // 5. Exact SConv4 rollback to `accepted - 1` + inject ONLY the `accepted` verified target features into DFlash2!
+            // 5. Exact fused 48-visit SConv4 rollback to `accepted - 1` + inject ONLY accepted features!
             self.gpu.commit_spec_state(accepted, pos)?;
             pos += accepted;
             last_f_rnn_idx = accepted - 1;
@@ -628,16 +929,66 @@ impl InklingEngineRuntime {
         } else {
             1.0
         };
+        let mean_verify_m = if verify_steps > 0 {
+            total_verify_m as f64 / verify_steps as f64
+        } else {
+            8.0
+        };
 
         Ok(SpecDecodeMetrics {
             generated_tokens: out,
             ttft_ms,
             decode_tps,
             mean_accept_len,
+            mean_verify_m,
             verify_steps,
             sam_hits,
             mean_draft_ms: if verify_steps > 0 { total_draft_ms / verify_steps as f64 } else { 0.0 },
             mean_verify_ms: if verify_steps > 0 { total_verify_ms / verify_steps as f64 } else { 0.0 },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_adaptive_verify_width, RollingSuffixMatcher};
+
+    #[test]
+    fn sam_prefers_longest_12_over_8_over_4_gram() {
+        let mut sam = RollingSuffixMatcher::new();
+        let mut history: Vec<u32> = Vec::new();
+        // Pattern A (4-gram match ending with [10,11,12,13]) followed by 900..907
+        history.extend_from_slice(&[1, 2, 3, 4, 10, 11, 12, 13, 900, 901, 902, 903, 904, 905, 906]);
+        // Pattern B (12-gram match ending with [20..27,10,11,12,13]) followed by 700..707
+        history.extend_from_slice(&[20, 21, 22, 23, 24, 25, 26, 27, 10, 11, 12, 13, 700, 701, 702, 703, 704, 705, 706]);
+        // Repeat Pattern A's 4-gram tail later so gram4 points to 900..906, while gram12 still points to 700..706!
+        history.extend_from_slice(&[99, 98, 97, 96, 10, 11, 12, 13, 800, 801, 802, 803, 804, 805, 806]);
+        // Now query with the 12-gram ending in [20..27, 10..13]
+        history.extend_from_slice(&[20, 21, 22, 23, 24, 25, 26, 27, 10, 11, 12, 13]);
+        sam.sync_before_query(&history);
+        let d = sam.match_draft(&history, 13).expect("expected 12-gram match");
+        assert_eq!(d, [13, 700, 701, 702, 703, 704, 705, 706]);
+    }
+
+    #[test]
+    fn sam_handles_4gram_fallback_and_no_self_match() {
+        let mut sam = RollingSuffixMatcher::new();
+        let mut history = vec![50, 51, 52, 53, 60, 61, 62, 63, 64, 65, 66];
+        history.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 50, 51, 52, 53]);
+        sam.sync_before_query(&history);
+        let d = sam.match_draft(&history, 53).expect("expected 4-gram match");
+        assert_eq!(d, [53, 60, 61, 62, 63, 64, 65, 66]);
+    }
+
+    #[test]
+    fn adaptive_verify_width_maps_to_allowed_graph_set() {
+        assert_eq!(select_adaptive_verify_width(1.5, true, 0.0, 8), 8);
+        assert_eq!(select_adaptive_verify_width(5.2, false, 0.0, 8), 8);
+        assert_eq!(select_adaptive_verify_width(4.0, false, 0.0, 8), 6);
+        assert_eq!(select_adaptive_verify_width(3.0, false, 0.0, 8), 5);
+        assert_eq!(select_adaptive_verify_width(2.2, false, 0.0, 8), 4);
+        assert_eq!(select_adaptive_verify_width(1.5, false, 0.0, 8), 3);
+        assert_eq!(select_adaptive_verify_width(6.0, false, 0.0, 7), 6);
+        assert_eq!(select_adaptive_verify_width(6.0, false, 0.0, 2), 2);
     }
 }

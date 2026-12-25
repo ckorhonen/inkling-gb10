@@ -206,7 +206,9 @@ __global__ void swa1024_attn_split_stage1(
 
     for (int i = i_start; i < i_end; ++i) {
         int pos = win_start + i;
-        int ring_slot = pos & 1023;
+        // Physical SWA ring buffer holds 2048 slots (& 2047) while logical window stays 1024
+        // so M<=8 writes and speculative rollbacks never clobber live slots in [cur_pos-1023..cur_pos].
+        int ring_slot = pos & 2047;
         size_t kv_off = ((size_t)ring_slot * NUM_KV_HEADS + kvh) * HEAD_DIM + lane * 4;
 
         uint2 kp = __ldg(reinterpret_cast<const uint2*>(k_ring + kv_off));

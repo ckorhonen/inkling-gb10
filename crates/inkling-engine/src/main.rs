@@ -30,6 +30,7 @@ struct Cli {
 enum CliKvDtype {
     Bf16,
     Fp8,
+    Kv12s,
 }
 
 #[derive(Subcommand)]
@@ -103,6 +104,8 @@ enum Commands {
     Serve {
         #[arg(long)]
         model_dir: PathBuf,
+        #[arg(long)]
+        drafter_dir: Option<PathBuf>,
         #[arg(long = "adapter", value_name = "ALIAS=PATH")]
         adapters: Vec<String>,
         #[arg(long, default_value = "127.0.0.1")]
@@ -113,12 +116,18 @@ enum Commands {
         min_context: u64,
         #[arg(long, default_value_t = 16)]
         resident_loras: u32,
+        #[arg(long, value_enum, default_value_t = CliKvDtype::Bf16)]
+        kv_dtype: CliKvDtype,
+        #[arg(long, default_value_t = false)]
+        no_pico12: bool,
     },
-    /// Apples-to-apples R7+R8 benchmark vs cfkydev SGLang (Code/Math/JSON/Prose, M=1 CUDA Graph vs
-    /// M=8 DFlash2+SAM, strict greedy parity check, Base + tyche + code-review Multi-LoRA & swap).
+    /// Apples-to-apples R10+R11+R12 benchmark vs cfkydev SGLang (Code/Math/JSON/Prose, M=1 CUDA Graph vs
+    /// adaptive DFlash2+SAM, strict greedy parity check, Base + tyche + code-review Multi-LoRA & swap).
     BenchSglangParity {
         #[arg(long)]
         model_dir: PathBuf,
+        #[arg(long)]
+        drafter_dir: Option<PathBuf>,
         #[arg(long = "adapter", value_name = "ALIAS=PATH")]
         adapters: Vec<String>,
         #[arg(long)]
@@ -127,9 +136,53 @@ enum Commands {
         reasoning_effort: String,
         #[arg(long, default_value_t = 192)]
         max_new_tokens: usize,
+        #[arg(long, value_enum, default_value_t = CliKvDtype::Bf16)]
+        kv_dtype: CliKvDtype,
+        /// Disable lossless 12-bit PICO12 dense attention weight packing (for A/B parity & timing).
+        #[arg(long, default_value_t = false)]
+        no_pico12: bool,
+        /// Optional comma-separated context lengths (e.g. "8192,32768,131072,262144") for
+        /// long-context needle-in-haystack prefill/TTFT/decode/parity ladder benchmarking.
+        #[arg(long)]
+        context_ladder: Option<String>,
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+}
+
+fn build_needle_haystack_prompt(target_tokens: usize, needle_code: &str, tok: &tokenizers::Tokenizer) -> String {
+    let chunk = "2026-12-25T18:00:00Z INFO service=gateway worker=04 latency_ms=12.4 status=200 path=/v1/chat/completions cache_hit=true\n";
+    let chunk_toks = tok
+        .encode(chunk, false)
+        .map(|e| e.get_ids().len())
+        .unwrap_or(28)
+        .max(1);
+    let question = format!(
+        "\nQuestion: What is the exact CRITICAL_NEEDLE_CODE embedded in the logs above? Reply with ONLY the code."
+    );
+    let reserve = tok
+        .encode(question.as_str(), false)
+        .map(|e| e.get_ids().len())
+        .unwrap_or(24)
+        + 48;
+    let body_budget = target_tokens.saturating_sub(reserve);
+    let n_chunks = (body_budget / chunk_toks).max(2);
+    let needle_pos = n_chunks / 3;
+
+    let mut s = String::with_capacity(n_chunks * chunk.len() + 256);
+    s.push_str("Analyze the following observability log trace carefully:\n");
+    for i in 0..n_chunks {
+        if i == needle_pos {
+            s.push_str(&format!(
+                "2026-12-25T18:00:01Z WARN service=vault event=audit CRITICAL_NEEDLE_CODE={} verified=true\n",
+                needle_code
+            ));
+        } else {
+            s.push_str(chunk);
+        }
+    }
+    s.push_str(&question);
+    s
 }
 
 fn gib(b: u64) -> f64 {
@@ -165,6 +218,7 @@ fn main() -> anyhow::Result<()> {
                 kv_dtype: match kv_dtype {
                     CliKvDtype::Bf16 => KvDtype::Bf16,
                     CliKvDtype::Fp8 => KvDtype::Fp8E4M3,
+                    CliKvDtype::Kv12s => KvDtype::Kv12S,
                 },
                 page_size: 128,
                 enable_drafter: drafter,
@@ -424,21 +478,28 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Serve {
             model_dir,
+            drafter_dir,
             adapters,
             host,
             port,
             min_context,
             resident_loras,
+            kv_dtype,
+            no_pico12,
         } => {
             let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
             req.min_global_kv_tokens = min_context;
             req.max_global_kv_tokens = Some(min_context);
             req.max_resident_loras = resident_loras;
-            let mut rt = InklingEngineRuntime::load(&model_dir, &req)?;
-            if model_dir.join("mtp.safetensors").exists() {
-                if let Err(e) = rt.load_dflash(&model_dir, None, 8192) {
-                    eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({}); falling back to M=1 CUDA Graph", e);
-                }
+            req.kv_dtype = match kv_dtype {
+                CliKvDtype::Bf16 => KvDtype::Bf16,
+                CliKvDtype::Fp8 => KvDtype::Fp8E4M3,
+                CliKvDtype::Kv12s => KvDtype::Kv12S,
+            };
+            let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
+            let drafter_ctx_cap = (min_context.min(262_144) as i32 + 1024).max(8192);
+            if let Err(e) = rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), None, drafter_ctx_cap) {
+                eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({}); falling back to M=1 CUDA Graph", e);
             }
             for spec in &adapters {
                 let (alias, path) = spec
@@ -450,18 +511,43 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::BenchSglangParity {
             model_dir,
+            drafter_dir,
             adapters,
             hot_vocab,
             reasoning_effort,
             max_new_tokens,
+            kv_dtype,
+            no_pico12,
+            context_ladder,
             json_out,
         } => {
+            let ladder_lens: Vec<usize> = match context_ladder.as_deref() {
+                Some(spec) if !spec.trim().is_empty() => spec
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<usize>()
+                            .with_context(|| format!("invalid context length in --context-ladder: '{}'", s))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
+            let max_ladder = ladder_lens.iter().copied().max().unwrap_or(0);
+            let ladder_max_new = max_new_tokens.max(64);
+            let target_kv_ctx = 262_144u64.max((max_ladder + ladder_max_new + 1024) as u64);
+            let drafter_ctx_cap = 8192i32.max((max_ladder + ladder_max_new + 512) as i32);
+
             let effort = ReasoningEffort::from_str_level(&reasoning_effort);
             let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
-            req.min_global_kv_tokens = 262_144;
-            req.max_global_kv_tokens = Some(262_144);
-            let mut rt = InklingEngineRuntime::load(&model_dir, &req)?;
-            rt.load_dflash(&model_dir, hot_vocab.as_deref(), 8192)?;
+            req.min_global_kv_tokens = target_kv_ctx;
+            req.max_global_kv_tokens = Some(target_kv_ctx);
+            req.kv_dtype = match kv_dtype {
+                CliKvDtype::Bf16 => KvDtype::Bf16,
+                CliKvDtype::Fp8 => KvDtype::Fp8E4M3,
+                CliKvDtype::Kv12s => KvDtype::Kv12S,
+            };
+            let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
+            rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), hot_vocab.as_deref(), drafter_ctx_cap)?;
             for spec in &adapters {
                 let (alias, path) = spec
                     .split_once('=')
@@ -469,25 +555,44 @@ fn main() -> anyhow::Result<()> {
                 rt.load_ilora(alias, PathBuf::from(path).as_path())?;
             }
 
+            let encode_prompt_with_effort =
+                |rt: &InklingEngineRuntime, prompt: &str, eff: ReasoningEffort| -> anyhow::Result<Vec<u32>> {
+                    let msgs = vec![ChatMessage {
+                        role: "user".into(),
+                        content: Some(serde_json::Value::String(prompt.to_string())),
+                        name: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    }];
+                    let rendered = render_chat_template(&msgs, None, Some(eff), true);
+                    let enc = rt
+                        .tokenizer
+                        .encode(rendered.as_str(), false)
+                        .map_err(|e| anyhow::anyhow!("encode failed: {}", e))?;
+                    Ok(enc.get_ids().to_vec())
+                };
             let encode_prompt = |rt: &InklingEngineRuntime, prompt: &str| -> anyhow::Result<Vec<u32>> {
-                let msgs = vec![ChatMessage {
-                    role: "user".into(),
-                    content: Some(serde_json::Value::String(prompt.to_string())),
-                    name: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    tool_calls: None,
-                }];
-                let rendered = render_chat_template(&msgs, None, Some(effort), true);
-                let enc = rt
-                    .tokenizer
-                    .encode(rendered.as_str(), false)
-                    .map_err(|e| anyhow::anyhow!("encode failed: {}", e))?;
-                Ok(enc.get_ids().to_vec())
+                encode_prompt_with_effort(rt, prompt, effort)
             };
 
-            // Warmup CUDA graphs (both M=1 and M=8) so capture cost isn't counted in steady-state!
+            // Warmup CUDA graphs for ALL M in {1, 2, 3, 4, 5, 6, 8} so capture cost isn't inside timed runs!
             let warm_ids = encode_prompt(&rt, "Compute 17 * 23 and return only the integer.")?;
+            let warm_toks: Vec<u32> = warm_ids.iter().copied().cycle().take(8).collect();
+            let mut warm_out = [0u32; 8];
+            for &m in &[1usize, 2, 3, 4, 5, 6, 8] {
+                for _ in 0..2 {
+                    rt.gpu.forward_batch(
+                        &warm_toks[..m],
+                        0,
+                        -1,
+                        true,
+                        true,
+                        false,
+                        Some(&mut warm_out[..m]),
+                    )?;
+                }
+            }
             let _ = rt.generate_greedy_graph(&warm_ids, 16, -1)?;
             let _ = rt.generate_speculative_dflash2(&warm_ids, 24, -1, true)?;
 
@@ -500,7 +605,10 @@ fn main() -> anyhow::Result<()> {
             ];
 
             let mut wl_results = serde_json::Map::new();
-            println!("=== APPLES-TO-APPLES BENCHMARK VS CFKYDEV SGLANG 1x SPARK (BASE) ===");
+            println!(
+                "=== APPLES-TO-APPLES BENCHMARK VS CFKYDEV SGLANG 1x SPARK (BASE, drafter={}) ===",
+                rt.drafter_kind
+            );
             for (name, prompt) in workloads {
                 let pids = encode_prompt(&rt, prompt)?;
                 let (m1_toks, m1_ttft, m1_tps) = rt.generate_greedy_graph(&pids, max_new_tokens, -1)?;
@@ -512,12 +620,13 @@ fn main() -> anyhow::Result<()> {
                     .position(|(a, b)| a != b);
 
                 println!(
-                    "  [{:5}] M=1 Graph: {:6.2} tok/s (TTFT {:5.1}ms) | DFlash2+SAM M=8: {:6.2} tok/s (alpha={:.2}, draft={:.1}ms, verify={:.1}ms, TTFT {:5.1}ms, sam={}) | parity={} (diff={:?})",
+                    "  [{:5}] M=1 Graph: {:6.2} tok/s (TTFT {:5.1}ms) | DFlash2+SAM: {:6.2} tok/s (alpha={:.2}, M_avg={:.2}, draft={:.1}ms, verify={:.1}ms, TTFT {:5.1}ms, sam={}) | parity={} (diff={:?})",
                     name,
                     m1_tps,
                     m1_ttft,
                     spec.decode_tps,
                     spec.mean_accept_len,
+                    spec.mean_verify_m,
                     spec.mean_draft_ms,
                     spec.mean_verify_ms,
                     spec.ttft_ms,
@@ -535,6 +644,7 @@ fn main() -> anyhow::Result<()> {
                         "dflash2_ttft_ms": spec.ttft_ms,
                         "dflash2_decode_tps": spec.decode_tps,
                         "mean_accept_len": spec.mean_accept_len,
+                        "mean_verify_m": spec.mean_verify_m,
                         "mean_draft_ms": spec.mean_draft_ms,
                         "mean_verify_ms": spec.mean_verify_ms,
                         "verify_steps": spec.verify_steps,
@@ -543,6 +653,66 @@ fn main() -> anyhow::Result<()> {
                         "first_diff": first_diff,
                     }),
                 );
+            }
+
+            // Optional Long-Context Needle-in-Haystack Ladder (opt-in via --context-ladder)
+            let mut ladder_results = serde_json::Map::new();
+            if !ladder_lens.is_empty() {
+                println!("=== LONG-CONTEXT NEEDLE-IN-HAYSTACK LADDER ({:?}) ===", ladder_lens);
+                for (rung_idx, &ctx_len) in ladder_lens.iter().enumerate() {
+                    let needle = format!("INK-{}-ALPHA-7391", ctx_len);
+                    let prompt = build_needle_haystack_prompt(ctx_len, &needle, &rt.tokenizer);
+                    let pids = encode_prompt_with_effort(&rt, &prompt, ReasoningEffort::None)?;
+                    let needle_max_new = 64usize;
+                    // Cold prefill measured on the speculative pass first.
+                    let spec = rt.generate_speculative_dflash2(&pids, needle_max_new, -1, true)?;
+                    let cold_prefill_tps = (pids.len() as f64) / (spec.ttft_ms / 1000.0).max(1e-6);
+                    let (m1_toks, _m1_ttft, m1_tps) = rt.generate_greedy_graph(&pids, needle_max_new, -1)?;
+                    let exact_parity = m1_toks == spec.generated_tokens;
+                    // On first rung (past pos=1024 SWA ring wrap), also cross-check M=1 unbatched forward_token path!
+                    let m1_seq_parity = if rung_idx == 0 {
+                        let (seq_toks, _, _) = rt.generate_greedy(&pids, needle_max_new.min(16), -1)?;
+                        let n_cmp = seq_toks.len().min(spec.generated_tokens.len());
+                        Some(seq_toks[..n_cmp] == spec.generated_tokens[..n_cmp])
+                    } else {
+                        None
+                    };
+                    let gen_text = rt.tokenizer.decode(&spec.generated_tokens, false).unwrap_or_default();
+                    let needle_pass = gen_text.contains(&needle);
+                    println!(
+                        "  [ctx={:6} / {:6} tok] prefill={:7.1} tok/s (TTFT {:7.1}ms) | decode={:6.2} tok/s (M=1 {:6.2}, alpha={:.2}, M_avg={:.2}) | parity={} (seq_m1={:?}) | needle={} ({:?})",
+                        ctx_len,
+                        pids.len(),
+                        cold_prefill_tps,
+                        spec.ttft_ms,
+                        spec.decode_tps,
+                        m1_tps,
+                        spec.mean_accept_len,
+                        spec.mean_verify_m,
+                        exact_parity,
+                        m1_seq_parity,
+                        if needle_pass { "PASS" } else { "FAIL" },
+                        needle
+                    );
+                    ladder_results.insert(
+                        ctx_len.to_string(),
+                        serde_json::json!({
+                            "target_context": ctx_len,
+                            "prompt_tokens": pids.len(),
+                            "cold_prefill_tps": cold_prefill_tps,
+                            "ttft_ms": spec.ttft_ms,
+                            "decode_tps": spec.decode_tps,
+                            "m1_graph_decode_tps": m1_tps,
+                            "mean_accept_len": spec.mean_accept_len,
+                            "mean_verify_m": spec.mean_verify_m,
+                            "exact_greedy_parity": exact_parity,
+                            "m1_seq_parity": m1_seq_parity,
+                            "needle_code": needle,
+                            "needle_pass": needle_pass,
+                            "generated_text": gen_text,
+                        }),
+                    );
+                }
             }
 
             // Multi-LoRA DFlash2 + Hot-Swap benchmark on tyche & code-review!
@@ -561,10 +731,11 @@ fn main() -> anyhow::Result<()> {
                 let unswap_ms = rt.swap_inplace(-1)?;
 
                 println!(
-                    "  [{:12}] Live SGMV+DFlash2: {:6.2} tok/s (alpha={:.2}) | In-Place Swap: {:.2}ms -> {:6.2} tok/s (alpha={:.2}, unswap={:.2}ms)",
+                    "  [{:12}] Live SGMV+DFlash2: {:6.2} tok/s (alpha={:.2}, M_avg={:.2}) | In-Place Swap: {:.2}ms -> {:6.2} tok/s (alpha={:.2}, unswap={:.2}ms)",
                     alias,
                     sgmv_spec.decode_tps,
                     sgmv_spec.mean_accept_len,
+                    sgmv_spec.mean_verify_m,
                     swap_ms,
                     swap_spec.decode_tps,
                     swap_spec.mean_accept_len,
@@ -575,6 +746,7 @@ fn main() -> anyhow::Result<()> {
                     serde_json::json!({
                         "sgmv_dflash2_tps": sgmv_spec.decode_tps,
                         "sgmv_accept_len": sgmv_spec.mean_accept_len,
+                        "sgmv_mean_verify_m": sgmv_spec.mean_verify_m,
                         "inplace_swap_ms": swap_ms,
                         "inplace_unswap_ms": unswap_ms,
                         "inplace_dflash2_tps": swap_spec.decode_tps,
@@ -585,7 +757,9 @@ fn main() -> anyhow::Result<()> {
 
             if let Some(p) = json_out {
                 let payload = serde_json::json!({
+                    "drafter_kind": rt.drafter_kind,
                     "workloads": wl_results,
+                    "context_ladder": ladder_results,
                     "multi_lora": lora_results,
                 });
                 std::fs::write(&p, serde_json::to_string_pretty(&payload)?)?;

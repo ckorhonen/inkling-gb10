@@ -136,6 +136,42 @@ pub struct InklingDFlashUpload {
     pub hot_vocab_n: i32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct InklingDFlash2V5LayerUpload {
+    pub input_ln: *const u8,
+    pub post_attn_ln: *const u8,
+    pub q_proj: *const u8,
+    pub k_proj: *const u8,
+    pub v_proj: *const u8,
+    pub o_proj: *const u8,
+    pub q_norm: *const u8,
+    pub k_norm: *const u8,
+    pub attn_conv_base: *const u8,
+    pub attn_conv_proj: *const u8,
+    pub mlp_conv_base: *const u8,
+    pub mlp_conv_proj: *const u8,
+    pub gate_proj: *const u8,
+    pub up_proj: *const u8,
+    pub down_proj: *const u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct InklingDFlash2V5Upload {
+    pub fc_weight: *const u8,
+    pub hidden_norm: *const u8,
+    pub final_norm: *const u8,
+    pub layers: [InklingDFlash2V5LayerUpload; 5],
+    pub sel_hidden_proj: *const u8,
+    pub sel_pred_cb: *const u8,
+    pub sel_succ_cb: *const u8,
+    pub final_logit_softcap: f32,
+    pub mask_token_id: i32,
+    pub hot_vocab_ids: *const i32,
+    pub hot_vocab_n: i32,
+}
+
 #[cfg(has_cuda_sm121)]
 extern "C" {
     fn inkling_cuda_get_gpu_info(out_info: *mut InklingGpuInfo) -> i32;
@@ -145,7 +181,14 @@ extern "C" {
         include_1m_kv_test: i32,
         out_report: *mut InklingKernelBenchReport,
     ) -> i32;
+    #[allow(dead_code)]
     fn inkling_runtime_create(max_global_pages: i32, max_lora_slots: i32) -> *mut c_void;
+    fn inkling_runtime_create_ex(
+        max_global_pages: i32,
+        max_lora_slots: i32,
+        use_pico12: i32,
+        use_kv12s: i32,
+    ) -> *mut c_void;
     fn inkling_runtime_reset_kv(handle: *mut c_void) -> i32;
     fn inkling_runtime_upload_root(
         handle: *mut c_void,
@@ -200,6 +243,11 @@ extern "C" {
         up: *const InklingDFlashUpload,
         ctx_cap: i32,
     ) -> i32;
+    fn inkling_runtime_upload_dflash2_v5(
+        handle: *mut c_void,
+        up: *const InklingDFlash2V5Upload,
+        ctx_cap: i32,
+    ) -> i32;
     fn inkling_runtime_forward_batch(
         handle: *mut c_void,
         tokens_host: *const i32,
@@ -216,12 +264,29 @@ extern "C" {
         accepted_count: i32,
         pos_base: i32,
     ) -> i32;
+    #[allow(dead_code)]
     fn inkling_runtime_draft_block8(
         handle: *mut c_void,
         anchor_tok: i32,
         anchor_pos: i32,
         last_f_rnn_idx: i32,
         out_draft8_host: *mut i32,
+    ) -> i32;
+    fn inkling_runtime_draft_block8_conf(
+        handle: *mut c_void,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        last_f_rnn_idx: i32,
+        out_draft8_host: *mut i32,
+        out_mean_margin_host: *mut f32,
+    ) -> i32;
+    fn inkling_runtime_prefill_chunk(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        count: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+        inject_dflash_ctx: i32,
     ) -> i32;
     fn inkling_runtime_destroy(handle: *mut c_void);
 }
@@ -238,9 +303,25 @@ unsafe impl Send for GpuRuntime {}
 
 impl GpuRuntime {
     pub fn create(max_global_pages: i32, max_lora_slots: i32) -> Result<Self, CudaError> {
+        Self::create_ex(max_global_pages, max_lora_slots, true, false)
+    }
+
+    pub fn create_ex(
+        max_global_pages: i32,
+        max_lora_slots: i32,
+        use_pico12: bool,
+        use_kv12s: bool,
+    ) -> Result<Self, CudaError> {
         #[cfg(has_cuda_sm121)]
         {
-            let h = unsafe { inkling_runtime_create(max_global_pages, max_lora_slots) };
+            let h = unsafe {
+                inkling_runtime_create_ex(
+                    max_global_pages,
+                    max_lora_slots,
+                    if use_pico12 { 1 } else { 0 },
+                    if use_kv12s { 1 } else { 0 },
+                )
+            };
             if h.is_null() {
                 return Err(CudaError::Runtime(-1));
             }
@@ -248,7 +329,7 @@ impl GpuRuntime {
         }
         #[cfg(not(has_cuda_sm121))]
         {
-            let _ = (max_global_pages, max_lora_slots);
+            let _ = (max_global_pages, max_lora_slots, use_pico12, use_kv12s);
             Err(CudaError::NotAvailable)
         }
     }
@@ -445,6 +526,20 @@ impl GpuRuntime {
         }
     }
 
+    pub fn upload_dflash2_v5(&mut self, up: &InklingDFlash2V5Upload, ctx_cap: i32) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_upload_dflash2_v5(self.handle, up, ctx_cap) };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (up, ctx_cap);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_batch(
         &mut self,
@@ -495,6 +590,39 @@ impl GpuRuntime {
         }
     }
 
+    /// R13-B: Fast cuBLAS Tensor Core chunked prefill for `1..=256` tokens (keeps decode CUDA graphs untouched).
+    pub fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos_base: usize,
+        adapter_slot: i32,
+        inject_dflash_ctx: bool,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let count = tokens.len();
+            assert!((1..=256).contains(&count));
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let rc = unsafe {
+                inkling_runtime_prefill_chunk(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    count as i32,
+                    pos_base as i32,
+                    adapter_slot,
+                    if inject_dflash_ctx { 1 } else { 0 },
+                )
+            };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tokens, pos_base, adapter_slot, inject_dflash_ctx);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
     pub fn commit_spec_state(&mut self, accepted_count: usize, pos_base: usize) -> Result<(), CudaError> {
         #[cfg(has_cuda_sm121)]
         {
@@ -517,22 +645,34 @@ impl GpuRuntime {
         anchor_pos: usize,
         last_f_rnn_idx: usize,
     ) -> Result<[u32; 8], CudaError> {
+        let (toks, _) = self.draft_block8_conf(anchor_tok, anchor_pos, last_f_rnn_idx)?;
+        Ok(toks)
+    }
+
+    pub fn draft_block8_conf(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        last_f_rnn_idx: usize,
+    ) -> Result<([u32; 8], f32), CudaError> {
         #[cfg(has_cuda_sm121)]
         {
             let mut raw = [0i32; 8];
+            let mut margin = 0.0f32;
             let rc = unsafe {
-                inkling_runtime_draft_block8(
+                inkling_runtime_draft_block8_conf(
                     self.handle,
                     anchor_tok as i32,
                     anchor_pos as i32,
                     last_f_rnn_idx as i32,
                     raw.as_mut_ptr(),
+                    &mut margin,
                 )
             };
             if rc != 0 { return Err(CudaError::Runtime(rc)); }
             let mut out = [0u32; 8];
             for i in 0..8 { out[i] = raw[i] as u32; }
-            Ok(out)
+            Ok((out, margin))
         }
         #[cfg(not(has_cuda_sm121))]
         {

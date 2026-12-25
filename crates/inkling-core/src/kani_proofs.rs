@@ -19,12 +19,19 @@ fn proof_budgeter_ceiling_and_overflow_safety() {
     let max_resident_loras: u32 = kani::any();
     let max_concurrent_seqs: u32 = kani::any();
     let min_global_kv_tokens: u64 = kani::any();
-    let use_fp8: bool = kani::any();
+    let kv_mode: u8 = kani::any();
     let enable_drafter: bool = kani::any();
     let enable_vision: bool = kani::any();
 
     kani::assume(total_unified_bytes <= 1024u64 * 1024 * 1024 * 1024); // up to 1 TiB
     kani::assume(min_global_kv_tokens <= 4_000_000);
+    kani::assume(kv_mode <= 2);
+
+    let kv_dtype = match kv_mode {
+        0 => KvDtype::Bf16,
+        1 => KvDtype::Fp8E4M3,
+        _ => KvDtype::Kv12S,
+    };
 
     let req = MemoryBudgetRequest {
         total_unified_bytes,
@@ -34,7 +41,7 @@ fn proof_budgeter_ceiling_and_overflow_safety() {
         min_global_kv_tokens,
         max_global_kv_tokens: None,
         max_concurrent_seqs,
-        kv_dtype: if use_fp8 { KvDtype::Fp8E4M3 } else { KvDtype::Bf16 },
+        kv_dtype,
         page_size: 128,
         enable_drafter,
         enable_vision,

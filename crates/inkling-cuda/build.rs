@@ -31,11 +31,15 @@ fn main() {
         "attention_rel_swa.cu",
         "inkling_batch_verify.cu",
         "dflash2_drafter.cu",
+        "inkling_prefill.cu",
         "inkling_runtime.cu",
         "bench_sm121.cu",
     ];
 
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_sm121.h").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_l2.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_pico12_kv12.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_prefill.cuh").display());
     for f in &cu_files {
         println!("cargo:rerun-if-changed={}", kernels_dir.join(f).display());
     }
@@ -95,5 +99,6 @@ fn main() {
         }
     }
     println!("cargo:rustc-link-lib=cudart");
+    println!("cargo:rustc-link-lib=cublas");
     println!("cargo:rustc-link-lib=stdc++");
 }

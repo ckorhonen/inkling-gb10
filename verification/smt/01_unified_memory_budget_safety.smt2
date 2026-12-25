@@ -1,4 +1,4 @@
-; Theorem 1: GB10 Unified Memory Budgeter Safety (Ceiling, Min-KV, Zero-Overflow)
+; Theorem 1: GB10 Unified Memory Budgeter Safety (Ceiling, Min-KV, Zero-Overflow, KV12S & Drafter KV)
 ; Proves by refutation (expected result: unsat).
 (set-logic QF_NIA)
 
@@ -7,6 +7,8 @@
 (declare-const base_bytes Int)
 (declare-const vision_bytes Int)
 (declare-const drafter_bytes Int)
+(declare-const drafter_kv_per_seq Int)
+(declare-const drafter_global_kv_cap Int)
 (declare-const workspace_bytes Int)
 (declare-const n_loras Int)
 (declare-const bytes_per_lora Int)
@@ -25,14 +27,20 @@
 (assert (and (>= os_headroom 0) (<= os_headroom total_unified)))
 (assert (= base_bytes 18889400000))
 (assert (or (= vision_bytes 0) (= vision_bytes 636520000)))
-(assert (or (= drafter_bytes 0) (= drafter_bytes 636500000)))
+; Drafter weights: disabled (0), legacy MTP (607 MiB), DFlash2 FP8 (480 MiB), or DFlash2 BF16 (945 MiB)
+(assert (or (= drafter_bytes 0) (= drafter_bytes 636500000) (= drafter_bytes 503316480) (= drafter_bytes 990904320)))
+; Drafter KV: disabled (0), BF16/Kv12S (40 MiB/seq + 640 MiB cap), or FP8 (20 MiB/seq + 320 MiB cap)
+(assert (or (= drafter_kv_per_seq 0) (= drafter_kv_per_seq 41943040) (= drafter_kv_per_seq 20971520)))
+(assert (or (= drafter_global_kv_cap 0) (= drafter_global_kv_cap 671088640) (= drafter_global_kv_cap 335544320)))
+(assert (=> (= drafter_bytes 0) (and (= drafter_kv_per_seq 0) (= drafter_global_kv_cap 0))))
 (assert (and (>= workspace_bytes 0) (<= workspace_bytes U64_MAX)))
 (assert (and (>= n_loras 0) (<= n_loras 4294967295)))
 (assert (and (>= bytes_per_lora 0) (<= bytes_per_lora U64_MAX)))
 (assert (and (>= max_seqs 1) (<= max_seqs 4294967295)))
 (assert (or (= swa_per_seq 167772160) (= swa_per_seq 83886080)))
 (assert (= sconv_per_seq 3833856))
-(assert (or (= bpt 32768) (= bpt 16384)))
+; Global KV bytes/token: BF16 (32768), KV12S (26832 = 128*208 + 4*52 spill reserve), or FP8 (16384)
+(assert (or (= bpt 32768) (= bpt 26832) (= bpt 16384)))
 (assert (and (>= page_size 1) (<= page_size 4096)))
 (assert (and (>= min_kv_tokens 0) (<= min_kv_tokens 100000000)))
 (assert (=> has_cap (and (>= cap_kv_tokens min_kv_tokens) (<= cap_kv_tokens 100000000))))
@@ -40,16 +48,18 @@
 ; Derived quantities
 (define-fun ceiling () Int (- total_unified os_headroom))
 (define-fun lora_bytes () Int (* n_loras bytes_per_lora))
+(define-fun drafter_kv_bytes () Int (+ (* max_seqs drafter_kv_per_seq) drafter_global_kv_cap))
 (define-fun swa_bytes () Int (* max_seqs swa_per_seq))
 (define-fun sconv_bytes () Int (* max_seqs sconv_per_seq))
 (define-fun bytes_per_page () Int (* bpt page_size))
 (define-fun min_pages () Int (ite (= min_kv_tokens 0) 0 (+ (div (- min_kv_tokens 1) page_size) 1)))
 (define-fun min_kv_bytes () Int (* min_pages bytes_per_page))
-(define-fun fixed_bytes () Int (+ base_bytes vision_bytes drafter_bytes workspace_bytes lora_bytes swa_bytes sconv_bytes))
+(define-fun fixed_bytes () Int (+ base_bytes vision_bytes drafter_bytes drafter_kv_bytes workspace_bytes lora_bytes swa_bytes sconv_bytes))
 (define-fun min_required () Int (+ fixed_bytes min_kv_bytes))
 
 ; Assume plan_memory_budget() returned Ok (checked arithmetic did not overflow and min_required <= ceiling)
 (assert (<= lora_bytes U64_MAX))
+(assert (<= drafter_kv_bytes U64_MAX))
 (assert (<= swa_bytes U64_MAX))
 (assert (<= sconv_bytes U64_MAX))
 (assert (<= fixed_bytes U64_MAX))
@@ -69,11 +79,13 @@
 ;   2. total_allocated >= fixed_bytes (no underflow)
 ;   3. alloc_tokens >= min_kv_tokens
 ;   4. total_allocated <= U64_MAX
+;   5. drafter_kv_bytes accounted inside total_allocated
 (assert (or
     (> total_allocated ceiling)
     (< total_allocated fixed_bytes)
     (< alloc_tokens min_kv_tokens)
     (> total_allocated U64_MAX)
+    (< total_allocated (+ base_bytes vision_bytes drafter_bytes drafter_kv_bytes workspace_bytes))
 ))
 
 (check-sat)

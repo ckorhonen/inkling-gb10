@@ -10,6 +10,7 @@
 //   - Target verification ALWAYS uses exact 200,058 BF16 unembed -> 100% LOSSLESS greedy parity!
 
 #include "inkling_sm121.h"
+#include "inkling_l2.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -95,6 +96,50 @@ __global__ void quantize_hot_vocab_fp8_kernel(
 }
 
 // Mix 4 target features with softmax(fuse_weight)[row, 0..4] + RMSNorm * gamma
+// Strided variant for R13-B M=256 prefill chunks (t_feats laid out as [4, src_stride, 2304])
+__global__ void dflash_mix_ctx_strided_kernel(
+    const float* __restrict__ t_feats,
+    const float* __restrict__ alpha4,
+    const __nv_bfloat16* __restrict__ gamma,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    float* __restrict__ dst_f32,
+    int M, int src_stride, int src_off
+) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int tid = threadIdx.x;
+    float a0 = alpha4[0], a1 = alpha4[1], a2 = alpha4[2], a3 = alpha4[3];
+    __shared__ float s_sq[8];
+    float sq = 0.0f;
+    for (int i = tid; i < D_HIDDEN; i += blockDim.x) {
+        float v = a0 * t_feats[((size_t)0 * src_stride + src_off + m) * D_HIDDEN + i]
+                + a1 * t_feats[((size_t)1 * src_stride + src_off + m) * D_HIDDEN + i]
+                + a2 * t_feats[((size_t)2 * src_stride + src_off + m) * D_HIDDEN + i]
+                + a3 * t_feats[((size_t)3 * src_stride + src_off + m) * D_HIDDEN + i];
+        sq = fmaf(v, v, sq);
+    }
+    sq = d_warp_sum(sq);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_sq[w];
+        s_inv = rsqrtf(tot / (float)D_HIDDEN + D_RMS_EPS);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int i = tid; i < D_HIDDEN; i += blockDim.x) {
+        float v = a0 * t_feats[((size_t)0 * src_stride + src_off + m) * D_HIDDEN + i]
+                + a1 * t_feats[((size_t)1 * src_stride + src_off + m) * D_HIDDEN + i]
+                + a2 * t_feats[((size_t)2 * src_stride + src_off + m) * D_HIDDEN + i]
+                + a3 * t_feats[((size_t)3 * src_stride + src_off + m) * D_HIDDEN + i];
+        float o = v * inv * __bfloat162float(gamma[i]);
+        if (dst_bf16) dst_bf16[(size_t)m * D_HIDDEN + i] = __float2bfloat16(o);
+        if (dst_f32)  dst_f32[(size_t)m * D_HIDDEN + i] = o;
+    }
+}
+
 __global__ void dflash_mix_ctx_kernel(
     const float* __restrict__ t_feats,       // [4, M, 2304]
     const float* __restrict__ alpha4,        // [4]
@@ -473,35 +518,93 @@ struct DFlashLayerGpu {
     __nv_bfloat16* down_proj;
 };
 
+// ===========================================================================
+// R11: 5-Layer `incoai/Inkling-2-Mini-DFlash2` Drafter
+//   - Quantized FP8 E4M3 linears (fc, q/k/v/o, gate/up/down) -> 2x less DRAM!
+//   - Exact 2-tap GroupedDynamicCausalConv (group_size=16, kernel_size=2, G=144)
+//   - 32Q / 8KV attention (G=4): layers [1,3] global (theta=1e6), [0,2,4] SWA-2048 (theta=1e4)
+//   - Batched 1-read 64K FP8 hot-vocab head (all 7 positions in ONE pass!)
+//   - Exact Top-16 + Rank-256 Markov candidate_selector (after_correction softcap 30.0)
+//   - Returns mean top1-top2 confidence margin for adaptive verify-width M!
+// ===========================================================================
+constexpr int D5_LAYERS = 5;
+constexpr int D5_HIDDEN = 2304;
+constexpr int D5_INTER = 6912;
+constexpr int D5_Q_HEADS = 32;
+constexpr int D5_KV_HEADS = 8;
+constexpr int D5_HEAD_DIM = 128;
+constexpr int D5_Q_DIM = 4096;
+constexpr int D5_KV_DIM = 1024;
+constexpr int D5_CONV_G = 144;       // 2304 / 16
+constexpr int D5_CONV_PROJ = 576;    // 2 * 2 * 144
+constexpr int D5_SWA_WIN = 2048;
+constexpr int D5_SEL_RANK = 256;
+constexpr int D5_SEL_TOPK = 16;
+constexpr int D5_CODEBOOK_VOCAB = 201024;
+constexpr int D5_MAX_ATTN_SPLITS = 16;
+constexpr int D5_TOPK_CHUNKS = 128;
+constexpr int D5_DRAFT_POS = 7;      // block positions 1..7
+
+struct DFlashFp8Linear {
+    uint8_t* w_fp8;   // [N, K]
+    float* row_scale; // [N]
+    int N;
+    int K;
+};
+
+struct DFlash2V5LayerGpu {
+    __nv_bfloat16* input_ln;
+    __nv_bfloat16* post_attn_ln;
+    DFlashFp8Linear q_proj;      // [4096, 2304]
+    DFlashFp8Linear k_proj;      // [1024, 2304]
+    DFlashFp8Linear v_proj;      // [1024, 2304]
+    DFlashFp8Linear o_proj;      // [2304, 4096]
+    __nv_bfloat16* q_norm;       // [128]
+    __nv_bfloat16* k_norm;       // [128]
+    __nv_bfloat16* attn_conv_base; // [2, 2, 2304]
+    __nv_bfloat16* attn_conv_proj; // [576, 2304]
+    __nv_bfloat16* mlp_conv_base;  // [2, 2, 2304]
+    __nv_bfloat16* mlp_conv_proj;  // [576, 2304]
+    DFlashFp8Linear gate_proj;   // [6912, 2304]
+    DFlashFp8Linear up_proj;     // [6912, 2304]
+    DFlashFp8Linear down_proj;   // [2304, 6912]
+    bool is_global;
+    float rope_theta;
+    int kv_cap;
+    __nv_bfloat16* ctx_k;        // [kv_cap, 1024]
+    __nv_bfloat16* ctx_v;        // [kv_cap, 1024]
+};
+
 struct DFlashDrafterGpu {
     bool loaded;
+    bool is_v5;
+    // --- Legacy v3 fields ---
     float* d_fuse_alpha;       // [4, 4] (softmaxed)
     __nv_bfloat16* mask_embed; // [2304]
     __nv_bfloat16* final_norm; // [2304]
     DFlashLayerGpu layers[D_LAYERS];
-    // Markov head
     __nv_bfloat16* mkv_dflare_norm;
     __nv_bfloat16* mkv_w1;
     __nv_bfloat16* mkv_rnn_proj_w;
     __nv_bfloat16* mkv_rnn_proj_b;
     __nv_bfloat16* mkv_hidden_out_w;
     __nv_bfloat16* mkv_hidden_out_b;
-    // Hot-vocab FP8 draft head (frequency-sorted 49,152 tokens or full 200,058)
+    // Hot-vocab FP8 draft head (shared between v3 & v5)
     int hot_vocab_n;
     uint8_t* hot_fp8;
     float* hot_scale;
     int32_t* hot_to_vocab;
-    // Drafter Context KV cache (up to ctx_cap tokens per layer)
+    // v3 KV cache
     int ctx_cap;
     __nv_bfloat16* ctx_k[D_LAYERS]; // [ctx_cap, 8, 128]
     __nv_bfloat16* ctx_v[D_LAYERS];
-    // Scratchpads
+    // v3 scratchpads
     float* d_cur;            // [8, 2304]
     __nv_bfloat16* d_norm;   // [8, 2304]
-    __nv_bfloat16* d_q;      // [8, 3072]
+    __nv_bfloat16* d_q;      // [8, 4096] (sized for v5 too!)
     __nv_bfloat16* d_k;      // [8, 1024]
     __nv_bfloat16* d_v;      // [8, 1024]
-    __nv_bfloat16* d_attn;   // [8, 3072]
+    __nv_bfloat16* d_attn;   // [8, 4096] (sized for v5 too!)
     __nv_bfloat16* d_wo;     // [8, 2304]
     __nv_bfloat16* d_gate;   // [8, 9216]
     __nv_bfloat16* d_up;     // [8, 9216]
@@ -515,6 +618,30 @@ struct DFlashDrafterGpu {
     float* d_blk_vals;       // [192]
     int32_t* d_blk_ids;      // [192]
     int32_t* d_draft_toks;   // [8]
+    // --- R11 5-layer DFlash2 v5 fields ---
+    __nv_bfloat16* v5_fc_bf16; // [2304, 9216] kept in BF16 (only runs in inject_context; preserves cross-tap scale fidelity!)
+    __nv_bfloat16* v5_hidden_norm; // [2304]
+    DFlash2V5LayerGpu v5_layers[D5_LAYERS];
+    __nv_bfloat16* v5_sel_hidden_proj; // [256, 2304]
+    __nv_bfloat16* v5_sel_pred_cb;     // [201024, 256]
+    __nv_bfloat16* v5_sel_succ_cb;     // [201024, 256]
+    float v5_softcap;
+    int v5_mask_token_id;
+    // v5 scratchpads
+    __nv_bfloat16* v5_cat9216;   // [8, 9216]
+    __nv_bfloat16* v5_ctx_hid;   // [8, 2304]
+    __nv_bfloat16* v5_delta_w;   // [8, 576]
+    __nv_bfloat16* v5_conv_out;  // [8, 2304]
+    float* v5_part_out;          // [8, 32, 16, 128]
+    float* v5_part_m;            // [8, 32, 16]
+    float* v5_part_l;            // [8, 32, 16]
+    float* v5_hot_logits;        // [7, hot_vocab_n]
+    float* v5_topk_s1_vals;      // [7, 128, 16]
+    int32_t* v5_topk_s1_ids;     // [7, 128, 16]
+    float* v5_topk_vals;         // [7, 16]
+    int32_t* v5_topk_ids;        // [7, 16]
+    __nv_bfloat16* v5_h_proj;    // [7, 256]
+    float* v5_mean_margin;       // [1]
 };
 
 static void* df_alloc_copy(const void* src, size_t nbytes, cudaStream_t stream) {
@@ -529,6 +656,636 @@ extern __global__ void batch_rms_norm_f32_to_bf16_kernel(
     const float* __restrict__ x, const __nv_bfloat16* __restrict__ g,
     __nv_bfloat16* __restrict__ dst, int M, int hidden);
 
+// ---------------------------------------------------------------------------
+// R11 Kernels: 5-Layer DFlash2 FP8 Linears + DynConv + 32Q/8KV Attn + Selector
+// ---------------------------------------------------------------------------
+__global__ void d5_quantize_bf16_to_fp8_kernel(
+    const __nv_bfloat16* __restrict__ src, // [N, K]
+    uint8_t* __restrict__ dst_fp8,         // [N, K]
+    float* __restrict__ dst_scale,         // [N]
+    int N, int K
+) {
+    int r = blockIdx.x;
+    if (r >= N) return;
+    int tid = threadIdx.x; // 256
+    const __nv_bfloat16* row = src + (size_t)r * K;
+    float mx = 0.0f;
+    for (int i = tid; i < K; i += blockDim.x) {
+        mx = fmaxf(mx, fabsf(__bfloat162float(row[i])));
+    }
+    __shared__ float s_mx[8];
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xFFFFFFFFu, mx, off));
+    if ((tid & 31) == 0) s_mx[tid >> 5] = mx;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float m = 1e-6f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, s_mx[w]);
+        float sc = m / 448.0f;
+        dst_scale[r] = sc;
+        s_inv = 1.0f / sc;
+    }
+    __syncthreads();
+    float inv = s_inv;
+    uint8_t* out = dst_fp8 + (size_t)r * K;
+    for (int i = tid; i < K; i += blockDim.x) {
+        out[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(__bfloat162float(row[i]) * inv, __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
+static DFlashFp8Linear d5_upload_quant_fp8(
+    const void* host_bf16, int N, int K,
+    __nv_bfloat16* d_tmp_bf16, cudaStream_t stream
+) {
+    DFlashFp8Linear out{};
+    out.N = N;
+    out.K = K;
+    size_t n_elems = (size_t)N * K;
+    cudaMalloc(&out.w_fp8, n_elems);
+    cudaMalloc(&out.row_scale, (size_t)N * sizeof(float));
+    cudaMemcpyAsync(d_tmp_bf16, host_bf16, n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream);
+    d5_quantize_bf16_to_fp8_kernel<<<N, 256, 0, stream>>>(d_tmp_bf16, out.w_fp8, out.row_scale, N, K);
+    return out;
+}
+
+// Batched FP8 E4M3 linear: reads each FP8 weight row ONCE across all M tokens!
+// Uses uint4 (16 FP8 weights) + L2::evict_first streaming + __nv_cvt_fp8x2_to_halfraw2 + __hfma2
+// with per-chunk FP32 accumulation (zero FP16 overflow!).
+template <int MAX_M, bool OUT_F32>
+__global__ void d5_linear_fp8_batched_kernel(
+    const __nv_bfloat16* __restrict__ x,       // [M, K]
+    const uint8_t* __restrict__ w_fp8,         // [N, K]
+    const float* __restrict__ row_scale,       // [N]
+    int M, int N, int K,
+    __nv_bfloat16* __restrict__ out_bf16,      // [M, N] if !OUT_F32
+    float* __restrict__ out_f32                // [M, N] if OUT_F32
+) {
+    constexpr int WARPS = 4;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * WARPS + warp_id;
+    if (row >= N) return;
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_fp8 + (size_t)row * K);
+    const uint64_t l2_pol = l2_policy_evict_first();
+    int chunks = K / 16;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int c = lane; c < chunks; c += 32) {
+        uint4 wp = ld_stream_evict_first_u4(w4 + c, l2_pol);
+        const uint16_t* w16 = reinterpret_cast<const uint16_t*>(&wp);
+        __half2 hw[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            hw[j] = static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(
+                static_cast<__nv_fp8x2_storage_t>(w16[j]), __NV_E4M3));
+        }
+
+        int k0 = c * 16;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)m * K + k0);
+                uint4 x0 = __ldg(xv + 0), x1 = __ldg(xv + 1);
+                const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                __half2 h0 = __float2half2_rn(0.0f);
+                __half2 h1 = __float2half2_rn(0.0f);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    __half2 hx0 = __float22half2_rn(__bfloat1622float2(xb0[j]));
+                    __half2 hx1 = __float22half2_rn(__bfloat1622float2(xb1[j]));
+                    h0 = __hfma2(hw[j], hx0, h0);
+                    h1 = __hfma2(hw[4 + j], hx1, h1);
+                }
+                float2 f0 = __half22float2(h0);
+                float2 f1 = __half22float2(h1);
+                acc[m] += (f0.x + f0.y) + (f1.x + f1.y);
+            }
+        }
+    }
+
+    float sc = __ldg(row_scale + row);
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = d_warp_sum(acc[m]) * sc;
+            if (lane == 0) {
+                if constexpr (OUT_F32) out_f32[(size_t)m * N + row] = v;
+                else out_bf16[(size_t)m * N + row] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
+static void d5_launch_fp8_bf16(
+    const __nv_bfloat16* x, const DFlashFp8Linear& W, __nv_bfloat16* out, int M, cudaStream_t stream
+) {
+    dim3 grid((W.N + 3) / 4);
+    if (M <= 1) {
+        d5_linear_fp8_batched_kernel<1, false><<<grid, 128, 0, stream>>>(x, W.w_fp8, W.row_scale, M, W.N, W.K, out, nullptr);
+    } else if (M <= 4) {
+        d5_linear_fp8_batched_kernel<4, false><<<grid, 128, 0, stream>>>(x, W.w_fp8, W.row_scale, M, W.N, W.K, out, nullptr);
+    } else {
+        d5_linear_fp8_batched_kernel<8, false><<<grid, 128, 0, stream>>>(x, W.w_fp8, W.row_scale, M, W.N, W.K, out, nullptr);
+    }
+}
+
+// Concatenate 4 target feature taps [4, count, 2304] -> [count, 9216] BF16
+__global__ void d5_pack_4taps_bf16_kernel(
+    const float* __restrict__ t_feats, // [4, count, 2304]
+    __nv_bfloat16* __restrict__ out,   // [count, 9216]
+    int count
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y;
+    int tap = blockIdx.z;
+    if (m >= count || tap >= 4 || i >= D5_HIDDEN) return;
+    float v = t_feats[((size_t)tap * count + m) * D5_HIDDEN + i];
+    out[((size_t)m * 4 + tap) * D5_HIDDEN + i] = __float2bfloat16(v);
+}
+
+// RMSNorm BF16 -> BF16 (grid M, block 256)
+__global__ void d5_rms_norm_bf16_to_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gamma,
+    __nv_bfloat16* __restrict__ dst,
+    int M, int hidden
+) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int tid = threadIdx.x;
+    const __nv_bfloat16* xr = x + (size_t)m * hidden;
+    __nv_bfloat16* dr = dst + (size_t)m * hidden;
+    __shared__ float s_sq[8];
+    float sq = 0.0f;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        float v = __bfloat162float(xr[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = d_warp_sum(sq);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_sq[w];
+        s_inv = rsqrtf(tot / (float)hidden + D_RMS_EPS);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        dr[i] = __float2bfloat16(__bfloat162float(xr[i]) * inv * __bfloat162float(gamma[i]));
+    }
+}
+
+// GroupedDynamicCausalConv (kernel_size = 2, group_size = 16, G = 144)
+__global__ void d5_dyn_conv_bf16_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ base_kernel, // [2, 2, D]
+    const __nv_bfloat16* __restrict__ delta_w,     // [N, 2, 2, G]
+    int N, int D, int G, int group_size, int stage
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y;
+    if (d >= D || i >= N) return;
+    int g = d / group_size;
+    float w0 = __bfloat162float(base_kernel[(stage * 2 + 0) * D + d])
+             + __bfloat162float(delta_w[((i * 2 + stage) * 2 + 0) * G + g]);
+    float acc = w0 * __bfloat162float(x[(size_t)i * D + d]);
+    if (i > 0) {
+        float w1 = __bfloat162float(base_kernel[(stage * 2 + 1) * D + d])
+                 + __bfloat162float(delta_w[((i * 2 + stage) * 2 + 1) * G + g]);
+        acc += w1 * __bfloat162float(x[(size_t)(i - 1) * D + d]);
+    }
+    out[(size_t)i * D + d] = __float2bfloat16(acc);
+}
+
+// Per-head RMSNorm + NeoX RoPE with configurable rope_theta (1e6 global / 1e4 sliding)
+__global__ void d5_head_rmsnorm_rope_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ norm,
+    int pos_base,
+    int M, int n_heads, float rope_theta
+) {
+    int h = blockIdx.x;
+    int m = blockIdx.y;
+    int tid = threadIdx.x; // 64
+    if (h >= n_heads || m >= M) return;
+    __nv_bfloat16* row = x + ((size_t)m * n_heads + h) * D5_HEAD_DIM;
+    float v0 = __bfloat162float(row[tid]);
+    float v1 = __bfloat162float(row[tid + 64]);
+    __shared__ float s_sq[2];
+    float sq = d_warp_sum(v0 * v0 + v1 * v1);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    float inv = rsqrtf((s_sq[0] + s_sq[1]) / (float)D5_HEAD_DIM + D_RMS_EPS);
+    v0 = v0 * inv * __bfloat162float(norm[tid]);
+    v1 = v1 * inv * __bfloat162float(norm[tid + 64]);
+    float angle = (float)(pos_base + m) * powf(rope_theta, -2.0f * (float)tid / (float)D5_HEAD_DIM);
+    float s, c;
+    sincosf(angle, &s, &c);
+    row[tid]      = __float2bfloat16(v0 * c - v1 * s);
+    row[tid + 64] = __float2bfloat16(v1 * c + v0 * s);
+}
+
+__global__ void d5_write_ctx_kv_kernel(
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    int pos_base, int count, int kv_cap
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (i >= D5_KV_DIM || t >= count) return;
+    if (t < count - kv_cap) return;
+    int slot = (pos_base + t) % kv_cap;
+    k_cache[(size_t)slot * D5_KV_DIM + i] = k[(size_t)t * D5_KV_DIM + i];
+    v_cache[(size_t)slot * D5_KV_DIM + i] = v[(size_t)t * D5_KV_DIM + i];
+}
+
+// Block-8 input: embed_norm(embed[anchor]) at row 0, embed_norm(embed[mask_token_id]) at rows 1..7
+__global__ void d5_build_block_input_kernel(
+    const __nv_bfloat16* __restrict__ embed_table,
+    const __nv_bfloat16* __restrict__ embed_norm,
+    int anchor_tok,
+    int mask_tok,
+    float* __restrict__ out_f32 // [8, 2304]
+) {
+    int m = blockIdx.x; // 0..7
+    int tid = threadIdx.x;
+    int tok = (m == 0) ? anchor_tok : mask_tok;
+    const __nv_bfloat16* row = embed_table + (size_t)tok * D5_HIDDEN;
+    float* dst = out_f32 + (size_t)m * D5_HIDDEN;
+    __shared__ float s_sq[8];
+    float sq = 0.0f;
+    for (int i = tid; i < D5_HIDDEN; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = d_warp_sum(sq);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_sq[w];
+        s_inv = rsqrtf(tot / (float)D5_HIDDEN + D_RMS_EPS);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int i = tid; i < D5_HIDDEN; i += blockDim.x) {
+        dst[i] = __bfloat162float(row[i]) * inv * __bfloat162float(embed_norm[i]);
+    }
+}
+
+// 32Q / 8KV (G=4) Flash Split-K Attention over [ctx_KV ; blk_KV] (bidirectional within block-8,
+// per-query sliding window 2048 for layers [0, 2, 4], global for [1, 3]).
+// Grid: (8 KV heads, num_splits, 4 token-pairs), Block: 256 (8 warps = 4 Q-heads x 2 tokens/CTA)
+__global__ void d5_attn_split_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_ctx,
+    const __nv_bfloat16* __restrict__ v_ctx,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    int ctx_len,
+    int window_size,
+    int num_splits,
+    int kv_cap,
+    int is_global,
+    float* __restrict__ part_out, // [8, 32, num_splits, 128]
+    float* __restrict__ part_m,   // [8, 32, num_splits]
+    float* __restrict__ part_l    // [8, 32, num_splits]
+) {
+    constexpr int G = 4;
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id % G;
+    int t_tok = blockIdx.z * 2 + (warp_id / G);
+    int h = kvh * G + g;
+    float inv_sqrt_d = rsqrtf((float)D5_HEAD_DIM);
+
+    uint2 qv = __ldg(reinterpret_cast<const uint2*>(q + ((size_t)t_tok * D5_Q_HEADS + h) * D5_HEAD_DIM) + lane);
+    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float2 q0 = __bfloat1622float2(qp[0]), q1 = __bfloat1622float2(qp[1]);
+    float qr[4] = {q0.x * inv_sqrt_d, q0.y * inv_sqrt_d, q1.x * inv_sqrt_d, q1.y * inv_sqrt_d};
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    int ctx_start = (window_size > 0 && ctx_len > window_size) ? (ctx_len - window_size) : 0;
+    int ctx_count = is_global ? min(ctx_len, kv_cap) : (ctx_len - ctx_start);
+    int total_kv = ctx_count + D_BLOCK;
+    int chunk = (total_kv + num_splits - 1) / num_splits;
+    int t_begin = split * chunk;
+    int t_end = min(total_kv, t_begin + chunk);
+    float m_run = -INFINITY, l_run = 0.0f;
+
+    __shared__ uint4 smem_k[16][16];
+    __shared__ uint4 smem_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    for (int t_tile = t_begin; t_tile < t_end; t_tile += 16) {
+        int tile_len = min(16, t_end - t_tile);
+        int total_vec = tile_len * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_v = idx >= total_vec;
+            int idx2 = is_v ? (idx - total_vec) : idx;
+            int ti = idx2 >> 4;
+            int vi = idx2 & 15;
+            int kv_idx = t_tile + ti;
+            const __nv_bfloat16* base_ptr;
+            uint4 val;
+            if (kv_idx < ctx_count) {
+                int t = (ctx_start + kv_idx) % kv_cap;
+                base_ptr = (is_v ? v_ctx : k_ctx) + (size_t)t * D5_KV_DIM + kvh * D5_HEAD_DIM;
+                const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
+                val = is_global ? ld_stream_evict_first_u4(src, l2_pol) : __ldg(src);
+            } else {
+                int b = kv_idx - ctx_count;
+                base_ptr = (is_v ? v_blk : k_blk) + (size_t)b * D5_KV_DIM + kvh * D5_HEAD_DIM;
+                val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            }
+            if (is_v) smem_v[ti][vi] = val;
+            else smem_k[ti][vi] = val;
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < tile_len; ++ti) {
+            if (window_size > 0 && (ctx_len + t_tok - (ctx_start + t_tile + ti)) >= window_size) continue;
+            uint2 kv = reinterpret_cast<const uint2*>(smem_k[ti])[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
+            float dot = fmaf(qr[0], k0.x, fmaf(qr[1], k0.y, fmaf(qr[2], k1.x, qr[3] * k1.y)));
+            float sc = d_warp_allreduce(dot);
+            float m_new = fmaxf(m_run, sc);
+            float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
+            float p = __expf(sc - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+            uint2 vv = reinterpret_cast<const uint2*>(smem_v[ti])[lane];
+            const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+            float2 v0 = __bfloat1622float2(vp[0]), v1 = __bfloat1622float2(vp[1]);
+            acc[0] = fmaf(acc[0], alpha, p * v0.x);
+            acc[1] = fmaf(acc[1], alpha, p * v0.y);
+            acc[2] = fmaf(acc[2], alpha, p * v1.x);
+            acc[3] = fmaf(acc[3], alpha, p * v1.y);
+        }
+        __syncthreads();
+    }
+
+    size_t pidx = ((size_t)t_tok * D5_Q_HEADS + h) * num_splits + split;
+    reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    if (lane == 0) {
+        part_m[pidx] = m_run;
+        part_l[pidx] = l_run;
+    }
+}
+
+__global__ void d5_attn_split_stage2_kernel(
+    const float* __restrict__ part_out,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    int num_splits,
+    __nv_bfloat16* __restrict__ out
+) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int d = threadIdx.x; // 128
+    size_t row = ((size_t)t * D5_Q_HEADS + h) * num_splits;
+    float m_max = -INFINITY;
+    for (int s = 0; s < num_splits; ++s) m_max = fmaxf(m_max, part_m[row + s]);
+    float l_sum = 0.0f, o_sum = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        float ms = part_m[row + s];
+        if (ms > -INFINITY) {
+            float w = __expf(ms - m_max);
+            l_sum += part_l[row + s] * w;
+            o_sum += part_out[(row + s) * D5_HEAD_DIM + d] * w;
+        }
+    }
+    out[((size_t)t * D5_Q_HEADS + h) * D5_HEAD_DIM + d] = __float2bfloat16(l_sum > 0.0f ? (o_sum / l_sum) : 0.0f);
+}
+
+__device__ __forceinline__ void d5_warp_reduce_argmax(float& val, int32_t& idx) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, val, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
+        if (ov > val || (ov == val && oi < idx)) { val = ov; idx = oi; }
+    }
+}
+
+// Stage 1 Top-16 over [7, hot_vocab_n] FP32 logits (maps local index -> global vocab ID via hot_to_vocab!)
+__global__ void d5_topk16_stage1_kernel(
+    float* __restrict__ s1_vals,
+    int32_t* __restrict__ s1_ids,
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ hot_to_vocab,
+    int V,
+    int num_chunks
+) {
+    int chunk = blockIdx.x;
+    int row = blockIdx.y;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    constexpr int MAX_LOCAL = 8; // 128 * 256 * 8 = 262,144 >= 200,058!
+    float lv[MAX_LOCAL];
+    int32_t li[MAX_LOCAL];
+    int csize = (V + num_chunks - 1) / num_chunks;
+    int start = chunk * csize;
+    int end = min(V, start + csize);
+    const float* rptr = logits + (size_t)row * V;
+    int count = 0;
+    for (int idx = start + tid; idx < end && count < MAX_LOCAL; idx += blockDim.x) {
+        float v = rptr[idx];
+        lv[count] = isfinite(v) ? v : (v > 0 ? INFINITY : -INFINITY);
+        li[count] = hot_to_vocab[idx];
+        count++;
+    }
+    for (int c = count; c < MAX_LOCAL; ++c) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
+
+    __shared__ float smem_v[8];
+    __shared__ int32_t smem_i[8];
+    __shared__ int32_t chosen_id;
+    int obase = (row * num_chunks + chunk) * D5_SEL_TOPK;
+
+    for (int k = 0; k < D5_SEL_TOPK; ++k) {
+        float bv = -INFINITY; int32_t bi = INT32_MAX;
+        for (int c = 0; c < count; ++c) {
+            if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; }
+        }
+        d5_warp_reduce_argmax(bv, bi);
+        if (lane == 0) { smem_v[warp] = bv; smem_i[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? smem_v[lane] : -INFINITY;
+            int32_t wi = (lane < 8) ? smem_i[lane] : INT32_MAX;
+            d5_warp_reduce_argmax(wv, wi);
+            if (lane == 0) {
+                s1_vals[obase + k] = wv;
+                s1_ids[obase + k] = wi;
+                chosen_id = wi;
+            }
+        }
+        __syncthreads();
+        int32_t tgt = chosen_id;
+        for (int c = 0; c < count; ++c) if (li[c] == tgt) lv[c] = -INFINITY;
+    }
+}
+
+__global__ void d5_topk16_stage2_kernel(
+    float* __restrict__ top_vals,
+    int32_t* __restrict__ top_ids,
+    const float* __restrict__ s1_vals,
+    const int32_t* __restrict__ s1_ids,
+    int num_cands
+) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    constexpr int MAX_LOCAL = 8; // 256 * 8 = 2048 == 128 * 16
+    float lv[MAX_LOCAL];
+    int32_t li[MAX_LOCAL];
+    const float* iv = s1_vals + (size_t)row * num_cands;
+    const int32_t* ii = s1_ids + (size_t)row * num_cands;
+    int count = 0;
+    for (int idx = tid; idx < num_cands && count < MAX_LOCAL; idx += blockDim.x) {
+        lv[count] = iv[idx]; li[count] = ii[idx]; count++;
+    }
+    for (int c = count; c < MAX_LOCAL; ++c) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
+
+    __shared__ float smem_v[8];
+    __shared__ int32_t smem_i[8];
+    __shared__ int32_t chosen_id;
+    int obase = row * D5_SEL_TOPK;
+
+    for (int k = 0; k < D5_SEL_TOPK; ++k) {
+        float bv = -INFINITY; int32_t bi = INT32_MAX;
+        for (int c = 0; c < count; ++c) {
+            if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; }
+        }
+        d5_warp_reduce_argmax(bv, bi);
+        if (lane == 0) { smem_v[warp] = bv; smem_i[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? smem_v[lane] : -INFINITY;
+            int32_t wi = (lane < 8) ? smem_i[lane] : INT32_MAX;
+            d5_warp_reduce_argmax(wv, wi);
+            if (lane == 0) {
+                top_vals[obase + k] = wv;
+                top_ids[obase + k] = wi;
+                chosen_id = wi;
+            }
+        }
+        __syncthreads();
+        int32_t tgt = chosen_id;
+        for (int c = 0; c < count; ++c) if (li[c] == tgt) lv[c] = -INFINITY;
+    }
+}
+
+// Sequential Rank-256 Markov CandidateSelector (selector_softcap_mode="after_correction", softcap=30.0)
+// Also writes mean top1-top2 confidence margin to *out_mean_margin for adaptive verify-width M!
+__global__ void d5_select_step_f32_kernel(
+    int32_t* __restrict__ out_tokens,     // [M + 1]
+    float* __restrict__ out_mean_margin,  // [1]
+    const int32_t* __restrict__ top_ids,  // [M, 16]
+    const float* __restrict__ top_vals,   // [M, 16]
+    const __nv_bfloat16* __restrict__ h_proj,  // [M, 256] BF16
+    const __nv_bfloat16* __restrict__ pred_cb, // [201024, 256] BF16
+    const __nv_bfloat16* __restrict__ succ_cb, // [201024, 256] BF16
+    float softcap,
+    int anchor_tok,
+    int M, int vocab_valid
+) {
+    int tid = threadIdx.x; // 256
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_q[256];
+    __shared__ float cand_scores[16];
+    __shared__ int32_t prev_token;
+    __shared__ float margin_sum;
+
+    if (tid == 0) {
+        prev_token = anchor_tok;
+        out_tokens[0] = anchor_tok;
+        margin_sum = 0.0f;
+    }
+    __syncthreads();
+
+    for (int p = 0; p < M; ++p) {
+        int32_t prev = prev_token;
+        bool valid_prev = (prev >= 0 && prev < D5_CODEBOOK_VOCAB);
+        smem_q[tid] = valid_prev
+            ? (__bfloat162float(pred_cb[(size_t)prev * D5_SEL_RANK + tid]) *
+               __bfloat162float(h_proj[(size_t)p * D5_SEL_RANK + tid]))
+            : 0.0f;
+        __syncthreads();
+
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int j = warp + pass * 8;
+            int32_t cand = top_ids[p * 16 + j];
+            if (cand < 0 || cand >= vocab_valid || cand >= D5_CODEBOOK_VOCAB) {
+                if (lane == 0) cand_scores[j] = -INFINITY;
+                continue;
+            }
+            float dot = 0.0f;
+            const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int r = lane + k * 32;
+                dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+            }
+            dot = d_warp_sum(dot);
+            if (lane == 0) {
+                float score = top_vals[p * 16 + j] + dot;
+                if (softcap > 0.0f && isfinite(score)) {
+                    score = softcap * tanhf(score / softcap);
+                }
+                cand_scores[j] = score;
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float v = (lane < 16) ? cand_scores[lane] : -INFINITY;
+            int32_t id = (lane < 16) ? top_ids[p * 16 + lane] : INT32_MAX;
+            float bv = v; int32_t bi = id;
+            d5_warp_reduce_argmax(bv, bi);
+            bv = __shfl_sync(0xFFFFFFFFu, bv, 0);
+            bi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            float v2 = (lane < 16 && id != bi) ? v : -INFINITY;
+            int32_t i2 = (lane < 16 && id != bi) ? id : INT32_MAX;
+            d5_warp_reduce_argmax(v2, i2);
+            if (lane == 0) {
+                int32_t pick = (bi >= 0 && bi < vocab_valid) ? bi : anchor_tok;
+                prev_token = pick;
+                out_tokens[p + 1] = pick;
+                float marg = (isfinite(bv) && isfinite(v2)) ? (bv - v2) : 0.0f;
+                margin_sum += marg;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0 && out_mean_margin != nullptr) {
+        *out_mean_margin = (M > 0) ? (margin_sum / (float)M) : 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified v3 / v5 Lifecycle & Inference Entrypoints
+// ---------------------------------------------------------------------------
 void dflash_init(
     DFlashDrafterGpu* df,
     const InklingDFlashUpload* up,
@@ -537,6 +1294,7 @@ void dflash_init(
     cudaStream_t stream
 ) {
     memset(df, 0, sizeof(*df));
+    df->is_v5 = false;
     df->ctx_cap = ctx_cap;
 
     // Softmax each of the 4 rows of fuse_weight [4, 4] BF16 -> FP32
@@ -639,49 +1397,301 @@ DFlashDrafterGpu* dflash_create_and_init(
     return df;
 }
 
+DFlashDrafterGpu* dflash2_v5_create_and_init(
+    const InklingDFlash2V5Upload* up,
+    const __nv_bfloat16* target_unembed,
+    int ctx_cap,
+    cudaStream_t stream
+) {
+    auto* df = new DFlashDrafterGpu();
+    memset(df, 0, sizeof(*df));
+    df->is_v5 = true;
+    df->ctx_cap = ctx_cap;
+    df->v5_softcap = (up->final_logit_softcap > 0.0f) ? up->final_logit_softcap : 30.0f;
+    df->v5_mask_token_id = up->mask_token_id;
+
+    // Temporary BF16 staging buffer for on-load FP8 quantization (largest FP8 matrix: gate/up [6912, 2304] = 31.8 MB)
+    __nv_bfloat16* d_stage = nullptr;
+    cudaMalloc(&d_stage, (size_t)D5_INTER * D5_HIDDEN * sizeof(__nv_bfloat16));
+
+    df->v5_fc_bf16 = static_cast<__nv_bfloat16*>(df_alloc_copy(up->fc_weight, (size_t)D5_HIDDEN * 9216 * sizeof(__nv_bfloat16), stream));
+    df->v5_hidden_norm = static_cast<__nv_bfloat16*>(df_alloc_copy(up->hidden_norm, D5_HIDDEN * 2, stream));
+    df->final_norm = static_cast<__nv_bfloat16*>(df_alloc_copy(up->final_norm, D5_HIDDEN * 2, stream));
+
+    for (int l = 0; l < D5_LAYERS; ++l) {
+        auto& L = df->v5_layers[l];
+        const auto& S = up->layers[l];
+        L.is_global = (l == 1 || l == 3);
+        L.rope_theta = L.is_global ? 1000000.0f : 10000.0f;
+        L.kv_cap = L.is_global ? ctx_cap : (ctx_cap < D5_SWA_WIN ? ctx_cap : D5_SWA_WIN);
+
+        L.input_ln     = static_cast<__nv_bfloat16*>(df_alloc_copy(S.input_ln, D5_HIDDEN * 2, stream));
+        L.post_attn_ln = static_cast<__nv_bfloat16*>(df_alloc_copy(S.post_attn_ln, D5_HIDDEN * 2, stream));
+        L.q_proj       = d5_upload_quant_fp8(S.q_proj, D5_Q_DIM, D5_HIDDEN, d_stage, stream);
+        L.k_proj       = d5_upload_quant_fp8(S.k_proj, D5_KV_DIM, D5_HIDDEN, d_stage, stream);
+        L.v_proj       = d5_upload_quant_fp8(S.v_proj, D5_KV_DIM, D5_HIDDEN, d_stage, stream);
+        L.o_proj       = d5_upload_quant_fp8(S.o_proj, D5_HIDDEN, D5_Q_DIM, d_stage, stream);
+        L.q_norm       = static_cast<__nv_bfloat16*>(df_alloc_copy(S.q_norm, D5_HEAD_DIM * 2, stream));
+        L.k_norm       = static_cast<__nv_bfloat16*>(df_alloc_copy(S.k_norm, D5_HEAD_DIM * 2, stream));
+        L.attn_conv_base = static_cast<__nv_bfloat16*>(df_alloc_copy(S.attn_conv_base, 2 * 2 * D5_HIDDEN * 2, stream));
+        L.attn_conv_proj = static_cast<__nv_bfloat16*>(df_alloc_copy(S.attn_conv_proj, (size_t)D5_CONV_PROJ * D5_HIDDEN * 2, stream));
+        L.mlp_conv_base  = static_cast<__nv_bfloat16*>(df_alloc_copy(S.mlp_conv_base, 2 * 2 * D5_HIDDEN * 2, stream));
+        L.mlp_conv_proj  = static_cast<__nv_bfloat16*>(df_alloc_copy(S.mlp_conv_proj, (size_t)D5_CONV_PROJ * D5_HIDDEN * 2, stream));
+        L.gate_proj    = d5_upload_quant_fp8(S.gate_proj, D5_INTER, D5_HIDDEN, d_stage, stream);
+        L.up_proj      = d5_upload_quant_fp8(S.up_proj, D5_INTER, D5_HIDDEN, d_stage, stream);
+        L.down_proj    = d5_upload_quant_fp8(S.down_proj, D5_HIDDEN, D5_INTER, d_stage, stream);
+        cudaMalloc(&L.ctx_k, (size_t)L.kv_cap * D5_KV_DIM * 2);
+        cudaMalloc(&L.ctx_v, (size_t)L.kv_cap * D5_KV_DIM * 2);
+    }
+    cudaStreamSynchronize(stream);
+    cudaFree(d_stage);
+
+    df->v5_sel_hidden_proj = static_cast<__nv_bfloat16*>(df_alloc_copy(up->sel_hidden_proj, (size_t)D5_SEL_RANK * D5_HIDDEN * 2, stream));
+    df->v5_sel_pred_cb     = static_cast<__nv_bfloat16*>(df_alloc_copy(up->sel_pred_cb, (size_t)D5_CODEBOOK_VOCAB * D5_SEL_RANK * 2, stream));
+    df->v5_sel_succ_cb     = static_cast<__nv_bfloat16*>(df_alloc_copy(up->sel_succ_cb, (size_t)D5_CODEBOOK_VOCAB * D5_SEL_RANK * 2, stream));
+
+    // Quantize 64K FP8 hot-vocab head (or fallback full 200,058)
+    std::vector<int32_t> h_hot;
+    if (up->hot_vocab_ids && up->hot_vocab_n > 0) {
+        h_hot.assign(up->hot_vocab_ids, up->hot_vocab_ids + up->hot_vocab_n);
+    } else {
+        h_hot.resize(D_FULL_VOCAB);
+        for (int i = 0; i < D_FULL_VOCAB; ++i) h_hot[i] = i;
+    }
+    df->hot_vocab_n = static_cast<int>(h_hot.size());
+    cudaMalloc(&df->hot_fp8, (size_t)df->hot_vocab_n * D5_HIDDEN);
+    cudaMalloc(&df->hot_scale, df->hot_vocab_n * sizeof(float));
+    df->hot_to_vocab = static_cast<int32_t*>(df_alloc_copy(h_hot.data(), h_hot.size() * sizeof(int32_t), stream));
+    quantize_hot_vocab_fp8_kernel<<<df->hot_vocab_n, 256, 0, stream>>>(
+        target_unembed, df->hot_to_vocab, df->hot_vocab_n, df->hot_fp8, df->hot_scale);
+
+    // Scratchpads
+    cudaMalloc(&df->d_cur, D_BLOCK * D5_HIDDEN * sizeof(float));
+    cudaMalloc(&df->d_norm, D_BLOCK * D5_HIDDEN * 2);
+    cudaMalloc(&df->d_q, D_BLOCK * D5_Q_DIM * 2);
+    cudaMalloc(&df->d_k, D_BLOCK * D5_KV_DIM * 2);
+    cudaMalloc(&df->d_v, D_BLOCK * D5_KV_DIM * 2);
+    cudaMalloc(&df->d_attn, D_BLOCK * D5_Q_DIM * 2);
+    cudaMalloc(&df->d_wo, D_BLOCK * D5_HIDDEN * 2);
+    cudaMalloc(&df->d_gate, D_BLOCK * D5_INTER * 2);
+    cudaMalloc(&df->d_up, D_BLOCK * D5_INTER * 2);
+    cudaMalloc(&df->d_mlp, D_BLOCK * D5_HIDDEN * 2);
+    cudaMalloc(&df->d_draft_toks, D_BLOCK * sizeof(int32_t));
+    cudaMalloc(&df->v5_cat9216, D_BLOCK * 9216 * 2);
+    cudaMalloc(&df->v5_ctx_hid, D_BLOCK * D5_HIDDEN * 2);
+    cudaMalloc(&df->v5_delta_w, D_BLOCK * D5_CONV_PROJ * 2);
+    cudaMalloc(&df->v5_conv_out, D_BLOCK * D5_HIDDEN * 2);
+    cudaMalloc(&df->v5_part_out, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * D5_HEAD_DIM * sizeof(float));
+    cudaMalloc(&df->v5_part_m, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float));
+    cudaMalloc(&df->v5_part_l, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float));
+    cudaMalloc(&df->v5_hot_logits, (size_t)D5_DRAFT_POS * df->hot_vocab_n * sizeof(float));
+    cudaMalloc(&df->v5_topk_s1_vals, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(float));
+    cudaMalloc(&df->v5_topk_s1_ids, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(int32_t));
+    cudaMalloc(&df->v5_topk_vals, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(float));
+    cudaMalloc(&df->v5_topk_ids, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t));
+    cudaMalloc(&df->v5_h_proj, (size_t)D5_DRAFT_POS * D5_SEL_RANK * 2);
+    cudaMalloc(&df->v5_mean_margin, sizeof(float));
+
+    df->loaded = true;
+    cudaStreamSynchronize(stream);
+    return df;
+}
+
+__global__ void d5_pack_4taps_bf16_strided_kernel(
+    const float* __restrict__ t_feats, // [4, src_stride, 2304]
+    __nv_bfloat16* __restrict__ out,   // [count, 4 * 2304]
+    int count,
+    int src_stride,
+    int src_off
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y;
+    int tap = blockIdx.z;
+    if (m >= count || tap >= 4 || i >= D5_HIDDEN) return;
+    float v = t_feats[((size_t)tap * src_stride + src_off + m) * D5_HIDDEN + i];
+    out[((size_t)m * 4 + tap) * D5_HIDDEN + i] = __float2bfloat16(v);
+}
+
 // Inject `count` accepted tokens' target features `t_feats [4, count, 2304]` into drafter KV cache at `pos_base`
-// and store last token's `f_rnn` at `df->d_f_rnn` for next draft block!
+// Supports arbitrary `count` (chunks by D_BLOCK=8 for R13-B M=256 prefill; decode path stays zero-overhead!).
 void dflash_inject_context(
     DFlashDrafterGpu* df,
-    const float* t_feats, // [4, count, 2304] (stride along M = feat_stride)
+    const float* t_feats,
     int count,
     int pos_base,
     cudaStream_t stream
 ) {
-    if (!df->loaded || count <= 0 || pos_base + count > df->ctx_cap) return;
-    // Compute f_rnn for all count tokens (we'll read slot count-1 during draft)
-    dflash_mix_ctx_kernel<<<count, 256, 0, stream>>>(
-        t_feats, df->d_fuse_alpha + 12, df->mkv_dflare_norm, nullptr, df->d_f_rnn, count);
+    if (!df->loaded || count <= 0) return;
 
-    for (int l = 0; l < D_LAYERS; ++l) {
-        const auto& L = df->layers[l];
-        dflash_mix_ctx_kernel<<<count, 256, 0, stream>>>(
-            t_feats, df->d_fuse_alpha + l * 4, L.dflare_norm, df->d_norm, nullptr, count);
-        __nv_bfloat16* kd = df->ctx_k[l] + (size_t)pos_base * D_KV_DIM;
-        __nv_bfloat16* vd = df->ctx_v[l] + (size_t)pos_base * D_KV_DIM;
-        launch_dense_gemm_bf16(df->d_norm, L.k_proj_ctx, kd, count, D_KV_DIM, D_HIDDEN, 1, stream);
-        launch_dense_gemm_bf16(df->d_norm, L.v_proj_ctx, vd, count, D_KV_DIM, D_HIDDEN, 1, stream);
-        dflash_head_rmsnorm_rope_kernel<<<dim3(D_KV_HEADS, count), 64, 0, stream>>>(
-            kd, L.k_norm_ctx, pos_base, count, D_KV_HEADS);
+    if (df->is_v5) {
+        for (int off = 0; off < count; off += D_BLOCK) {
+            int ch = (count - off < D_BLOCK) ? (count - off) : D_BLOCK;
+            int pb = pos_base + off;
+            if (off == 0 && count <= D_BLOCK) {
+                d5_pack_4taps_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, ch, 4), 256, 0, stream>>>(
+                    t_feats, df->v5_cat9216, ch);
+            } else {
+                d5_pack_4taps_bf16_strided_kernel<<<dim3((D5_HIDDEN + 255) / 256, ch, 4), 256, 0, stream>>>(
+                    t_feats, df->v5_cat9216, ch, count, off);
+            }
+            launch_dense_gemm_bf16(df->v5_cat9216, df->v5_fc_bf16, df->v5_ctx_hid, ch, D5_HIDDEN, 9216, 1, stream);
+            d5_rms_norm_bf16_to_bf16_kernel<<<ch, 256, 0, stream>>>(
+                df->v5_ctx_hid, df->v5_hidden_norm, df->d_norm, ch, D5_HIDDEN);
+            for (int l = 0; l < D5_LAYERS; ++l) {
+                const auto& L = df->v5_layers[l];
+                // Sliding layers [0, 2, 4] always wrap cleanly in their 2048-slot ring buffer;
+                // only guard global layers [1, 3] against exceeding kv_cap.
+                if (L.is_global && pb + ch > L.kv_cap) continue;
+                d5_launch_fp8_bf16(df->d_norm, L.k_proj, df->d_k, ch, stream);
+                d5_launch_fp8_bf16(df->d_norm, L.v_proj, df->d_v, ch, stream);
+                d5_head_rmsnorm_rope_kernel<<<dim3(D5_KV_HEADS, ch), 64, 0, stream>>>(
+                    df->d_k, L.k_norm, pb, ch, D5_KV_HEADS, L.rope_theta);
+                d5_write_ctx_kv_kernel<<<dim3((D5_KV_DIM + 255) / 256, ch), 256, 0, stream>>>(
+                    df->d_k, df->d_v, L.ctx_k, L.ctx_v, pb, ch, L.kv_cap);
+            }
+        }
+        return;
+    }
+
+    if (pos_base + count > df->ctx_cap) return;
+
+    // Legacy 3-layer MTP/DFlash2 path (also safe for count > D_BLOCK by chunking!)
+    for (int off = 0; off < count; off += D_BLOCK) {
+        int ch = (count - off < D_BLOCK) ? (count - off) : D_BLOCK;
+        int pb = pos_base + off;
+        if (count <= D_BLOCK) {
+            dflash_mix_ctx_kernel<<<ch, 256, 0, stream>>>(
+                t_feats, df->d_fuse_alpha + 12, df->mkv_dflare_norm, nullptr, df->d_f_rnn, ch);
+        } else {
+            dflash_mix_ctx_strided_kernel<<<ch, 256, 0, stream>>>(
+                t_feats, df->d_fuse_alpha + 12, df->mkv_dflare_norm, nullptr, df->d_f_rnn, ch, count, off);
+        }
+        for (int l = 0; l < D_LAYERS; ++l) {
+            const auto& L = df->layers[l];
+            if (count <= D_BLOCK) {
+                dflash_mix_ctx_kernel<<<ch, 256, 0, stream>>>(
+                    t_feats, df->d_fuse_alpha + l * 4, L.dflare_norm, df->d_norm, nullptr, ch);
+            } else {
+                dflash_mix_ctx_strided_kernel<<<ch, 256, 0, stream>>>(
+                    t_feats, df->d_fuse_alpha + l * 4, L.dflare_norm, df->d_norm, nullptr, ch, count, off);
+            }
+            __nv_bfloat16* kd = df->ctx_k[l] + (size_t)pb * D_KV_DIM;
+            __nv_bfloat16* vd = df->ctx_v[l] + (size_t)pb * D_KV_DIM;
+            launch_dense_gemm_bf16(df->d_norm, L.k_proj_ctx, kd, ch, D_KV_DIM, D_HIDDEN, 1, stream);
+            launch_dense_gemm_bf16(df->d_norm, L.v_proj_ctx, vd, ch, D_KV_DIM, D_HIDDEN, 1, stream);
+            dflash_head_rmsnorm_rope_kernel<<<dim3(D_KV_HEADS, ch), 64, 0, stream>>>(
+                kd, L.k_norm_ctx, pb, ch, D_KV_HEADS);
+        }
     }
 }
 
 // Draft 7 speculative tokens starting from `anchor_tok` at position `anchor_pos` (ctx_len = anchor_pos)
-void dflash_draft_block8(
+void dflash_draft_block8_conf(
     DFlashDrafterGpu* df,
     const __nv_bfloat16* target_embed,
     const __nv_bfloat16* target_embed_norm,
     int anchor_tok,
     int anchor_pos,
     int last_f_rnn_idx,
-    int32_t* out_draft_host, // [8]: [anchor_tok, d1, d2, d3, d4, d5, d6, d7]
+    int32_t* out_draft_host,    // [8]: [anchor_tok, d1..d7]
+    float* out_mean_margin_host,// optional [1]
     cudaStream_t stream
 ) {
-    // 1. Build block-8 input [anchor, mask x 7]
+    if (df->is_v5) {
+        // 1. Build block-8 input [embed_norm(anchor), embed_norm(mask_token_id) x 7]
+        d5_build_block_input_kernel<<<D_BLOCK, 256, 0, stream>>>(
+            target_embed, target_embed_norm, anchor_tok, df->v5_mask_token_id, df->d_cur);
+
+        // 2. Run 5 FP8-linear DFlash2 layers with 2-tap GroupedDynamicCausalConv & 32Q/8KV attention
+        for (int l = 0; l < D5_LAYERS; ++l) {
+            const auto& L = df->v5_layers[l];
+            batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
+                df->d_cur, L.input_ln, df->d_norm, D_BLOCK, D5_HIDDEN);
+            launch_dense_gemm_bf16(df->d_norm, L.attn_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_norm, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
+
+            d5_launch_fp8_bf16(df->v5_conv_out, L.q_proj, df->d_q, D_BLOCK, stream);
+            d5_launch_fp8_bf16(df->v5_conv_out, L.k_proj, df->d_k, D_BLOCK, stream);
+            d5_launch_fp8_bf16(df->v5_conv_out, L.v_proj, df->d_v, D_BLOCK, stream);
+            d5_head_rmsnorm_rope_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), 64, 0, stream>>>(
+                df->d_q, L.q_norm, anchor_pos, D_BLOCK, D5_Q_HEADS, L.rope_theta);
+            d5_head_rmsnorm_rope_kernel<<<dim3(D5_KV_HEADS, D_BLOCK), 64, 0, stream>>>(
+                df->d_k, L.k_norm, anchor_pos, D_BLOCK, D5_KV_HEADS, L.rope_theta);
+
+            int win = L.is_global ? 0 : D5_SWA_WIN;
+            int splits = L.is_global
+                ? ((anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16))
+                : ((anchor_pos <= 256) ? 2 : 4);
+            d5_attn_split_stage1_kernel<<<dim3(D5_KV_HEADS, splits, 4), 256, 0, stream>>>(
+                df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
+                anchor_pos, win, splits, L.kv_cap, L.is_global ? 1 : 0,
+                df->v5_part_out, df->v5_part_m, df->v5_part_l);
+            d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), D5_HEAD_DIM, 0, stream>>>(
+                df->v5_part_out, df->v5_part_m, df->v5_part_l, splits, df->d_attn);
+
+            d5_launch_fp8_bf16(df->d_attn, L.o_proj, df->d_wo, D_BLOCK, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_wo, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 1);
+            dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+                df->d_cur, df->v5_conv_out, D_BLOCK * D5_HIDDEN);
+
+            // MLP block
+            batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
+                df->d_cur, L.post_attn_ln, df->d_norm, D_BLOCK, D5_HIDDEN);
+            launch_dense_gemm_bf16(df->d_norm, L.mlp_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_norm, L.mlp_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
+
+            d5_launch_fp8_bf16(df->v5_conv_out, L.gate_proj, df->d_gate, D_BLOCK, stream);
+            d5_launch_fp8_bf16(df->v5_conv_out, L.up_proj, df->d_up, D_BLOCK, stream);
+            dflash_swiglu_bf16_kernel<<<(D_BLOCK * D5_INTER + 255) / 256, 256, 0, stream>>>(
+                df->d_gate, df->d_up, df->d_gate, D_BLOCK * D5_INTER);
+            d5_launch_fp8_bf16(df->d_gate, L.down_proj, df->d_mlp, D_BLOCK, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_mlp, L.mlp_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 1);
+            dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+                df->d_cur, df->v5_conv_out, D_BLOCK * D5_HIDDEN);
+        }
+
+        // 3. Final norm -> hidden [8, 2304]
+        batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
+            df->d_cur, df->final_norm, df->d_norm, D_BLOCK, D5_HIDDEN);
+
+        // 4. ONE batched 64K FP8 hot-vocab head pass across ALL 7 draft positions [1..7] (7x less DRAM!)
+        const __nv_bfloat16* h_draft = df->d_norm + D5_HIDDEN;
+        d5_linear_fp8_batched_kernel<8, true><<<(df->hot_vocab_n + 3) / 4, 128, 0, stream>>>(
+            h_draft, df->hot_fp8, df->hot_scale,
+            D5_DRAFT_POS, df->hot_vocab_n, D5_HIDDEN, nullptr, df->v5_hot_logits);
+
+        // 5. Exact Top-16 over [7, hot_vocab_n] -> global vocab IDs
+        d5_topk16_stage1_kernel<<<dim3(D5_TOPK_CHUNKS, D5_DRAFT_POS), 256, 0, stream>>>(
+            df->v5_topk_s1_vals, df->v5_topk_s1_ids,
+            df->v5_hot_logits, df->hot_to_vocab, df->hot_vocab_n, D5_TOPK_CHUNKS);
+        d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
+            df->v5_topk_vals, df->v5_topk_ids,
+            df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+
+        // 6. candidate_selector.hidden_projection [7, 256] + sequential Rank-256 Markov selector
+        launch_dense_gemm_bf16(h_draft, df->v5_sel_hidden_proj, df->v5_h_proj, D5_DRAFT_POS, D5_SEL_RANK, D5_HIDDEN, 1, stream);
+        d5_select_step_f32_kernel<<<1, 256, 0, stream>>>(
+            df->d_draft_toks, df->v5_mean_margin,
+            df->v5_topk_ids, df->v5_topk_vals,
+            df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
+            df->v5_softcap, anchor_tok, D5_DRAFT_POS, D_FULL_VOCAB);
+
+        cudaMemcpyAsync(out_draft_host, df->d_draft_toks, D_BLOCK * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        if (out_mean_margin_host) {
+            cudaMemcpyAsync(out_mean_margin_host, df->v5_mean_margin, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        }
+        cudaStreamSynchronize(stream);
+        return;
+    }
+
+    // Legacy 3-layer MTP/DFlash2 draft path
     dflash_build_block_input_kernel<<<D_BLOCK, 256, 0, stream>>>(
         target_embed, target_embed_norm, df->mask_embed, anchor_tok, df->d_cur);
 
-    // 2. Run 3 dense BF16 drafter layers
     for (int l = 0; l < D_LAYERS; ++l) {
         const auto& L = df->layers[l];
         batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(df->d_cur, L.input_ln, df->d_norm, D_BLOCK, D_HIDDEN);
@@ -707,10 +1717,8 @@ void dflash_draft_block8(
         dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D_HIDDEN + 255) / 256, 256, 0, stream>>>(df->d_cur, df->d_mlp, D_BLOCK * D_HIDDEN);
     }
 
-    // 3. Final norm -> hidden [8, 2304] in df->d_norm
     batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(df->d_cur, df->final_norm, df->d_norm, D_BLOCK, D_HIDDEN);
 
-    // 4. Multi-SM Parallel Markov RNN head chained across i = 1..7 + Hot-Vocab FP8 argmax!
     cudaMemsetAsync(df->d_rnn_state, 0, D_MARKOV_RANK * sizeof(float), stream);
     cudaMemcpyAsync(df->d_draft_toks, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     const float* f_rnn_anchor = df->d_f_rnn + (size_t)last_f_rnn_idx * D_HIDDEN;
@@ -732,8 +1740,22 @@ void dflash_draft_block8(
             df->d_blk_vals, df->d_blk_ids, 192, df->d_draft_toks + i);
     }
 
+    if (out_mean_margin_host) *out_mean_margin_host = 0.0f;
     cudaMemcpyAsync(out_draft_host, df->d_draft_toks, D_BLOCK * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
+}
+
+void dflash_draft_block8(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int anchor_tok,
+    int anchor_pos,
+    int last_f_rnn_idx,
+    int32_t* out_draft_host,
+    cudaStream_t stream
+) {
+    dflash_draft_block8_conf(df, target_embed, target_embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft_host, nullptr, stream);
 }
 
 } // namespace inkling

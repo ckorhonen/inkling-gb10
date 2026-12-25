@@ -20,16 +20,39 @@ pub enum KvDtype {
     Bf16,
     /// FP8 E4M3 KV cache (1 byte/element -> 16 KiB/token across 8 global visits).
     Fp8E4M3,
+    /// Lossless 12-bit packed BF16 global KV (`KV12S`: 208 B/head primary slab +
+    /// 1/32 worst-case spill pool reserve = 26,832 B/tok vs 32,768 B/tok BF16;
+    /// 100% bit-exact BF16 roundtrip). SWA-1024 & drafter KV remain lossless BF16.
+    Kv12S,
 }
 
 impl KvDtype {
+    /// Element storage width for dense KV buffers (SWA-1024 & drafter KV).
+    /// `Kv12S` packs the *global* KV cache losslessly while keeping SWA in exact BF16.
     pub const fn bytes_per_elem(self) -> u64 {
         match self {
-            Self::Bf16 => 2,
+            Self::Bf16 | Self::Kv12S => 2,
             Self::Fp8E4M3 => 1,
         }
     }
 }
+
+/// Primary `KV12S` head record size (bytes per 128-dim K or V head-token):
+/// `128 B sign+mantissa + 64 B exp4 nibbles + 15 B inline escapes + 1 B base = 208 B`.
+pub const KV12S_HEAD_BYTES: u64 = 208;
+
+/// Overflow spill record size (bytes per raw-fallback 128-dim head-token): `13 * u32 = 52 B`.
+/// Together with the first 51 words of `Head`, holds all 64 BF16 pairs verbatim (`204 + 52 = 256 B`).
+pub const KV12S_SPILL_BYTES: u64 = 52;
+
+/// Reserved raw-fallback spill slots per global token (across 128 head vectors/token = 1/32 = 3.125%).
+/// `4 * 52 = 208 B/tok`.
+pub const KV12S_SPILL_RESERVE_SLOTS_PER_TOKEN: u64 = 4;
+
+/// Total budgeted `KV12S` bytes per global KV token for `Inkling-2-Mini`:
+/// `128 heads * 208 B + 4 spill slots * 52 B = 26,624 + 208 = 26,832 B/tok` (~26.20 GiB at 1M tokens).
+pub const KV12S_BYTES_PER_GLOBAL_KV_TOKEN: u64 =
+    128 * KV12S_HEAD_BYTES + KV12S_SPILL_RESERVE_SLOTS_PER_TOKEN * KV12S_SPILL_BYTES;
 
 /// User-facing budget configuration for GB10 unified memory partitioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +127,7 @@ pub struct MemoryBudgetPlan {
     pub base_model_bytes: u64,
     pub vision_bytes: u64,
     pub drafter_bytes: u64,
+    pub drafter_kv_bytes: u64,
     pub workspace_bytes: u64,
     pub lora_pool_bytes: u64,
     pub swa_kv_bytes: u64,
@@ -138,14 +162,61 @@ pub enum BudgetError {
 }
 
 /// Compute exact bytes per token across all 8 logical global KV visits.
-/// `8 visits * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
-/// = `32,768 B/tok` (BF16) or `16,384 B/tok` (FP8).
+/// - `Bf16`:  `8 * 2 * 8 * 128 * 2 = 32,768 B/tok` (32.00 GiB at 1M tokens)
+/// - `Fp8E4M3`: `8 * 2 * 8 * 128 * 1 = 16,384 B/tok` (16.00 GiB at 1M tokens)
+/// - `Kv12S`: `128 heads * 208 B (Head) + 1/32 spill reserve (4 * 52 B) = 26,832 B/tok`
+///   (~26.20 GiB at 1M tokens; 100% lossless bit-exact BF16 roundtrip)
 pub fn bytes_per_global_kv_token(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
     let visits = cfg.num_global_visits() as u64;
-    let kv_elems = 2u64
+    match dtype {
+        KvDtype::Bf16 | KvDtype::Fp8E4M3 => {
+            let kv_elems = 2u64
+                .checked_mul(cfg.num_kv_heads as u64)?
+                .checked_mul(cfg.head_dim as u64)?;
+            visits.checked_mul(kv_elems)?.checked_mul(dtype.bytes_per_elem())
+        }
+        KvDtype::Kv12S => {
+            // `KV12S` packs 128-element BF16 heads into 208-byte `Head` records + 1/32 `Spill` reserve.
+            let head_groups = (cfg.head_dim as u64).checked_div(128)?;
+            if cfg.head_dim % 128 != 0 || head_groups == 0 {
+                return None;
+            }
+            let heads_per_tok = visits
+                .checked_mul(2)?
+                .checked_mul(cfg.num_kv_heads as u64)?
+                .checked_mul(head_groups)?;
+            let primary = heads_per_tok.checked_mul(KV12S_HEAD_BYTES)?;
+            let spill_slots = heads_per_tok.div_ceil(32);
+            let spill = spill_slots.checked_mul(KV12S_SPILL_BYTES)?;
+            primary.checked_add(spill)
+        }
+    }
+}
+
+/// Compute exact `DFlash2DraftModel` sliding-window KV bytes per concurrent sequence:
+/// `5 layers * 2048 window * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
+/// = `41,943,040 B` (`40 MiB/seq` in BF16/Kv12S) or `20,971,520 B` (`20 MiB/seq` in FP8).
+pub fn drafter_kv_bytes_per_seq(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
+    let layers = Inkling2Config::DFLASH2_NUM_LAYERS as u64;
+    let win = Inkling2Config::DFLASH2_SLIDING_WINDOW_SIZE as u64;
+    let per_tok = 2u64
         .checked_mul(cfg.num_kv_heads as u64)?
-        .checked_mul(cfg.head_dim as u64)?;
-    visits.checked_mul(kv_elems)?.checked_mul(dtype.bytes_per_elem())
+        .checked_mul(cfg.head_dim as u64)?
+        .checked_mul(dtype.bytes_per_elem())?;
+    layers.checked_mul(win)?.checked_mul(per_tok)
+}
+
+/// Compute bounded global drafter KV pool cap across the 5 `DFlash2DraftModel` layers:
+/// `5 layers * 32,768 tokens * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
+/// = `671,088,640 B` (`640 MiB` in BF16/Kv12S) or `335,544,320 B` (`320 MiB` in FP8).
+pub fn drafter_global_kv_cap_bytes(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
+    let layers = Inkling2Config::DFLASH2_NUM_LAYERS as u64;
+    let cap_toks = Inkling2Config::DFLASH2_GLOBAL_KV_CAP_TOKENS as u64;
+    let per_tok = 2u64
+        .checked_mul(cfg.num_kv_heads as u64)?
+        .checked_mul(cfg.head_dim as u64)?
+        .checked_mul(dtype.bytes_per_elem())?;
+    layers.checked_mul(cap_toks)?.checked_mul(per_tok)
 }
 
 /// Compute exact SWA-1024 KV ring-buffer bytes per concurrent sequence across all 40 local visits.
@@ -201,8 +272,21 @@ pub fn plan_memory_budget(
     } else {
         0
     };
+    // Reserve conservatively for the 5-layer DFlash2DraftModel BF16 footprint (945 MiB),
+    // which strictly dominates both DFlash2 FP8 (480 MiB) and legacy MTP (607 MiB).
     let drafter_bytes = if req.enable_drafter {
-        Inkling2Config::DRAFTER_WEIGHT_BYTES
+        Inkling2Config::DFLASH2_BF16_WEIGHT_BYTES
+    } else {
+        0
+    };
+    let drafter_kv_bytes = if req.enable_drafter {
+        let per_seq = drafter_kv_bytes_per_seq(cfg, req.kv_dtype).ok_or(BudgetError::Overflow)?;
+        let global_cap =
+            drafter_global_kv_cap_bytes(cfg, req.kv_dtype).ok_or(BudgetError::Overflow)?;
+        (req.max_concurrent_seqs as u64)
+            .checked_mul(per_seq)
+            .and_then(|v| v.checked_add(global_cap))
+            .ok_or(BudgetError::Overflow)?
     } else {
         0
     };
@@ -239,6 +323,7 @@ pub fn plan_memory_budget(
     let fixed_bytes = base_model_bytes
         .checked_add(vision_bytes)
         .and_then(|v| v.checked_add(drafter_bytes))
+        .and_then(|v| v.checked_add(drafter_kv_bytes))
         .and_then(|v| v.checked_add(workspace_bytes))
         .and_then(|v| v.checked_add(lora_pool_bytes))
         .and_then(|v| v.checked_add(swa_kv_bytes))
@@ -300,6 +385,7 @@ pub fn plan_memory_budget(
         base_model_bytes,
         vision_bytes,
         drafter_bytes,
+        drafter_kv_bytes,
         workspace_bytes,
         lora_pool_bytes,
         swa_kv_bytes,
@@ -361,5 +447,39 @@ mod tests {
         req.bytes_per_lora = u64::MAX;
         let err = plan_memory_budget(&cfg, &req).unwrap_err();
         assert_eq!(err, BudgetError::Overflow);
+    }
+
+    #[test]
+    fn kv12s_shrinks_1m_global_kv_and_accounts_for_drafter_kv() {
+        let cfg = Inkling2Config::INKLING_2_MINI;
+        let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+        req.kv_dtype = KvDtype::Kv12S;
+        let plan_bf16 = plan_memory_budget(&cfg, &MemoryBudgetRequest::preset_1m_bf16_multi_lora())
+            .expect("bf16 plan");
+        let plan_kv12s = plan_memory_budget(&cfg, &req).expect("kv12s plan");
+
+        assert_eq!(plan_kv12s.bytes_per_global_kv_token, KV12S_BYTES_PER_GLOBAL_KV_TOKEN);
+        assert_eq!(plan_kv12s.bytes_per_global_kv_token, 26_832);
+        assert_eq!(plan_kv12s.allocated_global_kv_tokens, 1_048_576);
+        assert!(plan_kv12s.global_kv_bytes < plan_bf16.global_kv_bytes);
+        // Saves nearly 6 GiB at 1M context while keeping 100% bit-exact BF16 math!
+        assert!(plan_bf16.global_kv_bytes - plan_kv12s.global_kv_bytes > 5 * 1024 * 1024 * 1024);
+
+        // Drafter footprint (945 MiB BF16) + drafter KV (32 * 40 MiB + 640 MiB = 1.875 GiB) accounted for
+        assert_eq!(plan_kv12s.drafter_bytes, Inkling2Config::DFLASH2_BF16_WEIGHT_BYTES);
+        assert_eq!(
+            plan_kv12s.drafter_kv_bytes,
+            32 * (40 * 1024 * 1024) + 640 * 1024 * 1024
+        );
+        assert_eq!(
+            plan_kv12s.total_allocated_bytes + plan_kv12s.unallocated_margin_bytes,
+            plan_kv12s.usable_ceiling_bytes
+        );
+
+        // Disabling drafter zeroes both drafter weight and drafter KV reservations
+        req.enable_drafter = false;
+        let plan_no_draft = plan_memory_budget(&cfg, &req).expect("no-drafter plan");
+        assert_eq!(plan_no_draft.drafter_bytes, 0);
+        assert_eq!(plan_no_draft.drafter_kv_bytes, 0);
     }
 }

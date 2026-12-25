@@ -177,6 +177,21 @@ impl Inkling2Config {
     /// Measured MTP / DFlash2 drafter footprint (`mtp.safetensors`) = 607 MiB.
     pub const DRAFTER_WEIGHT_BYTES: u64 = 636_500_000;
 
+    /// 5-layer `DFlash2DraftModel` footprint in BF16 (~945 MiB).
+    pub const DFLASH2_BF16_WEIGHT_BYTES: u64 = 945 * 1024 * 1024;
+
+    /// 5-layer `DFlash2DraftModel` footprint in FP8 (~480 MiB).
+    pub const DFLASH2_FP8_WEIGHT_BYTES: u64 = 480 * 1024 * 1024;
+
+    /// Number of layers in `DFlash2DraftModel`.
+    pub const DFLASH2_NUM_LAYERS: usize = 5;
+
+    /// Drafter sliding window size (tokens per sequence).
+    pub const DFLASH2_SLIDING_WINDOW_SIZE: usize = 2048;
+
+    /// Global drafter KV pool cap (tokens across the 5 drafter layers).
+    pub const DFLASH2_GLOBAL_KV_CAP_TOKENS: usize = 32_768;
+
     /// Measured standard rank-64/16 BF16 ToggleLoRA adapter size (264 modules) = 87.47 MiB (`91,717,632` B).
     pub const DEFAULT_LORA_ADAPTER_BYTES: u64 = 91_717_632;
 }

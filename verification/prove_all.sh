@@ -9,6 +9,23 @@ cargo test --workspace
 
 echo "=== 2. Export & Verify Standalone SMT-LIB2 Proofs via Z3 ==="
 cargo run -q --bin inkling-gb10 -- verify-smt --out-dir verification/smt
+proved=0
+total=0
+for f in verification/smt/*.smt2; do
+  total=$((total + 1))
+  res="$(z3 "$f")"
+  echo "  [z3] $(basename "$f") -> $res"
+  if [[ "$res" != "unsat" ]]; then
+    echo "ERROR: Z3 proof failed for $f (got: $res)" >&2
+    exit 1
+  fi
+  proved=$((proved + 1))
+done
+echo "  Verified ${proved}/${total} standalone Z3 SMT-LIB2 theorems (unsat QED)."
+if [[ "$total" -lt 6 ]]; then
+  echo "ERROR: expected at least 6 SMT theorems, found $total" >&2
+  exit 1
+fi
 
 echo "=== 3. Byte-for-Byte Inkling-2-Mini Marker & Chat Template Parity ==="
 python3 scripts/check_marker_parity.py
