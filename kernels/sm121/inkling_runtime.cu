@@ -15,11 +15,14 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <map>
+#include <tuple>
 #include <vector>
 
 namespace inkling {
@@ -51,6 +54,45 @@ constexpr float RT_ROUTE_SCALE = 8.0f;
 constexpr float RT_LOGIT_SOFTCAP = 30.0f;
 constexpr float RT_LOG_FLOOR = 8192.0f;
 constexpr float RT_LOG_ALPHA = 0.1f;
+
+// Forward declarations from inkling_batch_verify.cu & dflash2_drafter.cu
+struct DFlashDrafterGpu;
+DFlashDrafterGpu* dflash_create_and_init(const InklingDFlashUpload* up, const __nv_bfloat16* target_unembed, int ctx_cap, cudaStream_t stream);
+void dflash_inject_context(DFlashDrafterGpu* df, const float* t_feats, int count, int pos_base, cudaStream_t stream);
+void dflash_draft_block8(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, cudaStream_t stream);
+
+__global__ void batch_embed_rmsnorm_f32_kernel(const __nv_bfloat16* embed_table, const __nv_bfloat16* embed_norm, const int32_t* token_ids, float* out_f32, int M);
+__global__ void batch_rms_norm_f32_to_bf16_kernel(const float* x, const __nv_bfloat16* g, __nv_bfloat16* dst, int M, int hidden);
+__global__ void batch_rms_norm_f32_to_f32_kernel(const float* x, float* dst, int M, int hidden);
+__global__ void batch_depth_mix_kernel(const float* block_stack, const float* cur, const float* query, float* dst, int B, int Q, int M, int hidden);
+void launch_batch_fused_attn_6proj(
+    const __nv_bfloat16* x_q, const __nv_bfloat16* x_k, const __nv_bfloat16* x_v,
+    const __nv_bfloat16* wq, const __nv_bfloat16* wk, const __nv_bfloat16* wv,
+    const __nv_bfloat16* wr, const __nv_bfloat16* wgate, const __nv_bfloat16* wsink,
+    __nv_bfloat16* yq, __nv_bfloat16* yk, __nv_bfloat16* yv,
+    __nv_bfloat16* yr, __nv_bfloat16* ygate, __nv_bfloat16* ysink,
+    int M, cudaStream_t stream);
+__global__ void batch_sconv4_causal_kernel(const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps, float* state, float* state_hist, __nv_bfloat16* dst, int M, int C, int n_heads, float inv_sqrt_scale);
+__global__ void batch_head_scale_l2_clip_kernel(__nv_bfloat16* x, const __nv_bfloat16* scale, float threshold, const int32_t* d_pos_base, int apply_log_tau, int M, int n_heads, int dim);
+__global__ void batch_head_rmsnorm_no_gamma_kernel(__nv_bfloat16* v, int M, int n_heads, int dim);
+__global__ void batch_compute_rel_bias_kernel(const __nv_bfloat16* r_cur, const __nv_bfloat16* rel_proj, const __nv_bfloat16* sinks, float* rel_bias, int M);
+__global__ void batch_write_kv_kernel(const __nv_bfloat16* k_cur, const __nv_bfloat16* v_cur, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, const int32_t* d_pos_base, int is_swa, int M);
+__global__ void batch_causal_attn_split_stage1(const __nv_bfloat16* q, const float* rel_bias, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, const int32_t* d_pos_base, int is_swa, int num_splits, float* partial_out, float* partial_m, float* partial_l);
+__global__ void batch_causal_attn_split_stage2(const float* partial_out, const float* partial_m, const float* partial_l, int num_splits, __nv_bfloat16* out);
+__global__ void batch_concat_two_rmsnorm_bf16_kernel(const float* a, const float* b, __nv_bfloat16* out4608, int M);
+__global__ void batch_moe_router_logits_kernel(const __nv_bfloat16* x_bf16, const __nv_bfloat16* gate_w, const float* gate_bias, float* out_sig, float* out_sel, int M);
+__global__ void batch_moe_router_select_top8_kernel(const float* sig, const float* sel, int32_t* out_ids, float* out_w, int M);
+void launch_batch_lm_head(const __nv_bfloat16* x_bf16, const __nv_bfloat16* unembed_w, float* logits_f32, int M, cudaStream_t stream);
+__global__ void quantize_unembed_certified_fp8_kernel(const __nv_bfloat16* unembed_w, uint8_t* out_fp8, float* out_scale, float* out_cert_err);
+void launch_batch_certified_lm_head_argmax(
+    const __nv_bfloat16* x_bf16, const __nv_bfloat16* unembed_w,
+    const uint8_t* unembed_fp8, const float* unembed_scale, const float* unembed_cert_err,
+    __half* scratch_xh, float* scratch_xnorm, float* approx_logits, float* blk_max_lb, float* max_lb,
+    int32_t* cand_ids, int32_t* cand_cnt, int32_t* out_argmax, int M, cudaStream_t stream);
+__global__ void batch_argmax_stage1_kernel(const float* logits, int n, float* block_vals, int32_t* block_ids);
+__global__ void batch_argmax_stage2_kernel(const float* block_vals, const int32_t* block_ids, int32_t* out_argmax, int M);
+__global__ void batch_lora_direct_shrink_kernel(const __nv_bfloat16* x, const __nv_bfloat16* a, float* mid, int M, int K, int R);
+__global__ void batch_lora_direct_expand_kernel(const float* mid, const __nv_bfloat16* b, float scale, __nv_bfloat16* y, int M, int N, int R);
 
 // Forward declarations from sibling .cu files
 void launch_dense_gemm_bf16(
@@ -752,6 +794,9 @@ struct InklingRuntimeHandle {
     __nv_bfloat16* embed_norm;
     __nv_bfloat16* final_norm;
     __nv_bfloat16* unembed;
+    uint8_t* unembed_fp8;
+    float* unembed_fp8_scale;
+    float* unembed_cert_err;
     float* attn_res_attn_q[23]; // attn_queries.0..22 (idx = phys - 1)
     float* attn_res_mlp_q[24];  // mlp_queries.0..23
     float* attn_res_output_q;   // [2304]
@@ -824,6 +869,72 @@ struct InklingRuntimeHandle {
     float* d_partial_m;    // [24, 64]
     float* d_partial_l;    // [24, 64]
     float* d_logits;       // [200058]
+
+    // ---- R7/R8 Batched M<=8 Buffers, SConv4 Rollback History, Target Feature Taps, DFlash2 & CUDA Graphs ----
+    static constexpr int MAX_BM = 8;
+    int32_t* d_b_toks;          // [8]
+    int32_t* d_b_pos_base;      // [1]
+    float* d_b_cur;             // [8, 2304]
+    float* d_b_prelude;         // [8, 2304]
+    float* d_b_blocks;          // [8, 8, 2304]
+    float* d_b_prelude_blk;     // [2, 8, 2304]
+    float* d_b_bank;            // [4, 8, 2304]
+    float* d_b_bank_out;        // [8, 2304]
+    float* d_b_msgs;            // [4, 8, 2304]
+    float* d_b_mixed;           // [3, 8, 2304]
+    float* d_b_inp_sa;          // [8, 2304]
+    float* d_b_ffn_inp;         // [8, 2304]
+    __nv_bfloat16* d_b_norm_q;  // [8, 2304]
+    __nv_bfloat16* d_b_norm_k;  // [8, 2304]
+    __nv_bfloat16* d_b_norm_v;  // [8, 2304]
+    __nv_bfloat16* d_b_q;       // [8, 3072]
+    __nv_bfloat16* d_b_k;       // [8, 1024]
+    __nv_bfloat16* d_b_v;       // [8, 1024]
+    __nv_bfloat16* d_b_k_conv;  // [8, 1024]
+    __nv_bfloat16* d_b_v_conv;  // [8, 1024]
+    __nv_bfloat16* d_b_r;       // [8, 384]
+    __nv_bfloat16* d_b_gate;    // [8, 3072]
+    __nv_bfloat16* d_b_sinks;   // [8, 24]
+    __nv_bfloat16* d_b_dyn_bf16;// [8, 32]
+    float* d_b_dyn_f32;         // [8, 32]
+    float* d_b_rel_bias;        // [8, 24, 1025]
+    __nv_bfloat16* d_b_attn_out;// [8, 3072]
+    __nv_bfloat16* d_b_wo_out;  // [8, 2304]
+    __nv_bfloat16* d_b_wo_conv; // [8, 2304]
+    __nv_bfloat16* d_b_ctrl_in; // [8, 4608]
+    __nv_bfloat16* d_b_ctrl_mid;// [8, 64]
+    __nv_bfloat16* d_b_ctrl_f;  // [8, 2304]
+    __nv_bfloat16* d_b_ctrl_g;  // [8, 2304]
+    __nv_bfloat16* d_b_moe_out; // [8, 2304]
+    __nv_bfloat16* d_b_moe_conv;// [8, 2304]
+    int32_t* d_b_top8_ids;      // [8, 8]
+    float* d_b_top8_w;          // [8, 8]
+    float* d_b_router_sig;      // [8, 128]
+    float* d_b_router_sel;      // [8, 128]
+    float* d_b_lora_mid;        // [8, 64]
+    float* d_b_partial_out;     // [8, 24, 64, 128]
+    float* d_b_partial_m;       // [8, 24, 64]
+    float* d_b_partial_l;       // [8, 24, 64]
+    float* d_b_logits;          // [8, 200058]
+    float* d_b_argmax_vals;     // [8, 128]
+    int32_t* d_b_argmax_ids;    // [8, 128]
+    int32_t* d_b_argmax_out;    // [8]
+    __half* d_b_cert_xh;        // [8, 2304]
+    float* d_b_cert_xnorm;      // [8]
+    float* d_b_cert_blk_lb;     // [8, 192]
+    float* d_b_cert_max_lb;     // [8]
+    int32_t* d_b_cert_cands;    // [8, 1024]
+    int32_t* d_b_cert_cnt;      // [8]
+    // Exact per-step SConv4 history for lossless speculative rollback [48 visits][8 steps x 6656 x 3]
+    float* d_sconv_hist[RT_VISITS];
+    // Target feature taps at logical visits {5, 23, 41, 48}: [4, 8, 2304]
+    float* d_t_feats;
+    float* d_t_feats_compact;   // [4, accepted, 2304]
+    int last_batch_M;
+    // Native 3-layer DFlash2 drafter
+    DFlashDrafterGpu* dflash;
+    // CUDA Graph cache keyed by (M, adapter_slot, split_bucket, compute_logits, capture_hist, inplace_slot)
+    std::map<std::tuple<int, int, int, int, int, int>, cudaGraphExec_t> graph_cache;
 };
 
 static void* gpu_alloc_copy(const void* host_ptr, size_t nbytes, cudaStream_t stream) {
@@ -1094,8 +1205,8 @@ static void run_visit(
 using namespace inkling;
 
 extern "C" void* inkling_runtime_create(int max_global_pages, int max_lora_slots) {
-    auto* rt = new InklingRuntimeHandle();
-    memset(rt, 0, sizeof(*rt));
+    // Value-initialize: cleanly zeroes all POD fields AND properly constructs std::map graph_cache!
+    auto* rt = new InklingRuntimeHandle{};
     cudaStreamCreate(&rt->stream);
     rt->max_global_pages = max_global_pages;
     rt->max_lora_slots = max_lora_slots;
@@ -1171,6 +1282,70 @@ extern "C" void* inkling_runtime_create(int max_global_pages, int max_lora_slots
     cudaMalloc(&rt->d_b_ptrs, 8 * sizeof(void*));
     cudaMalloc(&rt->d_scales, 8 * sizeof(float));
     cudaMalloc(&rt->d_token_slot, 8 * sizeof(int32_t));
+
+    // R7/R8 Batched M<=8 scratchpads
+    constexpr int BM = InklingRuntimeHandle::MAX_BM;
+    cudaMalloc(&rt->d_b_toks, BM * sizeof(int32_t));
+    cudaMalloc(&rt->d_b_pos_base, sizeof(int32_t));
+    cudaMalloc(&rt->d_b_cur, BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_prelude, BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_blocks, 8 * BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_prelude_blk, 2 * BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_bank, 4 * BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_bank_out, BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_msgs, 4 * BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_mixed, 3 * BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_inp_sa, BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_ffn_inp, BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_b_norm_q, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_norm_k, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_norm_v, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_q, BM * RT_Q_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_k, BM * RT_KV_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_v, BM * RT_KV_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_k_conv, BM * RT_KV_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_v_conv, BM * RT_KV_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_r, BM * RT_REL_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_gate, BM * RT_Q_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_sinks, BM * RT_Q_HEADS * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_dyn_bf16, BM * 32 * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_dyn_f32, BM * 32 * sizeof(float));
+    cudaMalloc(&rt->d_b_rel_bias, BM * RT_Q_HEADS * 1025 * sizeof(float));
+    cudaMalloc(&rt->d_b_attn_out, BM * RT_Q_DIM * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_wo_out, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_wo_conv, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_ctrl_in, BM * 2 * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_ctrl_mid, BM * 64 * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_ctrl_f, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_ctrl_g, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_moe_out, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_moe_conv, BM * RT_HIDDEN * sizeof(__nv_bfloat16));
+    cudaMalloc(&rt->d_b_top8_ids, BM * RT_TOP_K * sizeof(int32_t));
+    cudaMalloc(&rt->d_b_top8_w, BM * RT_TOP_K * sizeof(float));
+    cudaMalloc(&rt->d_b_router_sig, BM * RT_NUM_EXPERTS * sizeof(float));
+    cudaMalloc(&rt->d_b_router_sel, BM * RT_NUM_EXPERTS * sizeof(float));
+    cudaMalloc(&rt->d_b_lora_mid, BM * 64 * sizeof(float));
+    cudaMalloc(&rt->d_b_partial_out, (size_t)BM * 24 * 64 * 128 * sizeof(float));
+    cudaMalloc(&rt->d_b_partial_m, (size_t)BM * 24 * 64 * sizeof(float));
+    cudaMalloc(&rt->d_b_partial_l, (size_t)BM * 24 * 64 * sizeof(float));
+    cudaMalloc(&rt->d_b_logits, (size_t)BM * RT_VOCAB_UNPADDED * sizeof(float));
+    cudaMalloc(&rt->d_b_argmax_vals, BM * 128 * sizeof(float));
+    cudaMalloc(&rt->d_b_argmax_ids, BM * 128 * sizeof(int32_t));
+    cudaMalloc(&rt->d_b_argmax_out, BM * sizeof(int32_t));
+    cudaMalloc(&rt->d_b_cert_xh, BM * RT_HIDDEN * sizeof(__half));
+    cudaMalloc(&rt->d_b_cert_xnorm, BM * sizeof(float));
+    cudaMalloc(&rt->d_b_cert_blk_lb, BM * 192 * sizeof(float));
+    cudaMalloc(&rt->d_b_cert_max_lb, BM * sizeof(float));
+    cudaMalloc(&rt->d_b_cert_cands, BM * 1024 * sizeof(int32_t));
+    cudaMalloc(&rt->d_b_cert_cnt, BM * sizeof(int32_t));
+    for (int v = 0; v < RT_VISITS; ++v) {
+        cudaMalloc(&rt->d_sconv_hist[v], (size_t)BM * RT_SCONV_CH * 3 * sizeof(float));
+    }
+    cudaMalloc(&rt->d_t_feats, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
+    cudaMalloc(&rt->d_t_feats_compact, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
+    rt->dflash = nullptr;
+    rt->last_batch_M = 0;
+
     cudaStreamSynchronize(rt->stream);
     return rt;
 }
@@ -1199,6 +1374,12 @@ extern "C" int inkling_runtime_upload_root(
     rt->embed_norm = static_cast<__nv_bfloat16*>(gpu_alloc_copy(embed_norm, RT_HIDDEN * 2, rt->stream));
     rt->final_norm = static_cast<__nv_bfloat16*>(gpu_alloc_copy(final_norm, RT_HIDDEN * 2, rt->stream));
     rt->unembed = static_cast<__nv_bfloat16*>(gpu_alloc_copy(unembed, unembed_bytes, rt->stream));
+    // Pre-quantize exact Cauchy-Schwarz certified FP8 unembed (461 MB, 2x less DRAM than 922 MB BF16!)
+    cudaMalloc(&rt->unembed_fp8, (size_t)RT_VOCAB_UNPADDED * RT_HIDDEN);
+    cudaMalloc(&rt->unembed_fp8_scale, RT_VOCAB_UNPADDED * sizeof(float));
+    cudaMalloc(&rt->unembed_cert_err, RT_VOCAB_UNPADDED * sizeof(float));
+    quantize_unembed_certified_fp8_kernel<<<RT_VOCAB_UNPADDED, 256, 0, rt->stream>>>(
+        rt->unembed, rt->unembed_fp8, rt->unembed_fp8_scale, rt->unembed_cert_err);
     rt->attn_res_output_q = static_cast<float*>(gpu_alloc_copy(output_q, RT_HIDDEN * 4, rt->stream));
 
     // Stack cross-pass queries per core layer i in 0..12: [q[2i], kv[2i], kv[2i+1], q[2i+1]]
@@ -1481,7 +1662,482 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     if (!handle) return;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     cudaStreamSynchronize(rt->stream);
+    for (auto& kv : rt->graph_cache) {
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    }
+    rt->graph_cache.clear();
     cudaStreamDestroy(rt->stream);
     delete[] rt->lora_slots;
     delete rt;
+}
+
+// ===========================================================================
+// R7 / R8: Batched M=1..=8 CUDA-Graph-Capturable 48-Visit Runtime + DFlash2
+// ===========================================================================
+namespace inkling {
+
+static void batch_apply_lora_if_active(
+    InklingRuntimeHandle* rt,
+    int M, int active_slot,
+    const __nv_bfloat16* x_bf16, __nv_bfloat16* y_bf16,
+    __nv_bfloat16* a_ptr, __nv_bfloat16* b_ptr,
+    float scale, int in_f, int out_f, int rank
+) {
+    if (active_slot < 0 || rt->inplace_merged_slot == active_slot || !a_ptr || !b_ptr) return;
+    batch_lora_direct_shrink_kernel<<<dim3((rank + 3) / 4, M), 128, 0, rt->stream>>>(
+        x_bf16, a_ptr, rt->d_b_lora_mid, M, in_f, rank);
+    batch_lora_direct_expand_kernel<<<dim3((out_f + 127) / 128, M), 128, 0, rt->stream>>>(
+        rt->d_b_lora_mid, b_ptr, scale, y_bf16, M, out_f, rank);
+}
+
+static void batch_run_loop_control(
+    InklingRuntimeHandle* rt,
+    int M, int phys_layer, int ctrl_idx, int active_slot,
+    const float* cur_f32, const float* msg_f32, float* out_f32
+) {
+    const auto& L = rt->layers[phys_layer];
+    int core_i = phys_layer - 6;
+    const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
+
+    batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, M), 256, 0, rt->stream>>>(cur_f32, msg_f32, rt->d_b_ctrl_in, M);
+    launch_dense_gemm_bf16(rt->d_b_ctrl_in, L.ctrl_down[ctrl_idx], rt->d_b_ctrl_mid, M, 64, 4608, 1, rt->stream);
+    if (ls && ls->loaded) {
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_ctrl_in, rt->d_b_ctrl_mid,
+            ls->ctrl_a[core_i][ctrl_idx][0], ls->ctrl_b[core_i][ctrl_idx][0], ls->ctrl_scale, 4608, 64, ls->ctrl_rank);
+    }
+
+    launch_dense_gemm_bf16(rt->d_b_ctrl_mid, L.ctrl_forget[ctrl_idx], rt->d_b_ctrl_f, M, RT_HIDDEN, 64, 1, rt->stream);
+    if (ls && ls->loaded) {
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_ctrl_mid, rt->d_b_ctrl_f,
+            ls->ctrl_a[core_i][ctrl_idx][1], ls->ctrl_b[core_i][ctrl_idx][1], ls->ctrl_scale, 64, RT_HIDDEN, ls->ctrl_rank);
+    }
+
+    launch_dense_gemm_bf16(rt->d_b_ctrl_mid, L.ctrl_gain[ctrl_idx], rt->d_b_ctrl_g, M, RT_HIDDEN, 64, 1, rt->stream);
+    if (ls && ls->loaded) {
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_ctrl_mid, rt->d_b_ctrl_g,
+            ls->ctrl_a[core_i][ctrl_idx][2], ls->ctrl_b[core_i][ctrl_idx][2], ls->ctrl_scale, 64, RT_HIDDEN, ls->ctrl_rank);
+    }
+
+    int n = M * RT_HIDDEN;
+    apply_loop_control_f32_kernel<<<(n + 255) / 256, 256, 0, rt->stream>>>(
+        cur_f32, msg_f32, rt->d_b_ctrl_f, rt->d_b_ctrl_g, out_f32, n);
+}
+
+static void batch_run_visit(
+    InklingRuntimeHandle* rt,
+    int M, int visit, int phys, int pass_idx,
+    int global_splits, int swa_splits,
+    int active_slot, int capture_sconv_hist,
+    int& num_blocks
+) {
+    const auto& L = rt->layers[phys];
+    const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
+    bool is_global = L.is_global;
+    size_t m_hid_bytes = (size_t)M * RT_HIDDEN * sizeof(float);
+
+    // Capture target feature taps BEFORE visits {5, 23, 41} (exact SGLang inkling2.py _capture semantics!)
+    if (visit == 5) {
+        cudaMemcpyAsync(rt->d_t_feats + (size_t)0 * M * RT_HIDDEN, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    } else if (visit == 23) {
+        cudaMemcpyAsync(rt->d_t_feats + (size_t)1 * M * RT_HIDDEN, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    } else if (visit == 41) {
+        cudaMemcpyAsync(rt->d_t_feats + (size_t)2 * M * RT_HIDDEN, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    }
+
+    cudaMemcpyAsync(rt->d_b_inp_sa, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+
+    // 1. Attention Residuals DepthMix
+    float* inp_q = rt->d_b_cur;
+    float* inp_k = rt->d_b_cur;
+    float* inp_v = rt->d_b_cur;
+    if (phys > 0) {
+        int q_cnt = is_global ? 3 : 1;
+        batch_depth_mix_kernel<<<dim3(q_cnt, M), 256, 0, rt->stream>>>(
+            rt->d_b_blocks, rt->d_b_cur, rt->attn_res_attn_q[phys - 1], rt->d_b_mixed,
+            num_blocks, q_cnt, M, RT_HIDDEN);
+        inp_q = rt->d_b_mixed;
+        inp_k = is_global ? (rt->d_b_mixed + (size_t)M * RT_HIDDEN) : rt->d_b_mixed;
+        inp_v = is_global ? (rt->d_b_mixed + (size_t)2 * M * RT_HIDDEN) : rt->d_b_mixed;
+    }
+
+    // 2. Cross-pass loop control
+    if (pass_idx > 0) {
+        float* c_q = rt->d_b_mixed;
+        float* c_k = rt->d_b_mixed + (size_t)M * RT_HIDDEN;
+        float* c_v = rt->d_b_mixed + (size_t)2 * M * RT_HIDDEN;
+        batch_run_loop_control(rt, M, phys, 1, active_slot, inp_k, rt->d_b_msgs + (size_t)M * RT_HIDDEN, c_k);
+        batch_run_loop_control(rt, M, phys, 2, active_slot, inp_v, rt->d_b_msgs + (size_t)2 * M * RT_HIDDEN, c_v);
+        batch_run_loop_control(rt, M, phys, 0, active_slot, inp_q, rt->d_b_msgs, c_q);
+        inp_q = c_q; inp_k = c_k; inp_v = c_v;
+    }
+
+    // 3. Input RMSNorm
+    if (!is_global) {
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_q, L.attn_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+        if (pass_idx > 0) {
+            batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_k, L.attn_norm, rt->d_b_norm_k, M, RT_HIDDEN);
+            batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_v, L.attn_norm, rt->d_b_norm_v, M, RT_HIDDEN);
+        } else {
+            cudaMemcpyAsync(rt->d_b_norm_k, rt->d_b_norm_q, (size_t)M * RT_HIDDEN * 2, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_norm_v, rt->d_b_norm_q, (size_t)M * RT_HIDDEN * 2, cudaMemcpyDeviceToDevice, rt->stream);
+        }
+    } else {
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_q, L.q_input_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_k, L.k_input_norm, rt->d_b_norm_k, M, RT_HIDDEN);
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_v, L.v_input_norm, rt->d_b_norm_v, M, RT_HIDDEN);
+    }
+
+    // 4. Fused 6-Projection Dense BF16 GEMM (reads W ONCE for all M tokens!)
+    launch_batch_fused_attn_6proj(
+        rt->d_b_norm_q, rt->d_b_norm_k, rt->d_b_norm_v,
+        L.wq, L.wk, L.wv, L.wr, L.gate_attn, L.attn_sink_proj,
+        rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_r, rt->d_b_gate, rt->d_b_sinks,
+        M, rt->stream);
+
+    if (ls && ls->loaded) {
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_norm_q, rt->d_b_q, ls->attn_a[phys][0], ls->attn_b[phys][0], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank);
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_norm_k, rt->d_b_k, ls->attn_a[phys][1], ls->attn_b[phys][1], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank);
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_norm_v, rt->d_b_v, ls->attn_a[phys][2], ls->attn_b[phys][2], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank);
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_norm_q, rt->d_b_gate, ls->attn_a[phys][3], ls->attn_b[phys][3], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank);
+    }
+
+    // 5. Batched Causal SConv4 on K & V (with exact per-step history snapshots if capture_sconv_hist!)
+    float* st_visit = rt->sconv_state[visit];
+    float* hist_base = capture_sconv_hist ? rt->d_sconv_hist[visit] : nullptr;
+    float* hist_k = hist_base ? hist_base : nullptr;
+    float* hist_v = hist_base ? (hist_base + (size_t)M * RT_KV_DIM * 3) : nullptr;
+    float* hist_a = hist_base ? (hist_base + (size_t)M * (2 * RT_KV_DIM) * 3) : nullptr;
+    float* hist_m = hist_base ? (hist_base + (size_t)M * (2 * RT_KV_DIM + RT_HIDDEN) * 3) : nullptr;
+
+    if (is_global) {
+        launch_dense_gemm_bf16(rt->d_b_norm_k, L.k_sconv_proj, rt->d_b_dyn_bf16, M, 32, RT_HIDDEN, 1, rt->stream);
+        bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(rt->d_b_dyn_bf16, rt->d_b_dyn_f32, M * 32);
+        batch_sconv4_causal_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_k, L.k_sconv, rt->d_b_dyn_f32, st_visit, hist_k, rt->d_b_k_conv, M, RT_KV_DIM, RT_KV_HEADS, 1.0f / 3.0f);
+
+        launch_dense_gemm_bf16(rt->d_b_norm_v, L.v_sconv_proj, rt->d_b_dyn_bf16, M, 32, RT_HIDDEN, 1, rt->stream);
+        bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(rt->d_b_dyn_bf16, rt->d_b_dyn_f32, M * 32);
+        batch_sconv4_causal_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_v, L.v_sconv, rt->d_b_dyn_f32, st_visit + RT_KV_DIM * 3, hist_v, rt->d_b_v_conv, M, RT_KV_DIM, RT_KV_HEADS, 1.0f / 3.0f);
+    } else {
+        const float inv_s5 = 1.0f / sqrtf(5.0f);
+        batch_sconv4_causal_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_k, L.k_sconv, nullptr, st_visit, hist_k, rt->d_b_k_conv, M, RT_KV_DIM, RT_KV_HEADS, inv_s5);
+        batch_sconv4_causal_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_v, L.v_sconv, nullptr, st_visit + RT_KV_DIM * 3, hist_v, rt->d_b_v_conv, M, RT_KV_DIM, RT_KV_HEADS, inv_s5);
+    }
+
+    // 6. QK/R L2-Clip (with device pos_base -> CUDA Graph safe!) + V RMSNorm
+    batch_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_q, L.q_l2_clip, RT_QK_CLIP, rt->d_b_pos_base, is_global ? 1 : 0, M, RT_Q_HEADS, RT_HEAD_DIM);
+    batch_head_scale_l2_clip_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_k_conv, nullptr, RT_QK_CLIP, rt->d_b_pos_base, 0, M, RT_KV_HEADS, RT_HEAD_DIM);
+    batch_head_rmsnorm_no_gamma_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_v_conv, M, RT_KV_HEADS, RT_HEAD_DIM);
+    batch_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, M), 32, 0, rt->stream>>>(
+        rt->d_b_r, L.rel_l2_clip, RT_REL_CLIP, rt->d_b_pos_base, is_global ? 1 : 0, M, RT_Q_HEADS, RT_D_REL);
+
+    // 7. Relative bias minus sinks
+    batch_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_b_rel_bias, M);
+
+    // 8. Write KV + Causal GQA-3 Split Attention
+    if (is_global) {
+        int g_slot = visit / 6;
+        batch_write_kv_kernel<<<dim3((RT_KV_DIM + 255) / 256, M), 256, 0, rt->stream>>>(
+            rt->d_b_k_conv, rt->d_b_v_conv, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot], rt->d_b_pos_base, 0, M);
+        batch_causal_attn_split_stage1<<<dim3(8, global_splits, M), 32, 0, rt->stream>>>(
+            rt->d_b_q, rt->d_b_rel_bias, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
+            rt->d_b_pos_base, 0, global_splits, rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l);
+        batch_causal_attn_split_stage2<<<dim3(24, M), 128, 0, rt->stream>>>(
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, global_splits, rt->d_b_attn_out);
+    } else {
+        int l_slot = (visit / 6) * 5 + (visit % 6);
+        batch_write_kv_kernel<<<dim3((RT_KV_DIM + 255) / 256, M), 256, 0, rt->stream>>>(
+            rt->d_b_k_conv, rt->d_b_v_conv, rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot], rt->d_b_pos_base, 1, M);
+        batch_causal_attn_split_stage1<<<dim3(8, swa_splits, M), 32, 0, rt->stream>>>(
+            rt->d_b_q, rt->d_b_rel_bias, rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+            rt->d_b_pos_base, 1, swa_splits, rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l);
+        batch_causal_attn_split_stage2<<<dim3(24, M), 128, 0, rt->stream>>>(
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, swa_splits, rt->d_b_attn_out);
+    }
+
+    // 9. Sigmoid Gate + Wo + Post-Attn SConv4
+    mul_sigmoid_bf16_kernel<<<(M * RT_Q_DIM + 255) / 256, 256, 0, rt->stream>>>(rt->d_b_attn_out, rt->d_b_gate, M * RT_Q_DIM);
+    launch_dense_gemm_bf16(rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1, rt->stream);
+    if (ls && ls->loaded) {
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_attn_out, rt->d_b_wo_out, ls->attn_a[phys][4], ls->attn_b[phys][4], ls->attn_scale, RT_Q_DIM, RT_HIDDEN, ls->attn_rank);
+    }
+    const float inv_s5 = 1.0f / sqrtf(5.0f);
+    batch_sconv4_causal_kernel<<<(RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_wo_out, L.attn_sconv, nullptr, st_visit + (2 * RT_KV_DIM) * 3, hist_a, rt->d_b_wo_conv, M, RT_HIDDEN, 1, inv_s5);
+
+    // 10. AttnRes block boundary or residual add
+    if (phys % 6 == 0) {
+        batch_rms_norm_f32_to_f32_kernel<<<M, 256, 0, rt->stream>>>(
+            rt->d_b_inp_sa, rt->d_b_blocks + (size_t)num_blocks * M * RT_HIDDEN, M, RT_HIDDEN);
+        num_blocks++;
+        residual_add_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_inp_sa, rt->d_b_wo_conv, rt->d_b_cur, 0, M * RT_HIDDEN);
+    } else {
+        residual_add_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_inp_sa, rt->d_b_wo_conv, rt->d_b_cur, 1, M * RT_HIDDEN);
+    }
+
+    // 11. Batched MoE FFN (Grouped NVFP4 for layers 0..19, MXFP8 for layers 20..23)
+    cudaMemcpyAsync(rt->d_b_ffn_inp, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
+        rt->d_b_blocks, rt->d_b_cur, rt->attn_res_mlp_q[phys], rt->d_b_mixed,
+        num_blocks, 1, M, RT_HIDDEN);
+    float* ffn_in = rt->d_b_mixed;
+    if (pass_idx > 0) {
+        batch_run_loop_control(rt, M, phys, 3, active_slot, rt->d_b_mixed, rt->d_b_msgs + (size_t)3 * M * RT_HIDDEN, rt->d_b_mixed + (size_t)M * RT_HIDDEN);
+        ffn_in = rt->d_b_mixed + (size_t)M * RT_HIDDEN;
+    }
+    batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(ffn_in, L.mlp_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+
+    batch_moe_router_logits_kernel<<<dim3(32, M), 128, 0, rt->stream>>>(
+        rt->d_b_norm_q, L.mlp_gate_w, L.mlp_gate_bias, rt->d_b_router_sig, rt->d_b_router_sel, M);
+    batch_moe_router_select_top8_kernel<<<1, M, 0, rt->stream>>>(
+        rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
+
+    if (L.is_mxfp8) {
+        inkling_cuda_mxfp8_moe_layer(
+            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+            L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+            rt->d_b_moe_out, M, rt->stream);
+    } else {
+        inkling_cuda_nvfp4_moe_layer(
+            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+            L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
+            L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
+            rt->d_b_moe_out, M, 2, rt->stream);
+    }
+
+    batch_sconv4_causal_kernel<<<(RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_moe_out, L.mlp_sconv, nullptr, st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3, hist_m, rt->d_b_moe_conv, M, RT_HIDDEN, 1, inv_s5);
+
+    residual_add_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_ffn_inp, rt->d_b_moe_conv, rt->d_b_cur, 1, M * RT_HIDDEN);
+}
+
+// Convert final BF16 norm output [M, 2304] -> F32 [M, 2304] for tap 3 (visit 48)
+__global__ void copy_bf16_to_f32_kernel(const __nv_bfloat16* src, float* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __bfloat162float(src[i]);
+}
+
+// Emit full 48-visit batched graph body onto rt->stream (100% CUDA Graph capturable!)
+static void emit_batch_48visit_graph_body(
+    InklingRuntimeHandle* rt,
+    int M, int global_splits, int swa_splits,
+    int adapter_slot, int compute_logits, int capture_sconv_hist
+) {
+    size_t m_hid_bytes = (size_t)M * RT_HIDDEN * sizeof(float);
+    batch_embed_rmsnorm_f32_kernel<<<M, 256, 0, rt->stream>>>(rt->embed, rt->embed_norm, rt->d_b_toks, rt->d_b_cur, M);
+
+    int num_blocks = 0;
+    int visit = 0;
+
+    for (int il = 0; il < 6; ++il) {
+        batch_run_visit(rt, M, visit++, il, 0, global_splits, swa_splits, adapter_slot, capture_sconv_hist, num_blocks);
+    }
+
+    cudaMemcpyAsync(rt->d_b_prelude, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    int prelude_nblk = num_blocks;
+    cudaMemcpyAsync(rt->d_b_prelude_blk, rt->d_b_blocks, (size_t)prelude_nblk * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+
+    for (int pass = 0; pass < 3; ++pass) {
+        int bank_n = 0;
+        if (pass > 0) {
+            bank_n = num_blocks - (prelude_nblk + 1);
+            if (bank_n > 0) {
+                cudaMemcpyAsync(rt->d_b_bank, rt->d_b_blocks + (size_t)(prelude_nblk + 1) * M * RT_HIDDEN,
+                    (size_t)bank_n * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            }
+            cudaMemcpyAsync(rt->d_b_bank_out, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_cur, rt->d_b_prelude, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_blocks, rt->d_b_prelude_blk, (size_t)prelude_nblk * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            num_blocks = prelude_nblk;
+        }
+        for (int ip = 6; ip < 18; ++ip) {
+            if (pass > 0) {
+                batch_depth_mix_kernel<<<dim3(4, M), 256, 0, rt->stream>>>(
+                    rt->d_b_bank, rt->d_b_bank_out, rt->loop_msg_q[ip - 6], rt->d_b_msgs,
+                    bank_n, 4, M, RT_HIDDEN);
+            }
+            batch_run_visit(rt, M, visit++, ip, pass, global_splits, swa_splits, adapter_slot, capture_sconv_hist, num_blocks);
+        }
+    }
+
+    for (int il = 18; il < 24; ++il) {
+        batch_run_visit(rt, M, visit++, il, 0, global_splits, swa_splits, adapter_slot, capture_sconv_hist, num_blocks);
+    }
+
+    // Final DepthMix + Norm (ALWAYS compute so tap 3 / visit 48 is populated for DFlash2!)
+    batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
+        rt->d_b_blocks, rt->d_b_cur, rt->attn_res_output_q, rt->d_b_mixed,
+        num_blocks, 1, M, RT_HIDDEN);
+    batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(rt->d_b_mixed, rt->final_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+    copy_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_norm_q, rt->d_t_feats + (size_t)3 * M * RT_HIDDEN, M * RT_HIDDEN);
+
+    if (compute_logits) {
+        launch_batch_certified_lm_head_argmax(
+            rt->d_b_norm_q, rt->unembed,
+            rt->unembed_fp8, rt->unembed_fp8_scale, rt->unembed_cert_err,
+            rt->d_b_cert_xh, rt->d_b_cert_xnorm, rt->d_b_logits,
+            rt->d_b_cert_blk_lb, rt->d_b_cert_max_lb,
+            rt->d_b_cert_cands, rt->d_b_cert_cnt, rt->d_b_argmax_out,
+            M, rt->stream);
+    }
+}
+
+__global__ void restore_sconv_from_hist_kernel(
+    float* __restrict__ state_dst,      // [6656 * 3]
+    const float* __restrict__ hist_src, // layout: K[M,1024,3] | V[M,1024,3] | A[M,2304,3] | F[M,2304,3]
+    int M, int step_idx                 // step_idx = accepted_count - 1
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; // [0, 6656 * 3)
+    if (i >= RT_SCONV_CH * 3) return;
+    int ch = i / 3;
+    int f = i % 3;
+    size_t src_off;
+    if (ch < 1024) {
+        src_off = ((size_t)step_idx * 1024 + ch) * 3 + f;
+    } else if (ch < 2048) {
+        src_off = (size_t)M * 1024 * 3 + ((size_t)step_idx * 1024 + (ch - 1024)) * 3 + f;
+    } else if (ch < 4352) {
+        src_off = (size_t)M * 2048 * 3 + ((size_t)step_idx * 2304 + (ch - 2048)) * 3 + f;
+    } else {
+        src_off = (size_t)M * 4352 * 3 + ((size_t)step_idx * 2304 + (ch - 4352)) * 3 + f;
+    }
+    state_dst[i] = hist_src[src_off];
+}
+
+__global__ void compact_t_feats_kernel(
+    const float* __restrict__ src, // [4, M, 2304]
+    float* __restrict__ dst,       // [4, accepted, 2304]
+    int M, int accepted
+) {
+    int tap = blockIdx.y;
+    int a = blockIdx.z;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tap >= 4 || a >= accepted || i >= RT_HIDDEN) return;
+    dst[((size_t)tap * accepted + a) * RT_HIDDEN + i] = src[((size_t)tap * M + a) * RT_HIDDEN + i];
+}
+
+} // namespace inkling
+
+extern "C" int inkling_runtime_upload_dflash(void* handle, const InklingDFlashUpload* up, int ctx_cap) {
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    rt->dflash = inkling::dflash_create_and_init(up, rt->unembed, ctx_cap, rt->stream);
+    return rt->dflash ? 0 : -1;
+}
+
+extern "C" int inkling_runtime_forward_batch(
+    void* handle,
+    const int32_t* tokens_host,
+    int M,
+    int pos_base,
+    int adapter_slot,
+    int compute_logits,
+    int capture_sconv_hist,
+    int inject_dflash_ctx,
+    int32_t* out_argmax_host
+) {
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (M < 1 || M > InklingRuntimeHandle::MAX_BM) return -1;
+    if (pos_base + M > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+
+    rt->last_batch_M = M;
+    int end_len = pos_base + M;
+    int split_bucket = (end_len <= 1024) ? 0 : ((end_len <= 16384) ? 1 : ((end_len <= 131072) ? 2 : 3));
+    int global_splits = (split_bucket == 0) ? 8 : ((split_bucket == 1) ? 24 : ((split_bucket == 2) ? 48 : 64));
+    int swa_splits = 16;
+
+    // Copy tiny [M] token IDs + [1] pos_base to GPU (always outside graph!)
+    cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaMemcpyAsync(rt->d_b_pos_base, &pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+
+    // CUDA Graph lookup / capture for M=1 and M=8 (eliminates ~900 CPU kernel launch gaps!)
+    bool use_graph = (M == 1 || M == 8);
+    if (use_graph) {
+        auto key = std::make_tuple(M, adapter_slot, split_bucket, compute_logits, capture_sconv_hist, rt->inplace_merged_slot);
+        auto it = rt->graph_cache.find(key);
+        if (it == rt->graph_cache.end()) {
+            // Warmup once before capture so static lazy allocations inside MoE kernels are initialized!
+            emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
+            cudaStreamSynchronize(rt->stream);
+            // Note: we just executed the step cleanly! Now capture on the NEXT call? Better: capture graph on a dry-run?
+            // Actually: executing once already updated KV/SConv state for THIS call! So mark ready, and on next call capture!
+            // Even cleaner: capture BEFORE returning ONLY if we don't double-execute; so store nullptr sentinel on first call
+            // and capture on second call? No — capturing graph itself does NOT execute kernels on GPU, only records them,
+            // and then cudaGraphLaunch executes them ONCE! Only lazy cudaMalloc inside MoE needed 1 init!
+            // Let's make sure MoE static scratch is already warm by returning this warmup result and capturing on next call!
+            rt->graph_cache[key] = nullptr;
+        } else if (it->second == nullptr) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+            emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
+            cudaError_t cap_err = cudaStreamEndCapture(rt->stream, &graph);
+            if (cap_err == cudaSuccess && graph != nullptr) {
+                cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
+                it->second = exec;
+                cudaGraphLaunch(exec, rt->stream);
+            } else {
+                // Fallback direct execution if capture refused
+                emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
+            }
+        } else {
+            cudaGraphLaunch(it->second, rt->stream);
+        }
+    } else {
+        emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
+    }
+
+    if (inject_dflash_ctx && rt->dflash) {
+        dflash_inject_context(rt->dflash, rt->d_t_feats, M, pos_base, rt->stream);
+    }
+
+    if (compute_logits && out_argmax_host) {
+        cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        cudaStreamSynchronize(rt->stream);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_runtime_commit_spec_state(void* handle, int accepted_count, int pos_base) {
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    int M = rt->last_batch_M;
+    if (accepted_count < 1 || accepted_count > M) return -1;
+    int step_idx = accepted_count - 1;
+    // Restore exact SConv4 state after token `step_idx` across all 48 visits (only needed if accepted < M)
+    if (accepted_count < M) {
+        for (int v = 0; v < RT_VISITS; ++v) {
+            restore_sconv_from_hist_kernel<<<(RT_SCONV_CH * 3 + 255) / 256, 256, 0, rt->stream>>>(
+                rt->sconv_state[v], rt->d_sconv_hist[v], M, step_idx);
+        }
+    }
+    if (rt->dflash) {
+        compact_t_feats_kernel<<<dim3((RT_HIDDEN + 255) / 256, 4, accepted_count), 256, 0, rt->stream>>>(
+            rt->d_t_feats, rt->d_t_feats_compact, M, accepted_count);
+        dflash_inject_context(rt->dflash, rt->d_t_feats_compact, accepted_count, pos_base, rt->stream);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_runtime_draft_block8(
+    void* handle,
+    int anchor_tok,
+    int anchor_pos,
+    int last_f_rnn_idx,
+    int32_t* out_draft8_host
+) {
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->dflash) return -1;
+    dflash_draft_block8(rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft8_host, rt->stream);
+    return static_cast<int>(cudaGetLastError());
 }

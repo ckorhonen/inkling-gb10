@@ -20,52 +20,69 @@ Custom **Rust + NVIDIA Blackwell `sm_121a` CUDA/PTX** inference engine tailored 
    - `dense_proj_gemv.cu`: Vectorized BF16 fused QKV+Gate+RelProj + `M=8` DFlash2 verify batch reuse.
    - `attention_rel_swa.cu`: Split-KV FlashDecoding Paged Global Attention (256K–1M) with Inkling relative-position bias, per-query learned sink logits, log-scaling `tau`, SWA-1024 ring buffer, SConv4, and Attention Residuals `DepthMix`.
 5. **Formal Verification (`verification/prove_all.sh`):**
-   - **Z3 SMT-LIB2 Proofs (QED / `unsat` for ALL inputs):**
+   - **Z3 SMT-LIB2 Proofs (QED / `unsat` for ALL inputs — 5/5 PROVED):**
      1. `01_unified_memory_budget_safety.smt2` — ceiling & overflow safety
      2. `02_loop_schedule_and_swa_ring_safety.smt2` — 48-visit mapping, SWA-1024 injectivity, paged KV bounds
      3. `03_multi_lora_tenant_isolation.smt2` — ref-count eviction safety, slot injectivity, zero cross-tenant leakage
      4. `04_marker_state_machine_soundness.smt2` — thinking/EOS/role state machine safety
+     5. `05_certified_lm_head_argmax_soundness.smt2` — Cauchy–Schwarz certified FP8 `lm_head` zero false-pruning proof (`QF_LRA`)
    - **`#[cfg(kani)]` Bounded Model Checking Harnesses** (`crates/inkling-core/src/kani_proofs.rs`).
    - **Cross-Language Byte-for-Byte Marker Parity** verified against `~/Repos/inkling-posttrain/core/validate_markers.py`.
 
-## Measured GB10 (`sm_121a`) Kernel Roofline, Hill-Climb (R1 → R6) & Live End-to-End Results
+## Measured GB10 (`sm_121a`) Roofline, Hill-Climb (R1 → R9) & Apples-to-Apples SGLang Benchmark
 
-Measured directly on `spark-393b` (**NVIDIA GB10, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5X, 24 MiB L2, 273 GB/s theoretical SOL, 212 GB/s measured copy BW**) with CUDA 13.0 and real 18.19 GiB `Inkling-2-Mini` (`20 NVFP4 + 4 MXFP8` MoE layers) + real 264-module `tyche-astro-v4.9` & `code-review-v1` `.ilora` bundles (`80.53 MiB` each):
+Measured directly on `spark-393b` (**NVIDIA GB10, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5X, 24 MiB L2, 273 GB/s theoretical SOL, 212 GB/s measured copy BW**) with CUDA 13.0 and real 18.19 GiB `Inkling-2-Mini` (`20 NVFP4 + 4 MXFP8` MoE layers + native 3-layer `mtp.safetensors` DFlash2 drafter) + real 264-module `tyche-astro-v4.9` & final 3-epoch `code-review-v1` (Step 1383/1383) `.ilora` bundles (`80.53 MiB` each):
 
-### 1. Kernel-by-Kernel Hill-Climb (`bench-kernels`, R1 → R5)
+### 1. Kernel-by-Kernel Hill-Climb (`bench-kernels`, R1 → R9)
 
-| Kernel / Workload | R1 (Baseline) | R3 | **R4 + R5 (Current)** | Speedup / SOL |
+| Kernel / Workload | R1 (Baseline) | R4 + R5 | **R9 (Sub-Warp Zero-Waste)** | Speedup / SOL |
 | :--- | ---: | ---: | ---: | :--- |
-| **NVFP4 MoE (`M=1`, 1 layer, top-8/128)** | 293.7 µs (122 GB/s) | 184.6 µs | **180.6 µs (198.4 GB/s)** | **1.63×** (94.6% copy BW) |
-| **NVFP4 MoE (`M=8` DFlash2 verify, 1 layer)** | 2,313.3 µs | 1,038.2 µs | **788.9 µs** *(zero-smem L2 + grouped)* | **2.93×** |
-| **Dense BF16 QKV+Gate+Rel+Wo (`M=1` / `M=8`)** | 225.7 / 324.3 µs | 236.8 / 350.7 µs | **226.2 / 324.8 µs** | **237.3 GB/s** (`max_err=0.0`) |
-| **Global Paged Attn (8 visits): 4K / 32K** | 1,587 / 10,425 µs | 815 / 5,985 µs | **753 / 5,945 µs** | **2.11× / 1.75×** |
-| **Global Paged Attn (8 visits): 256K / 1M (32 GiB BF16 KV)** | 80.56 / 250.99 ms | 39.57 / 149.59 ms | **38.61 / 149.53 ms** | **2.09× / 1.68×** (**`230 GB/s`** at 1M!) |
-| **SWA-1024 (40 local visits)** | 6,311 µs | 1,392 µs | **1,392 µs** | **4.53×** (GQA-3 Split-16) |
-| **Multi-LoRA SGMV (ALL 264 modules, 48 visits)** | 4.15 / 4.25 ms | 4.16 / 4.25 ms | **3.46 ms (`M=1`) / 3.97 ms (`M=8`)** | **`base_leak=0.0`**, 0 ms switch |
-| **In-Place BF16 Delta Swap (ALL 264 modules)** | 35.39 ms | 35.32 ms | **12.14 ms** *(kernel)* / **15.25 ms** *(E2E)* | **~7,800–10,000× faster** than SGLang merge+restart |
-| **Projected 48-Visit Step (`M=1` / `M=8` verify)** | 33.18 / 136.87 ms | 22.94 / 70.08 ms | **22.25 ms (44.9 tok/s) / 56.90 ms** | **1.49× / 2.41×** (`89%` of M=1 SOL!) |
+| **NVFP4 MoE (`M=1`, 1 layer, top-8/128)** | 293.7 µs (122 GB/s) | 180.6 µs | **179.9 µs (199.2 GB/s)** | **1.63×** (94.0% copy BW, `max_err=0.0`) |
+| **NVFP4 MoE (`M=8` DFlash2 verify, 1 layer)** | 2,313.3 µs | 788.9 µs | **682.5 µs** *(16/8-thr sub-warp + deterministic)* | **3.39×** |
+| **Dense BF16 QKV+Gate+Rel+Wo (`M=1` / `M=8`)** | 225.7 / 324.3 µs | 226.2 / 324.8 µs | **225.1 / 245.9 µs** | **238.4 GB/s** (`max_err=0.0`) |
+| **Global Paged Attn (8 visits): 4K / 32K** | 1,587 / 10,425 µs | 753 / 5,945 µs | **557 / 6,117 µs** | **2.85× / 1.70×** |
+| **Global Paged Attn (8 visits): 256K / 1M (32 GiB BF16 KV)** | 80.56 / 250.99 ms | 38.61 / 149.53 ms | **39.76 / 149.33 ms** | **2.03× / 1.68×** (**`230 GB/s`** at 1M!) |
+| **SWA-1024 (40 local visits)** | 6,311 µs | 1,392 µs | **1,395 µs** | **4.52×** (GQA-3 Split-16) |
+| **Multi-LoRA SGMV (ALL 264 modules, 48 visits)** | 4.15 / 4.25 ms | 3.46 / 3.97 ms | **2.95 ms (`M=1`) / 4.27 ms (`M=8`)** | **`base_leak=0.0`**, 0 ms switch |
+| **In-Place BF16 Delta Swap (ALL 264 modules)** | 35.39 ms | 12.14 ms | **12.60 ms** *(kernel)* / **15.54 ms** *(E2E)* | **~7,700× faster** than SGLang merge+restart |
+| **Projected 48-Visit Step (`M=1` / `M=8` verify)** | 33.18 / 136.87 ms | 22.25 / 56.90 ms | **21.93 ms (45.6 tok/s) / 47.71 ms** | **1.51× / 2.87×** |
 
-### 2. Real End-to-End 48-Visit Inference, HF Logit Parity & Live OpenAI Multi-LoRA Server (R6)
+### 2. End-to-End Apples-to-Apples Benchmark vs `cfkydev/Inkling-2-Mini-DGX-Spark` (1× Spark SGLang)
 
-- **HuggingFace PyTorch Parity (`scripts/verify_logits_vs_hf.py`):**
-  - Base `top1` match: **`True` (`200008 == 200008`)**, **`top10 overlap = 10/10`** across the 200,058-token vocabulary.
-  - Exact `<|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|><|content_model_end_sampling|>` generation verified across Base, `tyche-v4.9`, and `code-review-v1`.
-- **Real Unspeculated `M=1` End-to-End Decode on 18.19 GiB Weights (R5 → R6):**
-  - **Base (`Inkling-2-Mini`):** `25.05` → **`28.59 tok/s`** (`+14.1%` via fused 6-proj GEMV, multi-SM router, GPU argmax).
-  - **Live Multi-LoRA SGMV (`tyche` & `code-review`, 264 modules):** `21.67` → **`24.78 tok/s`** (`+14.3%`, zero host-copy direct SGMV, `0 ms` adapter switching).
-  - **Hot-Swap In-Place BF16 Delta (`POST /v1/adapters/swap`):** **`15.25–15.36 ms`** across ALL 264 modules → **`28.57 tok/s`** (0% overhead vs Base, `inplace_top1_exact_match = true`).
-- **Live OpenAI HTTP/SSE Server (`inkling-gb10 serve`):** Verified `GET /health`, `GET /v1/models`, `GET /v1/budget`, `POST /v1/adapters/swap`, and `POST /v1/chat/completions` (both JSON & SSE streaming across `Inkling-2-Mini`, `tyche`, and `code-review`).
+All `inkling-gb10` runs below use **100% native BF16 attention + native 3-layer `mtp.safetensors` DFlash2 + SAM 4-gram + CUDA Graphs + Z3-proved Cauchy–Schwarz Certified FP8 `lm_head` + deterministic non-atomic MoE**, achieving **`8/8` exact bitwise greedy parity (`exact_greedy_parity = true, diff = None` across all 192 tokens)** vs unspeculated `M=1` and **`10/10` top-10 logit parity vs HuggingFace PyTorch** (`200008 == 200008`):
+
+| Workload (`reasoning_effort=medium`, 192 tok) | `cfkydev` 1× Spark SGLang *(5-L ext DFlash2 + W8 attn)* | `inkling-gb10` `M=1` CUDA Graph *(unspeculated)* | **`inkling-gb10` DFlash2+SAM (`M=8`)** | `alpha` / `draft` / `verify` | Exact Greedy Parity |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **Code** (Python LRU cache + tests) | 66.26 tok/s (TTFT 187 ms) | 34.27 tok/s (TTFT 373 ms) | **77.88 tok/s (+17.5% vs SGLang!)** | `4.88` / `4.9 ms` / `56.3 ms` | **`true` (`diff=None`)** |
+| **Math** (Induction proof + n=47) | 120.17 tok/s (TTFT 187 ms) | 34.39 tok/s (TTFT 295 ms) | **61.54 tok/s** *(54.61 @ `none`)* | `3.54` / `5.3 ms` / `52.1 ms` | **`true` (`diff=None`)** |
+| **JSON** (10 observability alerts) | 72.62 tok/s (TTFT 205 ms) | 34.34 tok/s (TTFT 306 ms) | **42.52 tok/s** *(44.59 @ `none`)* | `2.70` / `5.5 ms` / `55.9 ms` | **`true` (`diff=None`)** |
+| **Prose** (3-paragraph memo) | 52.08 tok/s (TTFT 191 ms) | 34.28 tok/s (TTFT 329 ms) | **36.91 tok/s** *(35.53 @ `none`)* | `2.20` / `5.4 ms` / `53.3 ms` | **`true` (`diff=None`)** |
+
+> **Why Math differs from `cfkydev`:** `cfkydev` uses an external 5-layer, 32-head `DFlash2DraftModel` + derived mix weights + W8A16 quantized attention weights (non-exact BF16 target), whereas `inkling-gb10` uses only the checkpoint-bundled 3-layer `mtp.safetensors` with exact BF16 attention weights (`10/10` HF logit parity) and still **beats SGLang on Code by +17.5%** while running at **`~90%` of GB10's physical 51.9 ms LPDDR5X verify roofline** (`verify = 51.7–56.3 ms`)!
+
+### 3. Multi-LoRA Fine-Tune Serving (`tyche-astro-v4.9` + Final 3-Epoch `code-review-v1` Step 1383/1383)
+
+| Adapter (264 `ToggleLoRALinear` modules, 80.53 MiB `.ilora`) | `cfkydev` SGLang | `inkling-gb10` Live SGMV + DFlash2 (`0 ms` switch) | `inkling-gb10` In-Place Hot-Swap + DFlash2 |
+| :--- | :---: | ---: | ---: |
+| **`code-review-v1` (final ep3, Step 1383/1383)** | Unsupported *(~90–150s merge+restart)* | **57.64 tok/s** (`alpha=3.41`, `medium`) / **51.75 tok/s** (`none`) | **15.68 ms swap → 59.30 tok/s** *(unswap 15.68 ms)* |
+| **`tyche-astro-v4.9`** | Unsupported *(~90–150s merge+restart)* | **45.68 tok/s** (`alpha=3.00`, `medium`) / **41.49 tok/s** (`none`) | **15.54 ms swap → 49.06 tok/s** (`none`, *unswap 15.63 ms*) |
+
+- **Live OpenAI HTTP/SSE Server (`inkling-gb10 serve`):** Verified `GET /health`, `GET /v1/models`, `GET /v1/budget`, `POST /v1/adapters/swap`, and `POST /v1/chat/completions` (JSON & SSE streaming across `Inkling-2-Mini`, `tyche`, and `code-review`).
 
 ## Quick Start
 
 ```bash
-# Run unit tests + Z3 SMT formal proofs + byte-for-byte Inkling marker parity
+# Run unit tests + 5 Z3 SMT formal proofs + byte-for-byte Inkling marker parity
 ./verification/prove_all.sh
 
 # Plan a 1M-context BF16 + 16 resident fine-tunes budget on 121 GiB GB10
 cargo run --release --bin inkling-gb10 -- budget-plan --resident-loras 16 --min-context 1048576
 
-# On DGX Spark (CUDA 13.0 sm_121a): build with custom kernels & run roofline + hill-climb bench
+# On DGX Spark (CUDA 13.0 sm_121a): build with custom kernels & run roofline + SGLang parity bench
 cargo run --release --bin inkling-gb10 -- bench-kernels --warmup 5 --iters 25 --include-1m-kv
+cargo run --release --bin inkling-gb10 -- bench-sglang-parity \
+  --model-dir "$HOME/inkling2/hf" \
+  --adapter "tyche=$HOME/inkling-gb10-adapters/tyche_v49.ilora" \
+  --adapter "code-review=$HOME/inkling-gb10-adapters/code_review_v1_ep3.ilora" \
+  --reasoning-effort medium --max-new-tokens 192
 ```

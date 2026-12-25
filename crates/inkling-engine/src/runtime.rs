@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use inkling_core::budget::{plan_memory_budget, MemoryBudgetPlan, MemoryBudgetRequest};
 use inkling_core::config::Inkling2Config;
-use inkling_cuda::{GpuRuntime, InklingLayerUpload};
+use inkling_cuda::{GpuRuntime, InklingDFlashLayerUpload, InklingDFlashUpload, InklingLayerUpload};
 use inkling_weights::lora_loader::IloraBundle;
 use inkling_weights::safetensors::SafeTensorsFile;
 use std::collections::BTreeMap;
@@ -17,6 +17,19 @@ pub struct InklingEngineRuntime {
     pub tokenizer: Tokenizer,
     pub adapter_slots: BTreeMap<String, i32>,
     pub active_inplace_slot: i32,
+    pub dflash_loaded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpecDecodeMetrics {
+    pub generated_tokens: Vec<u32>,
+    pub ttft_ms: f64,
+    pub decode_tps: f64,
+    pub mean_accept_len: f64,
+    pub verify_steps: usize,
+    pub sam_hits: usize,
+    pub mean_draft_ms: f64,
+    pub mean_verify_ms: f64,
 }
 
 impl InklingEngineRuntime {
@@ -175,7 +188,106 @@ impl InklingEngineRuntime {
             tokenizer,
             adapter_slots: BTreeMap::new(),
             active_inplace_slot: -1,
+            dflash_loaded: false,
         })
+    }
+
+    /// Load the native 3-layer DFlash2 / DSpark speculative drafter (`mtp.safetensors`, 607 MiB)
+    /// and quantize the frequency-sorted FP8 hot-vocab draft head on GB10.
+    pub fn load_dflash(
+        &mut self,
+        model_dir: &Path,
+        hot_vocab_path: Option<&Path>,
+        ctx_cap: i32,
+    ) -> Result<()> {
+        let t0 = Instant::now();
+        let mtp_path = model_dir.join("mtp.safetensors");
+        let st = SafeTensorsFile::open(&mtp_path)
+            .with_context(|| format!("failed opening {}", mtp_path.display()))?;
+
+        // Load frequency-sorted hot-vocab shortlist JSON (default auto-detect on Spark: 32,768 optimal IDs)
+        let mut hot_ids: Vec<i32> = Vec::new();
+        let default_candidates = [
+            "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/serve/sl.json",
+            "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json",
+        ];
+        let resolved_hot: Option<std::path::PathBuf> = match hot_vocab_path {
+            Some(p) => Some(p.to_path_buf()),
+            None => default_candidates
+                .iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.exists()),
+        };
+        if let Some(ref hp) = resolved_hot {
+            let raw = std::fs::read_to_string(hp)
+                .with_context(|| format!("failed reading hot-vocab JSON {}", hp.display()))?;
+            let parsed: Vec<i32> = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON array in {}", hp.display()))?;
+            // Keep top 32,768 unique valid IDs + guarantee all 58 Inkling special tokens [200000..200058)
+            let mut seen = std::collections::HashSet::with_capacity(33_000);
+            for &id in parsed.iter().take(32_768) {
+                if (0..200_058).contains(&id) && seen.insert(id) {
+                    hot_ids.push(id);
+                }
+            }
+            for sp in 200_000..200_058 {
+                if seen.insert(sp) {
+                    hot_ids.push(sp);
+                }
+            }
+            hot_ids.sort_unstable();
+            eprintln!(
+                "[DFLASH2] Loaded {} frequency-sorted hot-vocab IDs from {}",
+                hot_ids.len(),
+                hp.display()
+            );
+        }
+
+        let layer_up = |l: usize| -> Result<InklingDFlashLayerUpload> {
+            let p = format!("layers.{}", l);
+            Ok(InklingDFlashLayerUpload {
+                dflare_norm: st.tensor_bytes(&format!("{}.dflare_norm.weight", p))?.as_ptr(),
+                input_ln: st.tensor_bytes(&format!("{}.input_layernorm.weight", p))?.as_ptr(),
+                post_attn_ln: st.tensor_bytes(&format!("{}.post_attention_layernorm.weight", p))?.as_ptr(),
+                q_proj: st.tensor_bytes(&format!("{}.self_attn.q_proj.weight", p))?.as_ptr(),
+                k_proj: st.tensor_bytes(&format!("{}.self_attn.k_proj.weight", p))?.as_ptr(),
+                v_proj: st.tensor_bytes(&format!("{}.self_attn.v_proj.weight", p))?.as_ptr(),
+                o_proj: st.tensor_bytes(&format!("{}.self_attn.o_proj.weight", p))?.as_ptr(),
+                k_proj_ctx: st.tensor_bytes(&format!("{}.self_attn.k_proj_ctx.weight", p))?.as_ptr(),
+                v_proj_ctx: st.tensor_bytes(&format!("{}.self_attn.v_proj_ctx.weight", p))?.as_ptr(),
+                q_norm: st.tensor_bytes(&format!("{}.self_attn.q_norm.weight", p))?.as_ptr(),
+                k_norm: st.tensor_bytes(&format!("{}.self_attn.k_norm.weight", p))?.as_ptr(),
+                k_norm_ctx: st.tensor_bytes(&format!("{}.self_attn.k_norm_ctx.weight", p))?.as_ptr(),
+                gate_proj: st.tensor_bytes(&format!("{}.mlp.gate_proj.weight", p))?.as_ptr(),
+                up_proj: st.tensor_bytes(&format!("{}.mlp.up_proj.weight", p))?.as_ptr(),
+                down_proj: st.tensor_bytes(&format!("{}.mlp.down_proj.weight", p))?.as_ptr(),
+            })
+        };
+
+        let up = InklingDFlashUpload {
+            fuse_weight: st.tensor_bytes("fuse_weight")?.as_ptr(),
+            mask_embed: st.tensor_bytes("mask_embed")?.as_ptr(),
+            final_norm: st.tensor_bytes("norm.weight")?.as_ptr(),
+            layers: [layer_up(0)?, layer_up(1)?, layer_up(2)?],
+            mkv_dflare_norm: st.tensor_bytes("markov_head.dflare_norm.weight")?.as_ptr(),
+            mkv_w1: st.tensor_bytes("markov_head.markov_w1.weight")?.as_ptr(),
+            mkv_rnn_proj_w: st.tensor_bytes("markov_head.rnn_proj.weight")?.as_ptr(),
+            mkv_rnn_proj_b: st.tensor_bytes("markov_head.rnn_proj.bias")?.as_ptr(),
+            mkv_hidden_out_w: st.tensor_bytes("markov_head.hidden_out.weight")?.as_ptr(),
+            mkv_hidden_out_b: st.tensor_bytes("markov_head.hidden_out.bias")?.as_ptr(),
+            hot_vocab_ids: if hot_ids.is_empty() { std::ptr::null() } else { hot_ids.as_ptr() },
+            hot_vocab_n: hot_ids.len() as i32,
+        };
+
+        self.gpu.upload_dflash(&up, ctx_cap)?;
+        self.dflash_loaded = true;
+        eprintln!(
+            "[DFLASH2] Loaded 3-layer MTP/DFlash2 drafter + {}-token FP8 hot-vocab head (ctx_cap={}) in {:.2}s",
+            if hot_ids.is_empty() { 200_058 } else { hot_ids.len() },
+            ctx_cap,
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 
     /// Load a 264-module `.ilora` fine-tune into a resident GB10 GPU slot.
@@ -322,5 +434,210 @@ impl InklingEngineRuntime {
             1000.0 / ttft_ms.max(1e-3)
         };
         Ok((out, ttft_ms, decode_tps))
+    }
+
+    /// R7: Fast chunked-M8 prefill + CUDA-Graph-captured `M=1` unspeculated greedy decode.
+    pub fn generate_greedy_graph(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+    ) -> Result<(Vec<u32>, f64, f64)> {
+        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.gpu.reset_kv()?;
+
+        let t0 = Instant::now();
+        let n = prompt_tokens.len();
+        let mut pos = 0usize;
+        let mut argmax = [0u32; 8];
+        while pos < n {
+            let chunk = (n - pos).min(8);
+            let is_last = pos + chunk == n;
+            self.gpu.forward_batch(
+                &prompt_tokens[pos..pos + chunk],
+                pos,
+                adapter_slot,
+                is_last,
+                false,
+                false,
+                if is_last { Some(&mut argmax[..chunk]) } else { None },
+            )?;
+            pos += chunk;
+        }
+        let mut cur_tok = argmax[(n - 1) % 8];
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut out = Vec::with_capacity(max_new_tokens);
+        out.push(cur_tok);
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+
+        let t_dec = Instant::now();
+        while out.len() < max_new_tokens && cur_tok != eos {
+            let tok_arr = [cur_tok];
+            let mut pred = [0u32; 1];
+            self.gpu.forward_batch(&tok_arr, pos, adapter_slot, true, false, false, Some(&mut pred))?;
+            cur_tok = pred[0];
+            out.push(cur_tok);
+            pos += 1;
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let decode_tps = if out.len() > 1 {
+            (out.len() - 1) as f64 / dec_s
+        } else {
+            1000.0 / ttft_ms.max(1e-3)
+        };
+        Ok((out, ttft_ms, decode_tps))
+    }
+
+    /// R8: Lossless Speculative Decoding (Native 3-Layer DFlash2 + SAM 4-gram Suffix Hybrid +
+    /// CUDA-Graph `M=8` Target Verification + Exact SConv4 Rollback).
+    /// Mathematically guaranteed to match `generate_greedy_graph` token-for-token!
+    pub fn generate_speculative_dflash2(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        enable_sam: bool,
+    ) -> Result<SpecDecodeMetrics> {
+        anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
+        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.gpu.reset_kv()?;
+
+        // 1. Fast M=8 chunked prefill, injecting all prompt target features into DFlash2 KV cache!
+        let t0 = Instant::now();
+        let n = prompt_tokens.len();
+        let mut pos = 0usize;
+        let mut argmax = [0u32; 8];
+        let mut last_chunk_len = 1usize;
+        while pos < n {
+            let chunk = (n - pos).min(8);
+            let is_last = pos + chunk == n;
+            self.gpu.forward_batch(
+                &prompt_tokens[pos..pos + chunk],
+                pos,
+                adapter_slot,
+                is_last,
+                false,
+                true, // inject prompt target features into 3-layer DFlash2 KV cache!
+                if is_last { Some(&mut argmax[..chunk]) } else { None },
+            )?;
+            last_chunk_len = chunk;
+            pos += chunk;
+        }
+
+        let mut anchor_tok = argmax[last_chunk_len - 1];
+        let mut last_f_rnn_idx = last_chunk_len - 1;
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut history: Vec<u32> = Vec::with_capacity(n + max_new_tokens);
+        history.extend_from_slice(prompt_tokens);
+        history.push(anchor_tok);
+
+        let mut out = Vec::with_capacity(max_new_tokens);
+        out.push(anchor_tok);
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+
+        let mut verify_steps = 0usize;
+        let mut total_accepted = 0usize;
+        let mut sam_hits = 0usize;
+        let mut total_draft_ms = 0.0f64;
+        let mut total_verify_ms = 0.0f64;
+
+        let t_dec = Instant::now();
+        while out.len() < max_new_tokens && anchor_tok != eos {
+            // 2. Propose 7 candidate tokens: check lossless SAM 4-gram suffix first, else native 3-layer DFlash2!
+            let td = Instant::now();
+            let mut draft_block = [anchor_tok; 8];
+            let mut used_sam = false;
+            if enable_sam && history.len() >= 8 {
+                let hlen = history.len();
+                let pat = &history[hlen - 4..hlen];
+                // Scan backwards for most recent matching 4-gram with >= 7 continuation tokens
+                if hlen > 12 {
+                    for start in (0..hlen - 11).rev() {
+                        if &history[start..start + 4] == pat {
+                            for k in 1..8 {
+                                draft_block[k] = history[start + 3 + k];
+                            }
+                            used_sam = true;
+                            sam_hits += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !used_sam {
+                draft_block = self.gpu.draft_block8(anchor_tok, pos, last_f_rnn_idx)?;
+            }
+            total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
+
+            // 3. Run ONE CUDA-Graph-captured M=8 target verification step (with exact SConv4 history!)
+            let tv = Instant::now();
+            let mut target_preds = [0u32; 8];
+            self.gpu.forward_batch(
+                &draft_block,
+                pos,
+                adapter_slot,
+                true,
+                true,  // capture exact per-step SConv4 state snapshots!
+                false, // commit_spec_state injects ONLY accepted tokens!
+                Some(&mut target_preds),
+            )?;
+            total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+            verify_steps += 1;
+
+            // 4. Find longest exact greedy match `a in [1..=8]`
+            //    draft_block[0] == anchor_tok (already accepted); target_preds[0] predicts position pos+1 (vs draft_block[1])
+            let mut accepted = 1usize; // at minimum draft_block[0] is verified & we get bonus target_preds[0]
+            while accepted < 8 && target_preds[accepted - 1] == draft_block[accepted] {
+                accepted += 1;
+            }
+            let bonus_tok = target_preds[accepted - 1];
+
+            // 5. Exact SConv4 rollback to `accepted - 1` + inject ONLY the `accepted` verified target features into DFlash2!
+            self.gpu.commit_spec_state(accepted, pos)?;
+            pos += accepted;
+            last_f_rnn_idx = accepted - 1;
+            total_accepted += accepted;
+
+            // Append verified draft tokens draft_block[1..accepted] + bonus_tok
+            let mut hit_eos = false;
+            for &tok in &draft_block[1..accepted] {
+                if out.len() >= max_new_tokens { break; }
+                out.push(tok);
+                history.push(tok);
+                if tok == eos { hit_eos = true; break; }
+            }
+            if !hit_eos && out.len() < max_new_tokens {
+                out.push(bonus_tok);
+                history.push(bonus_tok);
+                if bonus_tok == eos { hit_eos = true; }
+            }
+            anchor_tok = bonus_tok;
+            if hit_eos { break; }
+        }
+
+        let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let decode_tps = if out.len() > 1 {
+            (out.len() - 1) as f64 / dec_s
+        } else {
+            1000.0 / ttft_ms.max(1e-3)
+        };
+        let mean_accept_len = if verify_steps > 0 {
+            total_accepted as f64 / verify_steps as f64
+        } else {
+            1.0
+        };
+
+        Ok(SpecDecodeMetrics {
+            generated_tokens: out,
+            ttft_ms,
+            decode_tps,
+            mean_accept_len,
+            verify_steps,
+            sam_hits,
+            mean_draft_ms: if verify_steps > 0 { total_draft_ms / verify_steps as f64 } else { 0.0 },
+            mean_verify_ms: if verify_steps > 0 { total_verify_ms / verify_steps as f64 } else { 0.0 },
+        })
     }
 }

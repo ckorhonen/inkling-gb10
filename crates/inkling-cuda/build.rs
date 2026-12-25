@@ -29,6 +29,8 @@ fn main() {
         "dense_proj_gemv.cu",
         "multi_lora_sgmv.cu",
         "attention_rel_swa.cu",
+        "inkling_batch_verify.cu",
+        "dflash2_drafter.cu",
         "inkling_runtime.cu",
         "bench_sm121.cu",
     ];

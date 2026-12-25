@@ -9,6 +9,5 @@ default = []
 cuda = []
 
 [dependencies]
-inkling-core = { path = "../inkling-core" }
 serde.workspace = true
 thiserror.workspace = true

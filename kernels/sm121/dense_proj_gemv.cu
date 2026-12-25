@@ -1,8 +1,6 @@
-// Fused BF16 Dense Attention Projection GEMV/GEMM for GB10 (sm_121a)
-// Handles:
-//   - Fused QKV+Gate+RelProj ([2304] -> [3072 + 1024 + 1024 + 3072 + 384 = 8576])
-//   - Wo projection ([3072] -> [2304])
-//   - M=1 decode (memory-bandwidth bound) AND M=8 DFlash2 verify batch (8x weight reuse!)
+// Fused BF16 Dense Attention & MLP Projection GEMV/GEMM for GB10 (sm_121a)
+// Hill-Climb R7: ZERO dynamic shared memory (streams x directly from GB10's 24 MiB L2 via __ldg),
+// supports ANY K (2304, 3072, 4608 loop controllers, 9216 DFlash2 MLP), 100% CUDA-Graph capture safe!
 
 #include "inkling_sm121.h"
 #include <cuda_runtime.h>
@@ -39,8 +37,8 @@ __global__ void dense_gemv_bf16_v0(
     if (lane == 0) y[(size_t)m * N + n] = __float2bfloat16(acc);
 }
 
-// Hill-Climbed v1: Vectorized uint4 (128-bit = 8x BF16) + Shared-Memory X Cache + 4 Rows/Block
-// Supports M=1..8 simultaneously so DFlash2 M=8 reads W ONCE for all 8 tokens (8x BW amortization)!
+// Hill-Climbed v1/R7: Vectorized uint4 (128-bit = 8x BF16) + Zero-Smem L2-Cached X + 4 Rows/Block
+// Supports M=1..8 and arbitrary K (multiple of 8), 100% CUDA-Graph safe!
 template <int MAX_M>
 __global__ void dense_gemm_bf16_vec128_opt(
     const __nv_bfloat16* __restrict__ x, // [M, K]
@@ -48,23 +46,13 @@ __global__ void dense_gemm_bf16_vec128_opt(
     __nv_bfloat16* __restrict__ y,       // [M, N]
     int M, int N, int K
 ) {
-    // Dynamic shared memory holds x[0..M, 0..K] as bf16 (for M=8, K=3072 -> 48 KB)
-    extern __shared__ __nv_bfloat16 s_x_bf16[];
-
-    int total_x_vec = (M * K) / 8;
-    const uint4* x_vec = reinterpret_cast<const uint4*>(x);
-    uint4* sx_vec = reinterpret_cast<uint4*>(s_x_bf16);
-    for (int i = threadIdx.x; i < total_x_vec; i += blockDim.x) {
-        sx_vec[i] = x_vec[i];
-    }
-    __syncthreads();
-
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n = blockIdx.x * 4 + warp_id;
     if (n >= N) return;
 
     const uint4* w_vec = reinterpret_cast<const uint4*>(w + (size_t)n * K);
+    const uint4* x_vec = reinterpret_cast<const uint4*>(x);
     int k_vecs = K / 8;
 
     float acc[MAX_M];
@@ -82,7 +70,7 @@ __global__ void dense_gemm_bf16_vec128_opt(
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < M) {
-                uint4 xpack = sx_vec[m * k_vecs + kv];
+                uint4 xpack = __ldg(x_vec + (size_t)m * k_vecs + kv);
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xpack);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -117,22 +105,15 @@ void launch_dense_gemm_bf16(
         dense_gemv_bf16_v0<<<grid, 32, 0, stream>>>(x, w, y, M, N, K);
     } else if (M <= 1) {
         dim3 grid((N + 3) / 4);
-        size_t smem = (size_t)M * K * sizeof(__nv_bfloat16);
-        dense_gemm_bf16_vec128_opt<1><<<grid, 128, smem, stream>>>(x, w, y, M, N, K);
+        dense_gemm_bf16_vec128_opt<1><<<grid, 128, 0, stream>>>(x, w, y, M, N, K);
     } else if (M <= 8) {
         dim3 grid((N + 3) / 4);
-        size_t smem = (size_t)M * K * sizeof(__nv_bfloat16);
-        // Allow up to 64 KB shared memory on sm_121a for M=8, K=3072 (49 KB)
-        cudaFuncSetAttribute(dense_gemm_bf16_vec128_opt<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-        dense_gemm_bf16_vec128_opt<8><<<grid, 128, smem, stream>>>(x, w, y, M, N, K);
+        dense_gemm_bf16_vec128_opt<8><<<grid, 128, 0, stream>>>(x, w, y, M, N, K);
     } else {
-        // Chunked over M in groups of 8
         for (int m0 = 0; m0 < M; m0 += 8) {
             int cur_m = (M - m0 < 8) ? (M - m0) : 8;
             dim3 grid((N + 3) / 4);
-            size_t smem = (size_t)cur_m * K * sizeof(__nv_bfloat16);
-            cudaFuncSetAttribute(dense_gemm_bf16_vec128_opt<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-            dense_gemm_bf16_vec128_opt<8><<<grid, 128, smem, stream>>>(
+            dense_gemm_bf16_vec128_opt<8><<<grid, 128, 0, stream>>>(
                 x + (size_t)m0 * K, w, y + (size_t)m0 * N, cur_m, N, K);
         }
     }

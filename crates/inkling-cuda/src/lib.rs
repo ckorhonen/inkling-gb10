@@ -99,6 +99,43 @@ pub struct InklingLayerUpload {
     pub w2_outer_denom: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct InklingDFlashLayerUpload {
+    pub dflare_norm: *const u8,
+    pub input_ln: *const u8,
+    pub post_attn_ln: *const u8,
+    pub q_proj: *const u8,
+    pub k_proj: *const u8,
+    pub v_proj: *const u8,
+    pub o_proj: *const u8,
+    pub k_proj_ctx: *const u8,
+    pub v_proj_ctx: *const u8,
+    pub q_norm: *const u8,
+    pub k_norm: *const u8,
+    pub k_norm_ctx: *const u8,
+    pub gate_proj: *const u8,
+    pub up_proj: *const u8,
+    pub down_proj: *const u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct InklingDFlashUpload {
+    pub fuse_weight: *const u8,
+    pub mask_embed: *const u8,
+    pub final_norm: *const u8,
+    pub layers: [InklingDFlashLayerUpload; 3],
+    pub mkv_dflare_norm: *const u8,
+    pub mkv_w1: *const u8,
+    pub mkv_rnn_proj_w: *const u8,
+    pub mkv_rnn_proj_b: *const u8,
+    pub mkv_hidden_out_w: *const u8,
+    pub mkv_hidden_out_b: *const u8,
+    pub hot_vocab_ids: *const i32,
+    pub hot_vocab_n: i32,
+}
+
 #[cfg(has_cuda_sm121)]
 extern "C" {
     fn inkling_cuda_get_gpu_info(out_info: *mut InklingGpuInfo) -> i32;
@@ -157,6 +194,34 @@ extern "C" {
         compute_logits: i32,
         out_argmax_token: *mut i32,
         out_logits_host: *mut f32,
+    ) -> i32;
+    fn inkling_runtime_upload_dflash(
+        handle: *mut c_void,
+        up: *const InklingDFlashUpload,
+        ctx_cap: i32,
+    ) -> i32;
+    fn inkling_runtime_forward_batch(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        m: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+        compute_logits: i32,
+        capture_sconv_hist: i32,
+        inject_dflash_ctx: i32,
+        out_argmax_host: *mut i32,
+    ) -> i32;
+    fn inkling_runtime_commit_spec_state(
+        handle: *mut c_void,
+        accepted_count: i32,
+        pos_base: i32,
+    ) -> i32;
+    fn inkling_runtime_draft_block8(
+        handle: *mut c_void,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        last_f_rnn_idx: i32,
+        out_draft8_host: *mut i32,
     ) -> i32;
     fn inkling_runtime_destroy(handle: *mut c_void);
 }
@@ -362,6 +427,116 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             let _ = (token_id, pos, adapter_slot, compute_logits, out_logits);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn upload_dflash(&mut self, up: &InklingDFlashUpload, ctx_cap: i32) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_upload_dflash(self.handle, up, ctx_cap) };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (up, ctx_cap);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch(
+        &mut self,
+        tokens: &[u32],
+        pos_base: usize,
+        adapter_slot: i32,
+        compute_logits: bool,
+        capture_sconv_hist: bool,
+        inject_dflash_ctx: bool,
+        out_argmax: Option<&mut [u32]>,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let m = tokens.len();
+            assert!((1..=8).contains(&m));
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let mut arg_i32 = [0i32; 8];
+            let arg_ptr = if compute_logits && out_argmax.is_some() {
+                arg_i32.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            let rc = unsafe {
+                inkling_runtime_forward_batch(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    m as i32,
+                    pos_base as i32,
+                    adapter_slot,
+                    if compute_logits { 1 } else { 0 },
+                    if capture_sconv_hist { 1 } else { 0 },
+                    if inject_dflash_ctx { 1 } else { 0 },
+                    arg_ptr,
+                )
+            };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            if let Some(dst) = out_argmax {
+                for i in 0..m {
+                    dst[i] = arg_i32[i] as u32;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tokens, pos_base, adapter_slot, compute_logits, capture_sconv_hist, inject_dflash_ctx, out_argmax);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn commit_spec_state(&mut self, accepted_count: usize, pos_base: usize) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe {
+                inkling_runtime_commit_spec_state(self.handle, accepted_count as i32, pos_base as i32)
+            };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (accepted_count, pos_base);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn draft_block8(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        last_f_rnn_idx: usize,
+    ) -> Result<[u32; 8], CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let mut raw = [0i32; 8];
+            let rc = unsafe {
+                inkling_runtime_draft_block8(
+                    self.handle,
+                    anchor_tok as i32,
+                    anchor_pos as i32,
+                    last_f_rnn_idx as i32,
+                    raw.as_mut_ptr(),
+                )
+            };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            let mut out = [0u32; 8];
+            for i in 0..8 { out[i] = raw[i] as u32; }
+            Ok(out)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (anchor_tok, anchor_pos, last_f_rnn_idx);
             Err(CudaError::NotAvailable)
         }
     }

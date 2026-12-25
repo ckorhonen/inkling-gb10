@@ -114,6 +114,22 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         resident_loras: u32,
     },
+    /// Apples-to-apples R7+R8 benchmark vs cfkydev SGLang (Code/Math/JSON/Prose, M=1 CUDA Graph vs
+    /// M=8 DFlash2+SAM, strict greedy parity check, Base + tyche + code-review Multi-LoRA & swap).
+    BenchSglangParity {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long = "adapter", value_name = "ALIAS=PATH")]
+        adapters: Vec<String>,
+        #[arg(long)]
+        hot_vocab: Option<PathBuf>,
+        #[arg(long, default_value = "none")]
+        reasoning_effort: String,
+        #[arg(long, default_value_t = 192)]
+        max_new_tokens: usize,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 fn gib(b: u64) -> f64 {
@@ -426,6 +442,150 @@ fn main() -> anyhow::Result<()> {
                 rt.load_ilora(alias, PathBuf::from(path).as_path())?;
             }
             server::serve_http(rt, &host, port)?;
+        }
+        Commands::BenchSglangParity {
+            model_dir,
+            adapters,
+            hot_vocab,
+            reasoning_effort,
+            max_new_tokens,
+            json_out,
+        } => {
+            let effort = ReasoningEffort::from_str_level(&reasoning_effort);
+            let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+            req.min_global_kv_tokens = 262_144;
+            req.max_global_kv_tokens = Some(262_144);
+            let mut rt = InklingEngineRuntime::load(&model_dir, &req)?;
+            rt.load_dflash(&model_dir, hot_vocab.as_deref(), 8192)?;
+            for spec in &adapters {
+                let (alias, path) = spec
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--adapter must be ALIAS=PATH, got {}", spec))?;
+                rt.load_ilora(alias, PathBuf::from(path).as_path())?;
+            }
+
+            let encode_prompt = |rt: &InklingEngineRuntime, prompt: &str| -> anyhow::Result<Vec<u32>> {
+                let msgs = vec![ChatMessage {
+                    role: "user".into(),
+                    content: Some(serde_json::Value::String(prompt.to_string())),
+                    name: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    tool_calls: None,
+                }];
+                let rendered = render_chat_template(&msgs, None, Some(effort), true);
+                let enc = rt
+                    .tokenizer
+                    .encode(rendered.as_str(), false)
+                    .map_err(|e| anyhow::anyhow!("encode failed: {}", e))?;
+                Ok(enc.get_ids().to_vec())
+            };
+
+            // Warmup CUDA graphs (both M=1 and M=8) so capture cost isn't counted in steady-state!
+            let warm_ids = encode_prompt(&rt, "Compute 17 * 23 and return only the integer.")?;
+            let _ = rt.generate_greedy_graph(&warm_ids, 16, -1)?;
+            let _ = rt.generate_speculative_dflash2(&warm_ids, 24, -1, true)?;
+
+            // Exact 4 workloads from ~/Repos/inkling-posttrain/scripts/bench_inference.py!
+            let workloads = [
+                ("code", "Write a clean, well-typed Python implementation of an LRU cache with TTL expiration using collections.OrderedDict and include 3 unit tests."),
+                ("math", "Prove step by step that the sum of the first n odd positive integers equals n^2, then compute the sum for n=47."),
+                ("json", "Return a valid JSON array of 10 synthetic observability alerts with fields: id, service, severity, metric, threshold, current_value, summary."),
+                ("prose", "Write a concise 3-paragraph architectural memo explaining why speculative decoding with a small draft head accelerates memory-bandwidth-bound MoE decode."),
+            ];
+
+            let mut wl_results = serde_json::Map::new();
+            println!("=== APPLES-TO-APPLES BENCHMARK VS CFKYDEV SGLANG 1x SPARK (BASE) ===");
+            for (name, prompt) in workloads {
+                let pids = encode_prompt(&rt, prompt)?;
+                let (m1_toks, m1_ttft, m1_tps) = rt.generate_greedy_graph(&pids, max_new_tokens, -1)?;
+                let spec = rt.generate_speculative_dflash2(&pids, max_new_tokens, -1, true)?;
+                let exact_parity = m1_toks == spec.generated_tokens;
+                let first_diff = m1_toks
+                    .iter()
+                    .zip(spec.generated_tokens.iter())
+                    .position(|(a, b)| a != b);
+
+                println!(
+                    "  [{:5}] M=1 Graph: {:6.2} tok/s (TTFT {:5.1}ms) | DFlash2+SAM M=8: {:6.2} tok/s (alpha={:.2}, draft={:.1}ms, verify={:.1}ms, TTFT {:5.1}ms, sam={}) | parity={} (diff={:?})",
+                    name,
+                    m1_tps,
+                    m1_ttft,
+                    spec.decode_tps,
+                    spec.mean_accept_len,
+                    spec.mean_draft_ms,
+                    spec.mean_verify_ms,
+                    spec.ttft_ms,
+                    spec.sam_hits,
+                    exact_parity,
+                    first_diff
+                );
+                wl_results.insert(
+                    name.to_string(),
+                    serde_json::json!({
+                        "prompt_tokens": pids.len(),
+                        "completion_tokens": spec.generated_tokens.len(),
+                        "m1_graph_ttft_ms": m1_ttft,
+                        "m1_graph_decode_tps": m1_tps,
+                        "dflash2_ttft_ms": spec.ttft_ms,
+                        "dflash2_decode_tps": spec.decode_tps,
+                        "mean_accept_len": spec.mean_accept_len,
+                        "mean_draft_ms": spec.mean_draft_ms,
+                        "mean_verify_ms": spec.mean_verify_ms,
+                        "verify_steps": spec.verify_steps,
+                        "sam_hits": spec.sam_hits,
+                        "exact_greedy_parity": exact_parity,
+                        "first_diff": first_diff,
+                    }),
+                );
+            }
+
+            // Multi-LoRA DFlash2 + Hot-Swap benchmark on tyche & code-review!
+            println!("=== MULTI-LORA DFLASH2 + 15ms IN-PLACE SWAP BENCHMARK (TYCHE + CODE-REVIEW) ===");
+            let mut lora_results = serde_json::Map::new();
+            let math_pids = encode_prompt(&rt, workloads[1].1)?;
+            let aliases: Vec<(String, i32)> = rt.adapter_slots.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            for (alias, slot) in aliases {
+                // Warmup SGMV graph for this slot
+                let _ = rt.generate_speculative_dflash2(&warm_ids, 24, slot, true)?;
+                let sgmv_spec = rt.generate_speculative_dflash2(&math_pids, max_new_tokens, slot, true)?;
+
+                let swap_ms = rt.swap_inplace(slot)?;
+                let _ = rt.generate_speculative_dflash2(&warm_ids, 24, slot, true)?;
+                let swap_spec = rt.generate_speculative_dflash2(&math_pids, max_new_tokens, slot, true)?;
+                let unswap_ms = rt.swap_inplace(-1)?;
+
+                println!(
+                    "  [{:12}] Live SGMV+DFlash2: {:6.2} tok/s (alpha={:.2}) | In-Place Swap: {:.2}ms -> {:6.2} tok/s (alpha={:.2}, unswap={:.2}ms)",
+                    alias,
+                    sgmv_spec.decode_tps,
+                    sgmv_spec.mean_accept_len,
+                    swap_ms,
+                    swap_spec.decode_tps,
+                    swap_spec.mean_accept_len,
+                    unswap_ms
+                );
+                lora_results.insert(
+                    alias,
+                    serde_json::json!({
+                        "sgmv_dflash2_tps": sgmv_spec.decode_tps,
+                        "sgmv_accept_len": sgmv_spec.mean_accept_len,
+                        "inplace_swap_ms": swap_ms,
+                        "inplace_unswap_ms": unswap_ms,
+                        "inplace_dflash2_tps": swap_spec.decode_tps,
+                        "inplace_accept_len": swap_spec.mean_accept_len,
+                    }),
+                );
+            }
+
+            if let Some(p) = json_out {
+                let payload = serde_json::json!({
+                    "workloads": wl_results,
+                    "multi_lora": lora_results,
+                });
+                std::fs::write(&p, serde_json::to_string_pretty(&payload)?)?;
+                println!("Wrote SGLang parity benchmark receipt -> {}", p.display());
+            }
         }
     }
     Ok(())

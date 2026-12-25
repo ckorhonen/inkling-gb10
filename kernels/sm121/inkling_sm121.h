@@ -217,6 +217,63 @@ int inkling_runtime_forward_token(
     int32_t* out_argmax_token,
     float* out_logits_host
 );
+typedef struct {
+    const void* dflare_norm;
+    const void* input_ln;
+    const void* post_attn_ln;
+    const void* q_proj;
+    const void* k_proj;
+    const void* v_proj;
+    const void* o_proj;
+    const void* k_proj_ctx;
+    const void* v_proj_ctx;
+    const void* q_norm;
+    const void* k_norm;
+    const void* k_norm_ctx;
+    const void* gate_proj;
+    const void* up_proj;
+    const void* down_proj;
+} InklingDFlashLayerUpload;
+
+typedef struct {
+    const void* fuse_weight;
+    const void* mask_embed;
+    const void* final_norm;
+    InklingDFlashLayerUpload layers[3];
+    const void* mkv_dflare_norm;
+    const void* mkv_w1;
+    const void* mkv_rnn_proj_w;
+    const void* mkv_rnn_proj_b;
+    const void* mkv_hidden_out_w;
+    const void* mkv_hidden_out_b;
+    const int32_t* hot_vocab_ids; // optional [hot_vocab_n] frequency-sorted token IDs!
+    int hot_vocab_n;              // e.g. 49152 (0 => fallback full 200,058 FP8)
+} InklingDFlashUpload;
+
+int inkling_runtime_upload_dflash(void* handle, const InklingDFlashUpload* up, int ctx_cap);
+int inkling_runtime_forward_batch(
+    void* handle,
+    const int32_t* tokens_host, // [M], M in 1..=8
+    int M,
+    int pos_base,
+    int adapter_slot,
+    int compute_logits,
+    int capture_sconv_hist,
+    int inject_dflash_ctx,
+    int32_t* out_argmax_host    // [M] if compute_logits != 0
+);
+int inkling_runtime_commit_spec_state(
+    void* handle,
+    int accepted_count,         // in 1..=8
+    int pos_base
+);
+int inkling_runtime_draft_block8(
+    void* handle,
+    int anchor_tok,
+    int anchor_pos,
+    int last_f_rnn_idx,
+    int32_t* out_draft8_host    // [8]
+);
 void inkling_runtime_destroy(void* handle);
 
 #ifdef __cplusplus
