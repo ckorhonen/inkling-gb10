@@ -1,0 +1,123 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int device_id;
+    int sm_major;
+    int sm_minor;
+    int sm_count;
+    uint64_t total_global_mem;
+    uint64_t free_global_mem;
+    int l2_cache_bytes;
+    int memory_clock_khz;
+    int memory_bus_width_bits;
+} InklingGpuInfo;
+
+typedef struct {
+    // Sustained memory copy bandwidth measured on GB10 (GB/s)
+    double measured_dram_bw_gbps;
+
+    // NVFP4 MoE GEMV (top-8 of 128, w13 [2304,1152] + SiTU + w2 [2304,576], single layer)
+    double moe_v0_scalar_us;
+    double moe_v1_vec128_us;
+    double moe_v2_fused_ptx_us;
+    double moe_v2_effective_bw_gbps;
+    // M=8 DFlash2 verify step (8 tokens amortized across shared/unique experts, single layer)
+    double moe_m8_verify_us;
+
+    // Dense BF16 Attention QKV+Gate+RelProj ([2304] -> [8576]) + Wo ([3072] -> [2304])
+    double dense_m1_v0_us;
+    double dense_m1_v1_vec128_us;
+    double dense_m1_effective_bw_gbps;
+    double dense_m8_verify_us;
+
+    // Multi-LoRA SGMV (heterogeneous batch: base + tyche + code-review, 264 modules full 48-visit pass)
+    double multi_lora_sgmv_m1_total_us;
+    double multi_lora_sgmv_m8_total_us;
+    // Fast In-Place BF16 Delta Swap across all 264 ToggleLoRALinear modules (milliseconds)
+    double inplace_delta_swap_ms;
+
+    // Global Paged Attention (8 visits, BF16 KV, per-token decode) at 4K / 32K / 256K / 1M context
+    double global_attn_4k_8visits_us;
+    double global_attn_32k_8visits_us;
+    double global_attn_256k_8visits_us;
+    double global_attn_1m_8visits_us;
+
+    // SWA-1024 (40 visits) + SConv4 (48 visits) + DepthMix (48 visits)
+    double swa_40visits_us;
+    double sconv4_48visits_us;
+    double depth_mix_48visits_us;
+
+    // Full 48-visit projected single-stream decode latency (excluding/including DFlash2 M=8)
+    double full_48visit_m1_ms;
+    double full_48visit_m8_verify_ms;
+
+    // Numerical self-check max abs error across v0 vs v1 vs v2 kernels
+    float max_abs_err_moe;
+    float max_abs_err_dense;
+    float max_abs_err_lora;
+    int status_code;
+} InklingKernelBenchReport;
+
+int inkling_cuda_get_gpu_info(InklingGpuInfo* out_info);
+
+int inkling_cuda_run_kernel_bench(
+    int warmup_iters,
+    int bench_iters,
+    int include_1m_kv_test,
+    InklingKernelBenchReport* out_report
+);
+
+// Direct kernel launch entrypoints (for full runtime & unit verification)
+int inkling_cuda_nvfp4_moe_layer(
+    const void* x_bf16,            // [M, 2304]
+    const int32_t* expert_ids,     // [M, 8]
+    const float* expert_weights,   // [M, 8]
+    const uint8_t* w13_fp4,        // [128, 2304, 1152]
+    const uint8_t* w13_scale_fp8,  // [128, 2304, 144]
+    const float* w13_amax,         // [128]
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,         // [128, 2304, 576]
+    const uint8_t* w2_scale_fp8,   // [128, 2304, 72]
+    const float* w2_amax,          // [128]
+    float w2_outer_denom,
+    void* out_bf16,                // [M, 2304]
+    int M,
+    int kernel_variant,            // 0=scalar, 1=vec128, 2=fused_ptx
+    void* cuda_stream
+);
+
+int inkling_cuda_multi_lora_sgmv_bf16(
+    const void* x_bf16,            // [M, in_features]
+    void* y_bf16,                  // [M, out_features] (in-place accumulate)
+    const void* const* lora_a_ptrs,// [num_slots] -> BF16 [rank, in_features]
+    const void* const* lora_b_ptrs,// [num_slots] -> BF16 [out_features, rank]
+    const float* scales,           // [num_slots]
+    const int32_t* token_slots,    // [M], -1 = base (skip)
+    int M,
+    int in_features,
+    int out_features,
+    int rank,
+    void* cuda_stream
+);
+
+int inkling_cuda_inplace_delta_apply_bf16(
+    void* w_base_bf16,             // [out_features, in_features]
+    const void* lora_a_bf16,       // [rank, in_features]
+    const void* lora_b_bf16,       // [out_features, rank]
+    float signed_scale,            // +(alpha/r) to merge, -(alpha/r) to unmerge
+    int out_features,
+    int in_features,
+    int rank,
+    void* cuda_stream
+);
+
+#ifdef __cplusplus
+}
+#endif

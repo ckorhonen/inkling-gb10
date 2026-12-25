@@ -1,0 +1,270 @@
+//! CLI entrypoint for `inkling-gb10` (NVIDIA DGX Spark GB10 `sm_121a` Inkling-2-Mini Engine).
+
+mod scheduler;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand, ValueEnum};
+use inkling_core::budget::{plan_memory_budget, KvDtype, MemoryBudgetRequest};
+use inkling_core::config::{HardwareSpec, Inkling2Config};
+use inkling_core::smt_export::{all_theorems, export_all_theorems};
+use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
+use inkling_weights::lora_loader::IloraBundle;
+use inkling_weights::safetensors::SafeTensorsFile;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Parser)]
+#[command(
+    name = "inkling-gb10",
+    about = "Custom Rust + sm_121a CUDA Inference Engine for Inkling-2-Mini on NVIDIA DGX Spark (GB10)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliKvDtype {
+    Bf16,
+    Fp8,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Plan & verify a custom GB10 121 GiB unified memory budget split.
+    BudgetPlan {
+        #[arg(long, default_value_t = 121)]
+        total_gib: u64,
+        #[arg(long, default_value_t = 12)]
+        os_headroom_gib: u64,
+        #[arg(long, default_value_t = 16)]
+        resident_loras: u32,
+        #[arg(long, default_value_t = 1_048_576)]
+        min_context: u64,
+        #[arg(long)]
+        max_context: Option<u64>,
+        #[arg(long, default_value_t = 32)]
+        max_seqs: u32,
+        #[arg(long, value_enum, default_value_t = CliKvDtype::Bf16)]
+        kv_dtype: CliKvDtype,
+        #[arg(long, default_value_t = true)]
+        drafter: bool,
+        #[arg(long, default_value_t = false)]
+        vision: bool,
+    },
+    /// Export and formally verify all SMT-LIB2 engine safety theorems with Z3.
+    VerifySmt {
+        #[arg(long, default_value = "verification/smt")]
+        out_dir: PathBuf,
+    },
+    /// Audit an Inkling-2-Mini base checkpoint (`model-00001-of-00001.safetensors`).
+    AuditBase {
+        #[arg(long)]
+        safetensors: PathBuf,
+    },
+    /// Inspect and verify a zero-copy `.ilora` Multi-LoRA adapter bundle (264 ToggleLoRALinear modules).
+    InspectLora {
+        #[arg(long)]
+        ilora: PathBuf,
+    },
+    /// Render a chat-template JSON payload (for byte-for-byte parity testing against validate_markers.py).
+    RenderTemplate {
+        #[arg(long)]
+        input_json: PathBuf,
+    },
+    /// Run custom sm_121a CUDA kernel roofline & hill-climb microbenchmarks on GB10.
+    BenchKernels {
+        #[arg(long, default_value_t = 5)]
+        warmup: i32,
+        #[arg(long, default_value_t = 25)]
+        iters: i32,
+        #[arg(long, default_value_t = true)]
+        include_1m_kv: bool,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+}
+
+fn gib(b: u64) -> f64 {
+    (b as f64) / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn mib(b: u64) -> f64 {
+    (b as f64) / (1024.0 * 1024.0)
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Commands::BudgetPlan {
+            total_gib,
+            os_headroom_gib,
+            resident_loras,
+            min_context,
+            max_context,
+            max_seqs,
+            kv_dtype,
+            drafter,
+            vision,
+        } => {
+            let req = MemoryBudgetRequest {
+                total_unified_bytes: total_gib * 1024 * 1024 * 1024,
+                os_headroom_bytes: os_headroom_gib * 1024 * 1024 * 1024,
+                max_resident_loras: resident_loras,
+                bytes_per_lora: Inkling2Config::DEFAULT_LORA_ADAPTER_BYTES,
+                min_global_kv_tokens: min_context,
+                max_global_kv_tokens: max_context,
+                max_concurrent_seqs: max_seqs,
+                kv_dtype: match kv_dtype {
+                    CliKvDtype::Bf16 => KvDtype::Bf16,
+                    CliKvDtype::Fp8 => KvDtype::Fp8E4M3,
+                },
+                page_size: 128,
+                enable_drafter: drafter,
+                enable_vision: vision,
+                workspace_bytes: 4 * 1024 * 1024 * 1024,
+            };
+            let plan = plan_memory_budget(&Inkling2Config::INKLING_2_MINI, &req)?;
+            println!("=== GB10 Unified Memory Budget Plan (sm_121a, {} GiB) ===", total_gib);
+            println!("  Usable ceiling   : {:7.2} GiB (OS headroom: {} GiB)", gib(plan.usable_ceiling_bytes), os_headroom_gib);
+            println!("  Base LLM weights : {:7.2} GiB (NVFP4 MoE + BF16 Attn/Ctrl/Embed)", gib(plan.base_model_bytes));
+            println!("  Vision weights   : {:7.2} GiB", gib(plan.vision_bytes));
+            println!("  MTP/DFlash2 draft: {:7.2} GiB", gib(plan.drafter_bytes));
+            println!("  Workspace/Graphs : {:7.2} GiB", gib(plan.workspace_bytes));
+            println!("  Multi-LoRA pool  : {:7.2} GiB ({} resident fine-tunes x 87.5 MiB)", gib(plan.lora_pool_bytes), plan.max_resident_loras);
+            println!("  SWA-1024 (40 vis): {:7.2} GiB ({} concurrent seqs)", gib(plan.swa_kv_bytes), plan.max_concurrent_seqs);
+            println!("  SConv4 (48 vis)  : {:7.2} GiB", gib(plan.sconv_state_bytes));
+            println!(
+                "  Global KV (8 vis): {:7.2} GiB ({} tokens / {} pages @ {} KiB/tok, {:?})",
+                gib(plan.global_kv_bytes),
+                plan.allocated_global_kv_tokens,
+                plan.allocated_global_kv_pages,
+                plan.bytes_per_global_kv_token / 1024,
+                plan.kv_dtype
+            );
+            println!("  TOTAL ALLOCATED  : {:7.2} GiB | Safety margin: {:.2} GiB", gib(plan.total_allocated_bytes), gib(plan.unallocated_margin_bytes));
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Commands::VerifySmt { out_dir } => {
+            let paths = export_all_theorems(&out_dir)?;
+            let theorems = all_theorems();
+            println!("Running Z3 SMT formal verification over {} engine invariants:", theorems.len());
+            for (th, path) in theorems.iter().zip(paths.iter()) {
+                let out = Command::new("z3")
+                    .arg(path)
+                    .output()
+                    .context("failed to run z3 — is z3 installed in PATH?")?;
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !out.status.success() || stdout != "unsat" {
+                    anyhow::bail!("SMT proof FAILED for {}: stdout={}", th.name, stdout);
+                }
+                println!("  [PROVED QED / unsat] {} ({})", th.name, path.display());
+            }
+            println!("All {} formal invariants mathematically proved by Z3.", theorems.len());
+        }
+        Commands::AuditBase { safetensors } => {
+            let st = SafeTensorsFile::open(&safetensors)?;
+            let audit = st.audit_inkling2_mini()?;
+            println!("=== Inkling-2-Mini Checkpoint Audit ({}) ===", safetensors.display());
+            println!("  Tensors     : {}", audit.tensor_count);
+            println!("  File size   : {:.2} GiB", gib(audit.total_file_bytes));
+            println!("  MoE NVFP4   : {:.2} MiB", mib(audit.moe_bytes));
+            println!("  Attention   : {:.2} MiB", mib(audit.attn_bytes));
+            println!("  Loop Ctrl   : {:.2} MiB", mib(audit.ctrl_bytes));
+            println!("  Vision      : {:.2} MiB", mib(audit.vision_bytes));
+            println!("  Other LLM   : {:.2} MiB", mib(audit.other_bytes));
+        }
+        Commands::InspectLora { ilora } => {
+            let bundle = IloraBundle::open(1, &ilora)?;
+            println!("=== Multi-LoRA .ilora Bundle Audit ({}) ===", ilora.display());
+            println!("  run_id      : {}", bundle.descriptor.name);
+            println!("  modules     : {} (expected 264 = 120 attn + 144 loop gates)", bundle.descriptor.num_modules);
+            println!("  attn_rank   : r={}", bundle.descriptor.attn_rank);
+            println!("  ctrl_rank   : r={}", bundle.descriptor.ctrl_rank);
+            println!("  payload     : {:.2} MiB ({} bytes)", mib(bundle.descriptor.size_bytes), bundle.descriptor.size_bytes);
+        }
+        Commands::RenderTemplate { input_json } => {
+            let raw = std::fs::read_to_string(&input_json)?;
+            let val: serde_json::Value = serde_json::from_str(&raw)?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(val["messages"].clone())?;
+            let tools: Option<Vec<serde_json::Value>> = val
+                .get("tools")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let effort = val
+                .get("reasoning_effort")
+                .and_then(|v| v.as_str())
+                .map(ReasoningEffort::from_str_level);
+            let add_gen = val
+                .get("add_generation_prompt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rendered = render_chat_template(&msgs, tools.as_deref(), effort, add_gen);
+            print!("{}", rendered);
+        }
+        Commands::BenchKernels {
+            warmup,
+            iters,
+            include_1m_kv,
+            json_out,
+        } => {
+            if !inkling_cuda::has_sm121_backend() {
+                anyhow::bail!("inkling-gb10 was built without sm_121a CUDA backend (run on DGX Spark with nvcc 13.0)");
+            }
+            let info = inkling_cuda::gpu_info()?;
+            println!(
+                "=== NVIDIA GB10 sm_{}{} ({} SMs, {:.2} GiB total, {:.2} GiB free, L2 {:.1} MiB) ===",
+                info.sm_major,
+                info.sm_minor,
+                info.sm_count,
+                gib(info.total_global_mem),
+                gib(info.free_global_mem),
+                (info.l2_cache_bytes as f64) / (1024.0 * 1024.0),
+            );
+            let r = inkling_cuda::run_kernel_bench(warmup, iters, include_1m_kv)?;
+            println!("  Measured LPDDR5X BW      : {:6.1} GB/s (SOL = {} GB/s, {:.1}% SOL)",
+                r.measured_dram_bw_gbps,
+                HardwareSpec::DGX_SPARK_GB10.peak_bandwidth_gbps,
+                100.0 * r.measured_dram_bw_gbps / (HardwareSpec::DGX_SPARK_GB10.peak_bandwidth_gbps as f64)
+            );
+            println!("  NVFP4 MoE (1 layer, M=1) : v0={:.1} us -> v1(vec128)={:.1} us -> v2(PTX FP4)={:.1} us ({:.1} GB/s eff, max_err={:.2e})",
+                r.moe_v0_scalar_us, r.moe_v1_vec128_us, r.moe_v2_fused_ptx_us, r.moe_v2_effective_bw_gbps, r.max_abs_err_moe
+            );
+            println!("  NVFP4 MoE (1 layer, M=8) : {:.1} us (DFlash2 verify batch)", r.moe_m8_verify_us);
+            println!("  Dense BF16 (1 layer, M=1): v0={:.1} us -> v1(vec128)={:.1} us ({:.1} GB/s eff, max_err={:.2e})",
+                r.dense_m1_v0_us, r.dense_m1_v1_vec128_us, r.dense_m1_effective_bw_gbps, r.max_abs_err_dense
+            );
+            println!("  Dense BF16 (1 layer, M=8): {:.1} us (8x weight reuse!)", r.dense_m8_verify_us);
+            println!("  Multi-LoRA SGMV (264 mod): M=1 {:.2} ms | M=8 {:.2} ms | base_leak={:.2e}",
+                r.multi_lora_sgmv_m1_total_us / 1000.0,
+                r.multi_lora_sgmv_m8_total_us / 1000.0,
+                r.max_abs_err_lora
+            );
+            println!("  In-Place BF16 Delta Swap : {:.2} ms across ALL 264 modules (vs ~120,000 ms SGLang merge+restart!)",
+                r.inplace_delta_swap_ms
+            );
+            println!("  Global Attn (8 visits)   : 4K={:.1} us | 32K={:.1} us | 256K={:.1} us | 1M={:.1} us",
+                r.global_attn_4k_8visits_us, r.global_attn_32k_8visits_us, r.global_attn_256k_8visits_us, r.global_attn_1m_8visits_us
+            );
+            println!("  SWA-1024(40)/SConv4/DMix : {:.1} us / {:.1} us / {:.1} us",
+                r.swa_40visits_us, r.sconv4_48visits_us, r.depth_mix_48visits_us
+            );
+            println!("  Projected 48-visit step  : M=1 {:.2} ms ({:.1} tok/s) | M=8 verify {:.2} ms (at alpha=4.5: {:.1} tok/s; alpha=6.0: {:.1} tok/s)",
+                r.full_48visit_m1_ms,
+                1000.0 / r.full_48visit_m1_ms,
+                r.full_48visit_m8_verify_ms,
+                4500.0 / r.full_48visit_m8_verify_ms,
+                6000.0 / r.full_48visit_m8_verify_ms
+            );
+
+            if let Some(p) = json_out {
+                let payload = serde_json::json!({
+                    "gpu_info": info,
+                    "kernel_bench": r,
+                });
+                std::fs::write(&p, serde_json::to_string_pretty(&payload)?)?;
+                println!("Wrote kernel benchmark receipt -> {}", p.display());
+            }
+        }
+    }
+    Ok(())
+}
