@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
 
 namespace inkling {
+
+struct ScalePal4Gpu;
 
 // Z3 Theorem #2 (SWA-2048 ring, logical window 1024):
 // With pre-write before read, PF_MAX=1024 keeps [pos_base - 1023 .. pos_base + 1023]
@@ -73,5 +76,27 @@ struct PrefillScratch {
     __nv_bfloat16* d_moe_conv;     // [PF_MAX, 2304]
     float* d_t_feats;              // [4, PF_MAX, 2304]
 };
+
+void pf_run_moe_layer_pal4(
+    cublasHandle_t cublas,
+    PrefillScratch* pf,
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* gate_w,
+    const float* gate_bias,
+    bool is_mxfp8,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_scale,
+    const ScalePal4Gpu* w13_pal4,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_scale,
+    const ScalePal4Gpu* w2_pal4,
+    const float* w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* moe_out_bf16,
+    int M,
+    cudaStream_t stream
+);
 
 } // namespace inkling

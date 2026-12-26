@@ -2320,14 +2320,16 @@ struct TreeVerifyMeta {
     int8_t depth[16];      // depth[0] = 0, depth[m] = depth[parent[m]] + 1 <= 7
     uint16_t anc_mask[16]; // anc_mask[0] = 1, anc_mask[m] = anc_mask[parent[m]] | (1u << m)
 };
+static_assert(sizeof(TreeVerifyMeta) == 64, "TreeVerifyMeta must be 64 bytes");
 
 struct TreeWinPath {
     int8_t nodes[8];       // win_path[0..L-1] (L <= 8, depth[win_path[a]] == a)
 };
 
-// 1. Tree-aware SConv4: reads h0,h1,h2 from state_hist[parent[m]] (or live state when parent[m] < 0),
+// 1. Tree-aware SConv4: reads h0,h1,h2 from state_hist[d_meta->parent[m]] (or live state when parent[m] < 0),
 //    exact same FP32 operation order as batch_sconv4_causal_kernel, writes post-m state to state_hist[m],
 //    NEVER mutates live `state` during verify!
+//    R17: takes device pointer `d_meta` (loaded via __ldg, 0 B stack frame, CUDA Graph safe).
 __global__ void batch_sconv4_tree_kernel(
     const __nv_bfloat16* __restrict__ cur,       // [M, C]
     const __nv_bfloat16* __restrict__ w_stat,    // [C, 4]
@@ -2335,7 +2337,7 @@ __global__ void batch_sconv4_tree_kernel(
     const float* __restrict__ state,             // [C, 3] (READ-ONLY during tree verify!)
     float* __restrict__ state_hist,              // [M, 3, C] SoA (required)
     __nv_bfloat16* __restrict__ dst,             // [M, C]
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* __restrict__ d_meta,   // [1] device meta (read via __ldg)
     int M, int C, int n_heads, float inv_sqrt_scale
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2353,7 +2355,7 @@ __global__ void batch_sconv4_tree_kernel(
 
     int m_lim = (M < 16) ? M : 16;
     for (int m = 0; m < m_lim; ++m) {
-        int par = (int)meta.parent[m];
+        int par = (int)__ldg(&d_meta->parent[m]);
         float h0, h1, h2;
         if (par < 0) {
             h0 = init_h0;
@@ -2382,14 +2384,15 @@ __global__ void batch_sconv4_tree_kernel(
     }
 }
 
-// 2. Tree-aware QK/R L2-Clip: uses pos_base + meta.depth[m] instead of pos_base + m
+// 2. Tree-aware QK/R L2-Clip: uses pos_base + d_meta->depth[m] instead of pos_base + m
+//    R17: takes device pointer `d_meta` (loaded via __ldg, 0 B stack frame, CUDA Graph safe).
 __global__ void batch_head_scale_l2_clip_tree_kernel(
     __nv_bfloat16* __restrict__ x,           // [M, n_heads, dim]
     const __nv_bfloat16* __restrict__ scale, // [n_heads, dim] or nullptr
     float threshold,
     const int32_t* __restrict__ d_pos_base,  // [1] device pos
     int apply_log_tau,
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* __restrict__ d_meta, // [1] device meta (read via __ldg)
     int M, int n_heads, int dim
 ) {
     int h = blockIdx.x;
@@ -2419,7 +2422,7 @@ __global__ void batch_head_scale_l2_clip_tree_kernel(
         float clip_s = (norm > threshold) ? (threshold / norm) : 1.0f;
         float tau = 1.0f;
         if (apply_log_tau) {
-            int pos = (*d_pos_base) + (int)meta.depth[m];
+            int pos = (*d_pos_base) + (int)__ldg(&d_meta->depth[m]);
             float ratio = ((float)(pos + 1)) / B_LOG_FLOOR;
             if (ratio > 1.0f) tau = 1.0f + B_LOG_ALPHA * logf(ratio);
         }
@@ -2435,14 +2438,15 @@ __global__ void batch_head_scale_l2_clip_tree_kernel(
     }
 }
 
-// 3. Tree-aware Relative Bias: clamps active dist window to pos_base + meta.depth[m] + 1
+// 3. Tree-aware Relative Bias: clamps active dist window to pos_base + d_meta->depth[m] + 1
+//    R17: takes device pointer `d_meta` (loaded via __ldg, 0 B stack frame, CUDA Graph safe).
 __global__ void batch_compute_rel_bias_tree_kernel(
     const __nv_bfloat16* __restrict__ r_cur,    // [M, 24, 16]
     const __nv_bfloat16* __restrict__ rel_proj, // [16, 1024]
     const __nv_bfloat16* __restrict__ sinks,    // [M, 24]
     const int32_t* __restrict__ d_pos_base,     // [1] device pos_base (nullable -> full 1025)
     float* __restrict__ rel_bias,               // [M, 24, 1025]
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* __restrict__ d_meta,  // [1] device meta (read via __ldg)
     int M
 ) {
     int h = blockIdx.y;
@@ -2450,7 +2454,7 @@ __global__ void batch_compute_rel_bias_tree_kernel(
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= B_Q_HEADS || m >= M || m >= 16 || d >= 1025) return;
 
-    int max_dist = d_pos_base ? min((*d_pos_base) + (int)meta.depth[m] + 1, 1025) : 1025;
+    int max_dist = d_pos_base ? min((*d_pos_base) + (int)__ldg(&d_meta->depth[m]) + 1, 1025) : 1025;
     if (d >= max_dist && d != 1024) return;
 
     float sink_val = __bfloat162float(sinks[m * B_Q_HEADS + h]);
@@ -2474,6 +2478,7 @@ __global__ void batch_compute_rel_bias_tree_kernel(
 //      inside their true logical page split ((pos_base + depth[j]) >> 7) % num_splits == split
 //      when (anc_mask[m] >> j) & 1u, with dist = depth[m] - depth[j].
 //    - Same MR_SUB=4 structure -> 0 B register spills & 0-ULP parity with M=1 sequential!
+//    - R17: takes device pointer `d_meta` (loaded via __ldg, 0 B stack frame, CUDA Graph safe).
 template <int MR_SUB>
 __global__ void batch_causal_attn_tree_shared_kv_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,          // [M, 24, 128]
@@ -2486,7 +2491,7 @@ __global__ void batch_causal_attn_tree_shared_kv_stage1_kernel(
     const int32_t* __restrict__ d_pos_base,       // [1]
     int is_swa,
     int num_splits,
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* __restrict__ d_meta,    // [1] device meta (read via __ldg)
     int M,
     float* __restrict__ partial_out,              // [M, 24, num_splits, 128]
     float* __restrict__ partial_m,                // [M, 24, num_splits]
@@ -2520,9 +2525,9 @@ __global__ void batch_causal_attn_tree_shared_kv_stage1_kernel(
         l_run[t] = 0.0f;
         o0[t] = o1[t] = o2[t] = o3[t] = 0.0f;
         if (m < m_lim) {
-            cur_depth[t] = (int)meta.depth[m];
+            cur_depth[t] = (int)__ldg(&d_meta->depth[m]);
             cur_pos[t] = pos_base + cur_depth[t];
-            cur_anc[t] = meta.anc_mask[m];
+            cur_anc[t] = __ldg(&d_meta->anc_mask[m]);
             uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)m * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
             const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
             float2 qa = __bfloat1622float2(qb[0]);
@@ -2624,7 +2629,7 @@ __global__ void batch_causal_attn_tree_shared_kv_stage1_kernel(
         __syncthreads();
 
         for (int j = 0; j < m_lim; ++j) {
-            int dj = (int)meta.depth[j];
+            int dj = (int)__ldg(&d_meta->depth[j]);
             int pos_j = pos_base + dj;
             if (((pos_j >> 7) % num_splits) != split) continue;
 
@@ -2686,7 +2691,7 @@ void launch_batch_causal_attn_tree_split_stage1(
     const int32_t* d_pos_base,
     int is_swa,
     int num_splits,
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* d_meta,
     int M,
     float* partial_out,
     float* partial_m,
@@ -2697,29 +2702,30 @@ void launch_batch_causal_attn_tree_split_stage1(
     if (M <= 1) {
         batch_causal_attn_tree_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
-            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+            is_swa, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else if (M <= 4) {
         batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
-            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+            is_swa, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else if (M <= 8) {
         batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 192, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
-            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+            is_swa, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else if (M <= 12) {
         batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 288, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
-            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+            is_swa, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else {
         batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 384, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
-            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+            is_swa, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     }
 }
 
 // 5. Tree-aware Shared-KV KV12S Global Attention with Per-Visit BF16 Staging Buffer!
 //    - Phase 1 decodes live prefix pos < pos_base via kv12s_decode_head_warp_smem (0 spill mutation!).
 //    - Phase 2 reads staging k_tree / v_tree [M, 8, 128] strictly inside their true logical page split.
+//    - R17: takes device pointer `d_meta` (loaded via __ldg, 0 B stack frame, CUDA Graph safe).
 template <int MR_SUB>
 __global__ void batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,          // [M, 24, 128]
@@ -2733,7 +2739,7 @@ __global__ void batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel(
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ d_pos_base,
     int num_splits,
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* __restrict__ d_meta,    // [1] device meta (read via __ldg)
     int M,
     float* __restrict__ partial_out,              // [M, 24, num_splits, 128]
     float* __restrict__ partial_m,                // [M, 24, num_splits]
@@ -2766,9 +2772,9 @@ __global__ void batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel(
         l_run[t] = 0.0f;
         o0[t] = o1[t] = o2[t] = o3[t] = 0.0f;
         if (m < m_lim) {
-            cur_depth[t] = (int)meta.depth[m];
+            cur_depth[t] = (int)__ldg(&d_meta->depth[m]);
             cur_pos[t] = pos_base + cur_depth[t];
-            cur_anc[t] = meta.anc_mask[m];
+            cur_anc[t] = __ldg(&d_meta->anc_mask[m]);
             uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)m * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
             const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
             float2 qa = __bfloat1622float2(qb[0]), qc = __bfloat1622float2(qb[1]);
@@ -2858,7 +2864,7 @@ __global__ void batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel(
         __syncthreads();
 
         for (int j = 0; j < m_lim; ++j) {
-            int dj = (int)meta.depth[j];
+            int dj = (int)__ldg(&d_meta->depth[j]);
             int pos_j = pos_base + dj;
             if (((pos_j >> 7) % num_splits) != split) continue;
 
@@ -2919,7 +2925,7 @@ void launch_batch_causal_attn_kv12s_tree_stage1(
     const int32_t* block_table,
     const int32_t* d_pos_base,
     int num_splits,
-    TreeVerifyMeta meta,
+    const TreeVerifyMeta* d_meta,
     int M,
     float* partial_out,
     float* partial_m,
@@ -2930,23 +2936,23 @@ void launch_batch_causal_attn_kv12s_tree_stage1(
     if (M <= 1) {
         batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
-            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+            block_table, d_pos_base, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else if (M <= 4) {
         batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
-            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+            block_table, d_pos_base, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else if (M <= 8) {
         batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 192, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
-            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+            block_table, d_pos_base, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else if (M <= 12) {
         batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 288, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
-            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+            block_table, d_pos_base, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     } else {
         batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 384, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
-            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+            block_table, d_pos_base, num_splits, d_meta, M, partial_out, partial_m, partial_l);
     }
 }
 

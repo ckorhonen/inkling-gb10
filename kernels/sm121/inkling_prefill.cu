@@ -23,14 +23,15 @@
 //   4. PF_MAX=1024 (Z3 Theorem #2 ring-safe: 2046 < 2048 span in SWA-2048 ring).
 //
 // SMEM usage per kernel (GB10 hard cap: 99 KiB = 101,376 B; all fit in <= 37.0 KiB static SMEM!):
-//   - pf_nvfp4_w13_situ_grouped_tc_kernel : 37,120 B (36.25 KiB), 256 thr, <= 2 CTAs/SM
+//   - pf_nvfp4_w13_situ_grouped_tc_kernel : 37,120 B (36.25 KiB) raw / 37,136 B ScalePal4, 256 thr, <= 2 CTAs/SM
 //   - pf_mxfp8_w13_situ_grouped_tc_kernel : 37,120 B (36.25 KiB), 256 thr, <= 2 CTAs/SM
-//   - pf_nvfp4_w2_grouped_tc_kernel       : 37,120 B (36.25 KiB), 256 thr, <= 2 CTAs/SM
+//   - pf_nvfp4_w2_grouped_tc_kernel       : 37,120 B (36.25 KiB) raw / 37,136 B ScalePal4, 256 thr, <= 2 CTAs/SM
 //   - pf_mxfp8_w2_grouped_tc_kernel       : 37,120 B (36.25 KiB), 256 thr, <= 2 CTAs/SM
 //   - pf_causal_attn_bf16_tc_kernel       : 37,888 B (37.00 KiB), 384 thr, <= 1 CTA/SM
 //   - pf_causal_attn_kv12s_tc_kernel      : 37,888 B (37.00 KiB), 384 thr, <= 1 CTA/SM
 
 #include "inkling_pico12_kv12.cuh"
+#include "inkling_scalepal4.cuh"
 #include "inkling_prefill.cuh"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -427,17 +428,23 @@ constexpr int PF_MOE_BN = 64;
 constexpr int PF_MOE_BK = 64;
 constexpr int PF_MOE_KS = 72; // padded BF16 stride: 144 B (16B aligned, 4 mod 32 words!)
 
+template <bool USE_PAL4 = false>
 __device__ __forceinline__ void pf_load_w_tile_to_smem_nvfp4(
     __nv_bfloat16 (&s_w)[PF_MOE_BN][PF_MOE_KS],
-    const uint8_t* __restrict__ w_fp4_exp,   // [N_TOTAL, K/2]
-    const uint8_t* __restrict__ w_scale_exp, // [N_TOTAL, K/16]
+    const uint8_t* __restrict__ w_fp4_exp,    // [N_TOTAL, K/2]
+    const uint8_t* __restrict__ w_scale_exp,  // [N_TOTAL, K/16] (unused when USE_PAL4=true)
+    const uint8_t* __restrict__ s_pal,        // [16] SMEM palette (USE_PAL4=true)
+    const uint8_t* __restrict__ nibbles_exp,  // [N_TOTAL, K/32] (USE_PAL4=true)
+    const uint32_t* __restrict__ row_esc_off, // [num_experts * N_TOTAL + 1] (global, USE_PAL4=true)
+    const uint16_t* __restrict__ esc_pairs,   // [total_escapes] (global, USE_PAL4=true, nullable if 0 esc)
     float gscale,
     int n_base,
     int k_base,
+    int N_TOTAL,
     int K_TOTAL,
     uint64_t l2_pol
 ) {
-    // 256 threads x 16 weights = 4096 weights = 64x64 EXACTLY (zero waste, zero branches!)
+    // 256 threads x 16 weights = 4096 weights = 64x64 EXACTLY (zero waste, zero hot-path branches!)
     int tid = threadIdx.x;
     int n_local = tid >> 2;   // 0..63
     int blk_local = tid & 3;  // 0..3 (block-16 within BK=64)
@@ -446,7 +453,23 @@ __device__ __forceinline__ void pf_load_w_tile_to_smem_nvfp4(
 
     const uint8_t* fp4_ptr = w_fp4_exp + (size_t)n_abs * (K_TOTAL >> 1) + k_blk * 8;
     uint2 packed = ld_stream_evict_first_u2(fp4_ptr, l2_pol);
-    uint8_t sc_raw = __ldg(w_scale_exp + (size_t)n_abs * (K_TOTAL >> 4) + k_blk);
+    uint8_t sc_raw;
+    if constexpr (USE_PAL4) {
+        const int k_sc = K_TOTAL >> 4;
+        const uint8_t nb = __ldg(nibbles_exp + (size_t)n_abs * (k_sc >> 1) + (k_blk >> 1));
+        const uint32_t code = (k_blk & 1) ? static_cast<uint32_t>(nb >> 4)
+                                          : static_cast<uint32_t>(nb & 0x0Fu);
+        sc_raw = s_pal[code];
+        if (__builtin_expect(code == SCALEPAL4_ESCAPE_CODE, 0)) {
+            const uint32_t global_row = static_cast<uint32_t>(blockIdx.y) * static_cast<uint32_t>(N_TOTAL)
+                                      + static_cast<uint32_t>(n_abs);
+            const uint32_t beg = __ldg(row_esc_off + global_row);
+            const uint32_t end = __ldg(row_esc_off + global_row + 1u);
+            sc_raw = scalepal4_find_esc(esc_pairs, beg, end, static_cast<uint8_t>(k_blk));
+        }
+    } else {
+        sc_raw = __ldg(w_scale_exp + (size_t)n_abs * (K_TOTAL >> 4) + k_blk);
+    }
     float sc = pf_decode_fp8_e4m3(sc_raw) * gscale;
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
@@ -578,17 +601,22 @@ __device__ __forceinline__ void pf_mma_step_64x64x64(
 }
 
 // W13 + fused interleaved SiTU epilogue (gate=2*i, up=2*i+1 sit in acc[mt][nt][0] & [1], [2] & [3]!)
-template <bool IS_MXFP8>
+template <bool IS_MXFP8, bool USE_PAL4 = false>
 __device__ __forceinline__ void pf_w13_situ_grouped_tc_impl(
     const __nv_bfloat16* __restrict__ x_bf16,      // [M, 2304]
     const int32_t* __restrict__ exp_offsets,       // [129]
     const int32_t* __restrict__ exp_tokens,        // [M * 8]
     const uint8_t* __restrict__ w13_q,             // NVFP4 [128, 2304, 1152] or MXFP8 [128, 2304, 2304]
     const uint8_t* __restrict__ w13_scale,         // NVFP4 [128, 2304, 144]  or MXFP8 [128, 2304, 72]
+    const uint8_t* __restrict__ w13_pal,           // [128, 16] (USE_PAL4=true)
+    const uint8_t* __restrict__ w13_nibbles,       // [128, 2304, 72] (USE_PAL4=true)
+    const uint32_t* __restrict__ w13_row_esc_off,  // [128 * 2304 + 1] (USE_PAL4=true)
+    const uint16_t* __restrict__ w13_esc_pairs,    // [total_escapes] (USE_PAL4=true)
     const float* __restrict__ w13_amax,            // [128] (ignored if IS_MXFP8)
     float w13_outer_denom,
     __nv_bfloat16* __restrict__ inter_sorted       // [M * 8, 1152]
 ) {
+    static_assert(!(IS_MXFP8 && USE_PAL4), "ScalePal4 is only supported for NVFP4");
     int e = blockIdx.y;
     int off = __ldg(exp_offsets + e);
     int me = __ldg(exp_offsets + e + 1) - off;
@@ -603,18 +631,31 @@ __device__ __forceinline__ void pf_w13_situ_grouped_tc_impl(
     int g = lane >> 2;         // 0..7
     int t = lane & 3;          // 0..3
 
-    // Double-buffered SMEM: 37,120 B (36.25 KiB <= 48 KiB static, 2 CTAs/SM in GB10 99 KiB!)
+    // Double-buffered SMEM: 37,120 B raw / 37,136 B ScalePal4 (<= 48 KiB static, 2 CTAs/SM in GB10 99 KiB!)
     alignas(16) __shared__ __nv_bfloat16 s_x[2][PF_MOE_BM][PF_MOE_KS];
     alignas(16) __shared__ __nv_bfloat16 s_w[2][PF_MOE_BN][PF_MOE_KS];
     __shared__ int32_t s_tok[PF_MOE_BM];
+    alignas(16) __shared__ uint8_t s_pal[USE_PAL4 ? SCALEPAL4_PALETTE_STRIDE : 1];
+
+    if constexpr (USE_PAL4) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w13_pal + (size_t)e * SCALEPAL4_PALETTE_STRIDE));
+        }
+    }
 
     const uint64_t l2_pol = l2_policy_evict_first();
     const uint8_t* w_exp = IS_MXFP8
         ? (w13_q + (size_t)e * (2 * PF_INTER) * PF_HIDDEN)
         : (w13_q + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 1));
-    const uint8_t* s_exp = IS_MXFP8
-        ? (w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 5))
-        : (w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 4));
+    const uint8_t* s_exp = USE_PAL4
+        ? nullptr
+        : (IS_MXFP8
+            ? (w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 5))
+            : (w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 4)));
+    const uint8_t* nib_exp = USE_PAL4
+        ? (w13_nibbles + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 5))
+        : nullptr;
     float gscale = (!IS_MXFP8 && w13_outer_denom > 0.0f) ? (__ldg(w13_amax + e) / w13_outer_denom) : 1.0f;
 
     for (int m_base = 0; m_base < me; m_base += PF_MOE_BM) {
@@ -636,7 +677,9 @@ __device__ __forceinline__ void pf_w13_situ_grouped_tc_impl(
         if constexpr (IS_MXFP8) {
             pf_load_w_tile_to_smem_mxfp8(s_w[0], w_exp, s_exp, n_base, 0, PF_HIDDEN, l2_pol);
         } else {
-            pf_load_w_tile_to_smem_nvfp4(s_w[0], w_exp, s_exp, gscale, n_base, 0, PF_HIDDEN, l2_pol);
+            pf_load_w_tile_to_smem_nvfp4<USE_PAL4>(
+                s_w[0], w_exp, s_exp, s_pal, nib_exp, w13_row_esc_off, w13_esc_pairs,
+                gscale, n_base, 0, 2 * PF_INTER, PF_HIDDEN, l2_pol);
         }
         __syncthreads();
 
@@ -648,7 +691,9 @@ __device__ __forceinline__ void pf_w13_situ_grouped_tc_impl(
                 if constexpr (IS_MXFP8) {
                     pf_load_w_tile_to_smem_mxfp8(s_w[nxt], w_exp, s_exp, n_base, k + PF_MOE_BK, PF_HIDDEN, l2_pol);
                 } else {
-                    pf_load_w_tile_to_smem_nvfp4(s_w[nxt], w_exp, s_exp, gscale, n_base, k + PF_MOE_BK, PF_HIDDEN, l2_pol);
+                    pf_load_w_tile_to_smem_nvfp4<USE_PAL4>(
+                        s_w[nxt], w_exp, s_exp, s_pal, nib_exp, w13_row_esc_off, w13_esc_pairs,
+                        gscale, n_base, k + PF_MOE_BK, 2 * PF_INTER, PF_HIDDEN, l2_pol);
                 }
             }
             pf_mma_step_64x64x64(acc, s_x[cur], s_w[cur], warp_m, warp_n, g, t);
@@ -677,6 +722,7 @@ __device__ __forceinline__ void pf_w13_situ_grouped_tc_impl(
     }
 }
 
+template <bool USE_PAL4 = false>
 __global__ __launch_bounds__(256, 2) void pf_nvfp4_w13_situ_grouped_tc_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
     const int32_t* __restrict__ exp_offsets,
@@ -685,10 +731,16 @@ __global__ __launch_bounds__(256, 2) void pf_nvfp4_w13_situ_grouped_tc_kernel(
     const uint8_t* __restrict__ w13_scale,
     const float* __restrict__ w13_amax,
     float w13_outer_denom,
-    __nv_bfloat16* __restrict__ inter_sorted
+    __nv_bfloat16* __restrict__ inter_sorted,
+    const uint8_t* __restrict__ w13_pal = nullptr,
+    const uint8_t* __restrict__ w13_nibbles = nullptr,
+    const uint32_t* __restrict__ w13_row_esc_off = nullptr,
+    const uint16_t* __restrict__ w13_esc_pairs = nullptr
 ) {
-    pf_w13_situ_grouped_tc_impl<false>(
-        x_bf16, exp_offsets, exp_tokens, w13_fp4, w13_scale, w13_amax, w13_outer_denom, inter_sorted);
+    pf_w13_situ_grouped_tc_impl<false, USE_PAL4>(
+        x_bf16, exp_offsets, exp_tokens, w13_fp4, w13_scale,
+        w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
+        w13_amax, w13_outer_denom, inter_sorted);
 }
 
 __global__ __launch_bounds__(256, 2) void pf_mxfp8_w13_situ_grouped_tc_kernel(
@@ -699,22 +751,29 @@ __global__ __launch_bounds__(256, 2) void pf_mxfp8_w13_situ_grouped_tc_kernel(
     const uint8_t* __restrict__ w13_ue8m0,
     __nv_bfloat16* __restrict__ inter_sorted
 ) {
-    pf_w13_situ_grouped_tc_impl<true>(
-        x_bf16, exp_offsets, exp_tokens, w13_fp8, w13_ue8m0, nullptr, 0.0f, inter_sorted);
+    pf_w13_situ_grouped_tc_impl<true, false>(
+        x_bf16, exp_offsets, exp_tokens, w13_fp8, w13_ue8m0,
+        nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0.0f, inter_sorted);
 }
 
 // W2 down-projection grouped Tensor-Core GEMM -> deterministic unweighted y_slots[orig_slot, 2304]
-template <bool IS_MXFP8>
+template <bool IS_MXFP8, bool USE_PAL4 = false>
 __device__ __forceinline__ void pf_w2_grouped_tc_impl(
     const __nv_bfloat16* __restrict__ inter_sorted, // [M * 8, 1152]
     const int32_t* __restrict__ exp_offsets,        // [129]
     const int32_t* __restrict__ exp_slots,          // [M * 8]
     const uint8_t* __restrict__ w2_q,               // NVFP4 [128, 2304, 576] or MXFP8 [128, 2304, 1152]
     const uint8_t* __restrict__ w2_scale,           // NVFP4 [128, 2304, 72]  or MXFP8 [128, 2304, 36]
+    const uint8_t* __restrict__ w2_pal,             // [128, 16] (USE_PAL4=true)
+    const uint8_t* __restrict__ w2_nibbles,         // [128, 2304, 36] (USE_PAL4=true)
+    const uint32_t* __restrict__ w2_row_esc_off,    // [128 * 2304 + 1] (USE_PAL4=true)
+    const uint16_t* __restrict__ w2_esc_pairs,      // [total_escapes] (USE_PAL4=true)
     const float* __restrict__ w2_amax,              // [128] (ignored if IS_MXFP8)
     float w2_outer_denom,
     __nv_bfloat16* __restrict__ y_slots             // [M * 8, 2304]
 ) {
+    static_assert(!(IS_MXFP8 && USE_PAL4), "ScalePal4 is only supported for NVFP4");
     int e = blockIdx.y;
     int off = __ldg(exp_offsets + e);
     int me = __ldg(exp_offsets + e + 1) - off;
@@ -732,14 +791,27 @@ __device__ __forceinline__ void pf_w2_grouped_tc_impl(
     alignas(16) __shared__ __nv_bfloat16 s_x[2][PF_MOE_BM][PF_MOE_KS];
     alignas(16) __shared__ __nv_bfloat16 s_w[2][PF_MOE_BN][PF_MOE_KS];
     __shared__ int32_t s_slot[PF_MOE_BM];
+    alignas(16) __shared__ uint8_t s_pal[USE_PAL4 ? SCALEPAL4_PALETTE_STRIDE : 1];
+
+    if constexpr (USE_PAL4) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w2_pal + (size_t)e * SCALEPAL4_PALETTE_STRIDE));
+        }
+    }
 
     const uint64_t l2_pol = l2_policy_evict_first();
     const uint8_t* w_exp = IS_MXFP8
         ? (w2_q + (size_t)e * PF_HIDDEN * PF_INTER)
         : (w2_q + (size_t)e * PF_HIDDEN * (PF_INTER >> 1));
-    const uint8_t* s_exp = IS_MXFP8
-        ? (w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER >> 5))
-        : (w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER >> 4));
+    const uint8_t* s_exp = USE_PAL4
+        ? nullptr
+        : (IS_MXFP8
+            ? (w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER >> 5))
+            : (w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER >> 4)));
+    const uint8_t* nib_exp = USE_PAL4
+        ? (w2_nibbles + (size_t)e * PF_HIDDEN * (PF_INTER >> 5))
+        : nullptr;
     float gscale = (!IS_MXFP8 && w2_outer_denom > 0.0f) ? (__ldg(w2_amax + e) / w2_outer_denom) : 1.0f;
 
     for (int m_base = 0; m_base < me; m_base += PF_MOE_BM) {
@@ -761,7 +833,9 @@ __device__ __forceinline__ void pf_w2_grouped_tc_impl(
         if constexpr (IS_MXFP8) {
             pf_load_w_tile_to_smem_mxfp8(s_w[0], w_exp, s_exp, n_base, 0, PF_INTER, l2_pol);
         } else {
-            pf_load_w_tile_to_smem_nvfp4(s_w[0], w_exp, s_exp, gscale, n_base, 0, PF_INTER, l2_pol);
+            pf_load_w_tile_to_smem_nvfp4<USE_PAL4>(
+                s_w[0], w_exp, s_exp, s_pal, nib_exp, w2_row_esc_off, w2_esc_pairs,
+                gscale, n_base, 0, PF_HIDDEN, PF_INTER, l2_pol);
         }
         __syncthreads();
 
@@ -773,7 +847,9 @@ __device__ __forceinline__ void pf_w2_grouped_tc_impl(
                 if constexpr (IS_MXFP8) {
                     pf_load_w_tile_to_smem_mxfp8(s_w[nxt], w_exp, s_exp, n_base, k + PF_MOE_BK, PF_INTER, l2_pol);
                 } else {
-                    pf_load_w_tile_to_smem_nvfp4(s_w[nxt], w_exp, s_exp, gscale, n_base, k + PF_MOE_BK, PF_INTER, l2_pol);
+                    pf_load_w_tile_to_smem_nvfp4<USE_PAL4>(
+                        s_w[nxt], w_exp, s_exp, s_pal, nib_exp, w2_row_esc_off, w2_esc_pairs,
+                        gscale, n_base, k + PF_MOE_BK, PF_HIDDEN, PF_INTER, l2_pol);
                 }
             }
             pf_mma_step_64x64x64(acc, s_x[cur], s_w[cur], warp_m, warp_n, g, t);
@@ -802,6 +878,7 @@ __device__ __forceinline__ void pf_w2_grouped_tc_impl(
     }
 }
 
+template <bool USE_PAL4 = false>
 __global__ __launch_bounds__(256, 2) void pf_nvfp4_w2_grouped_tc_kernel(
     const __nv_bfloat16* __restrict__ inter_sorted,
     const int32_t* __restrict__ exp_offsets,
@@ -810,10 +887,16 @@ __global__ __launch_bounds__(256, 2) void pf_nvfp4_w2_grouped_tc_kernel(
     const uint8_t* __restrict__ w2_scale,
     const float* __restrict__ w2_amax,
     float w2_outer_denom,
-    __nv_bfloat16* __restrict__ y_slots
+    __nv_bfloat16* __restrict__ y_slots,
+    const uint8_t* __restrict__ w2_pal = nullptr,
+    const uint8_t* __restrict__ w2_nibbles = nullptr,
+    const uint32_t* __restrict__ w2_row_esc_off = nullptr,
+    const uint16_t* __restrict__ w2_esc_pairs = nullptr
 ) {
-    pf_w2_grouped_tc_impl<false>(
-        inter_sorted, exp_offsets, exp_slots, w2_fp4, w2_scale, w2_amax, w2_outer_denom, y_slots);
+    pf_w2_grouped_tc_impl<false, USE_PAL4>(
+        inter_sorted, exp_offsets, exp_slots, w2_fp4, w2_scale,
+        w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
+        w2_amax, w2_outer_denom, y_slots);
 }
 
 __global__ __launch_bounds__(256, 2) void pf_mxfp8_w2_grouped_tc_kernel(
@@ -824,8 +907,10 @@ __global__ __launch_bounds__(256, 2) void pf_mxfp8_w2_grouped_tc_kernel(
     const uint8_t* __restrict__ w2_ue8m0,
     __nv_bfloat16* __restrict__ y_slots
 ) {
-    pf_w2_grouped_tc_impl<true>(
-        inter_sorted, exp_offsets, exp_slots, w2_fp8, w2_ue8m0, nullptr, 0.0f, y_slots);
+    pf_w2_grouped_tc_impl<true, false>(
+        inter_sorted, exp_offsets, exp_slots, w2_fp8, w2_ue8m0,
+        nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0.0f, y_slots);
 }
 
 // Deterministic k=0..7 FP32 weighted scatter-reduce (288 threads/row = 2304/8 EXACTLY, zero waste!)
@@ -867,7 +952,7 @@ __global__ void pf_reduce_slots_to_bf16_kernel(
     reinterpret_cast<uint4*>(out + (size_t)m * PF_HIDDEN)[i] = *reinterpret_cast<const uint4*>(out2);
 }
 
-void pf_run_moe_layer(
+void pf_run_moe_layer_pal4(
     cublasHandle_t cublas,
     PrefillScratch* pf,
     const __nv_bfloat16* x_bf16,
@@ -876,10 +961,12 @@ void pf_run_moe_layer(
     bool is_mxfp8,
     const uint8_t* w13_fp4,
     const uint8_t* w13_scale,
+    const ScalePal4Gpu* w13_pal4,
     const float* w13_amax,
     float w13_outer_denom,
     const uint8_t* w2_fp4,
     const uint8_t* w2_scale,
+    const ScalePal4Gpu* w2_pal4,
     const float* w2_amax,
     float w2_outer_denom,
     __nv_bfloat16* moe_out_bf16,
@@ -909,18 +996,58 @@ void pf_run_moe_layer(
         pf_mxfp8_w2_grouped_tc_kernel<<<g_w2, 256, 0, stream>>>(
             pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
             w2_fp4, w2_scale, pf->d_y_slots);
-    } else {
-        pf_nvfp4_w13_situ_grouped_tc_kernel<<<g_w13, 256, 0, stream>>>(
+    } else if (
+        w13_pal4 && w13_pal4->d_pal && w13_pal4->d_nibbles && w13_pal4->d_row_esc_off &&
+        w2_pal4  && w2_pal4->d_pal  && w2_pal4->d_nibbles  && w2_pal4->d_row_esc_off
+    ) {
+        pf_nvfp4_w13_situ_grouped_tc_kernel<true><<<g_w13, 256, 0, stream>>>(
             x_bf16, pf->d_exp_offsets, pf->d_exp_tokens,
-            w13_fp4, w13_scale, w13_amax, w13_outer_denom, pf->d_inter_sorted);
-        pf_nvfp4_w2_grouped_tc_kernel<<<g_w2, 256, 0, stream>>>(
+            w13_fp4, nullptr, w13_amax, w13_outer_denom, pf->d_inter_sorted,
+            w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs);
+        pf_nvfp4_w2_grouped_tc_kernel<true><<<g_w2, 256, 0, stream>>>(
             pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
-            w2_fp4, w2_scale, w2_amax, w2_outer_denom, pf->d_y_slots);
+            w2_fp4, nullptr, w2_amax, w2_outer_denom, pf->d_y_slots,
+            w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs);
+    } else {
+        pf_nvfp4_w13_situ_grouped_tc_kernel<false><<<g_w13, 256, 0, stream>>>(
+            x_bf16, pf->d_exp_offsets, pf->d_exp_tokens,
+            w13_fp4, w13_scale, w13_amax, w13_outer_denom, pf->d_inter_sorted,
+            nullptr, nullptr, nullptr, nullptr);
+        pf_nvfp4_w2_grouped_tc_kernel<false><<<g_w2, 256, 0, stream>>>(
+            pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
+            w2_fp4, w2_scale, w2_amax, w2_outer_denom, pf->d_y_slots,
+            nullptr, nullptr, nullptr, nullptr);
     }
 
     // 4. Deterministic k=0..7 FP32 weighted reduce directly into moe_out_bf16 (zero atomics!)
     pf_reduce_slots_to_bf16_kernel<<<M, PF_HIDDEN / 8, 0, stream>>>(
         pf->d_y_slots, pf->d_top8_w, moe_out_bf16, M);
+}
+
+void pf_run_moe_layer(
+    cublasHandle_t cublas,
+    PrefillScratch* pf,
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* gate_w,
+    const float* gate_bias,
+    bool is_mxfp8,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_scale,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_scale,
+    const float* w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* moe_out_bf16,
+    int M,
+    cudaStream_t stream
+) {
+    pf_run_moe_layer_pal4(
+        cublas, pf, x_bf16, gate_w, gate_bias, is_mxfp8,
+        w13_fp4, w13_scale, nullptr, w13_amax, w13_outer_denom,
+        w2_fp4, w2_scale, nullptr, w2_amax, w2_outer_denom,
+        moe_out_bf16, M, stream);
 }
 
 // ---------------------------------------------------------------------------
