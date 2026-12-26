@@ -133,6 +133,52 @@ int inkling_cuda_multi_lora_qkvg_fused_bf16(
     void* cuda_stream
 );
 
+int inkling_cuda_lora_qkvg_fused_batch_bf16(
+    const void* x_q_bf16,
+    const void* x_k_bf16,      // nullable -> defaults to x_q_bf16
+    const void* x_v_bf16,      // nullable -> defaults to x_q_bf16
+    void* y_q_bf16,            // [M, 3072] in-place accumulate (nullable to skip)
+    void* y_k_bf16,            // [M, 1024] in-place accumulate (nullable to skip)
+    void* y_v_bf16,            // [M, 1024] in-place accumulate (nullable to skip)
+    void* y_gate_bf16,         // [M, 3072] in-place accumulate (nullable to skip)
+    const void* a_q_bf16,      // [rank, in_features]
+    const void* b_q_bf16,      // [3072, rank]
+    const void* a_k_bf16,      // [rank, in_features]
+    const void* b_k_bf16,      // [1024, rank]
+    const void* a_v_bf16,      // [rank, in_features]
+    const void* b_v_bf16,      // [1024, rank]
+    const void* a_gate_bf16,   // [rank, in_features]
+    const void* b_gate_bf16,   // [3072, rank]
+    float scale,
+    int active_slot,
+    int M,
+    int in_features,
+    int rank,
+    void* cuda_stream
+);
+
+int inkling_cuda_lora_loop_ctrl_fused_batch_bf16(
+    const void* x_down_bf16,
+    const void* x_fg_bf16,     // nullable -> defaults to y_down_bf16
+    void* y_down_bf16,         // [M, mid_dim] in-place accumulate (nullable to skip down)
+    void* y_forget_bf16,       // [M, out_fg] in-place accumulate (nullable to skip forget)
+    void* y_gain_bf16,         // [M, out_fg] in-place accumulate (nullable to skip gain)
+    const void* a_down_bf16,   // [rank, in_down]
+    const void* b_down_bf16,   // [mid_dim, rank]
+    const void* a_forget_bf16, // [rank, mid_dim]
+    const void* b_forget_bf16, // [out_fg, rank]
+    const void* a_gain_bf16,   // [rank, mid_dim]
+    const void* b_gain_bf16,   // [out_fg, rank]
+    float scale,
+    int active_slot,
+    int M,
+    int in_down,
+    int mid_dim,
+    int out_fg,
+    int rank,
+    void* cuda_stream
+);
+
 int inkling_cuda_inplace_delta_apply_bf16(
     void* w_base_bf16,             // [out_features, in_features]
     const void* lora_a_bf16,       // [rank, in_features]
@@ -288,7 +334,7 @@ typedef struct {
 int inkling_runtime_upload_dflash2_v5(void* handle, const InklingDFlash2V5Upload* up, int ctx_cap);
 int inkling_runtime_forward_batch(
     void* handle,
-    const int32_t* tokens_host, // [M], M in 1..=8
+    const int32_t* tokens_host, // [M], M in 1..=16
     int M,
     int pos_base,
     int adapter_slot,
@@ -299,7 +345,7 @@ int inkling_runtime_forward_batch(
 );
 int inkling_runtime_commit_spec_state(
     void* handle,
-    int accepted_count,         // in 1..=8
+    int accepted_count,         // in 1..=16
     int pos_base
 );
 int inkling_runtime_draft_block8(
@@ -316,6 +362,11 @@ int inkling_runtime_draft_block8_conf(
     int last_f_rnn_idx,
     int32_t* out_draft8_host,   // [8]
     float* out_mean_margin_host // optional [1] mean top1-top2 margin (0.0 if v3)
+);
+int inkling_runtime_dflash_last_draft_confidences(
+    void* handle,
+    float* out_probs,           // [max_n], 7 for v5
+    int max_n
 );
 void inkling_runtime_destroy(void* handle);
 

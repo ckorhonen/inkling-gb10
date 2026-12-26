@@ -6,7 +6,10 @@
 
 namespace inkling {
 
-constexpr int PF_MAX = 512;
+// Z3 Theorem #2 (SWA-2048 ring, logical window 1024):
+// With pre-write before read, PF_MAX=1024 keeps [pos_base - 1023 .. pos_base + 1023]
+// (span 2046 < 2048) strictly injective modulo 2048 with zero wraparound clobber.
+constexpr int PF_MAX = 1024;
 constexpr int PF_HIDDEN = 2304;
 constexpr int PF_INTER = 1152;
 constexpr int PF_Q_HEADS = 24;
@@ -54,26 +57,21 @@ struct PrefillScratch {
     __nv_bfloat16* d_ctrl_f;  // [PF_MAX, 2304]
     __nv_bfloat16* d_ctrl_g;  // [PF_MAX, 2304]
     __nv_bfloat16* d_lora_mid;// [PF_MAX, 64]
-    float* d_router_logits;   // [PF_MAX, 128]
-    int32_t* d_top8_ids;      // [PF_MAX, 8]
-    float* d_top8_w;          // [PF_MAX, 8]
-    int32_t* d_exp_tokens;    // [PF_MAX * 8]
-    float* d_exp_weights;     // [PF_MAX * 8]
-    __nv_bfloat16* d_stage_w13_bf16; // [2304, 2304] (10.6 MB L2-resident!)
-    __nv_bfloat16* d_stage_w2_bf16;  // [2304, 1152] (5.3 MB L2-resident!)
-    __nv_bfloat16* d_exp_x;   // [PF_MAX, 2304]
-    __nv_bfloat16* d_exp_gu;  // [PF_MAX, 2304]
-    __nv_bfloat16* d_exp_act; // [PF_MAX, 1152]
-    __nv_bfloat16* d_exp_out; // [PF_MAX, 2304]
-    float* d_moe_f32;         // [PF_MAX, 2304]
-    __nv_bfloat16* d_moe_out; // [PF_MAX, 2304]
-    __nv_bfloat16* d_moe_conv;// [PF_MAX, 2304]
-    float* d_t_feats;         // [4, PF_MAX, 2304]
-    // Reusable host staging for tiny MoE CSR bucket build (<= 8 KB/visit)
-    int32_t h_top8_ids[PF_MAX * PF_TOP_K];
-    float h_top8_w[PF_MAX * PF_TOP_K];
-    int32_t h_exp_tokens[PF_MAX * PF_TOP_K];
-    float h_exp_weights[PF_MAX * PF_TOP_K];
+    // 100% GPU-side CSR MoE routing & fused SMEM-dequant Tensor Core workspaces
+    // (zero cudaStreamSynchronize, zero host staging, zero 15.9 MB BF16 weight staging!)
+    float* d_router_logits;        // [PF_MAX, 128]
+    int32_t* d_top8_ids;           // [PF_MAX, 8]
+    float* d_top8_w;               // [PF_MAX, 8]
+    int32_t* d_exp_counts;         // [128]
+    int32_t* d_exp_offsets;        // [129]
+    int32_t* d_exp_cursor;         // [128]
+    int32_t* d_exp_tokens;         // [PF_MAX * 8] sorted -> token idx m
+    int32_t* d_exp_slots;          // [PF_MAX * 8] sorted -> original slot (m*8+k)
+    __nv_bfloat16* d_inter_sorted; // [PF_MAX * 8, 1152] contiguous W13+SiTU output
+    __nv_bfloat16* d_y_slots;      // [PF_MAX * 8, 2304] deterministic unweighted W2 output
+    __nv_bfloat16* d_moe_out;      // [PF_MAX, 2304]
+    __nv_bfloat16* d_moe_conv;     // [PF_MAX, 2304]
+    float* d_t_feats;              // [4, PF_MAX, 2304]
 };
 
 } // namespace inkling

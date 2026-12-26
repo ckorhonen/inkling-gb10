@@ -95,6 +95,7 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(const InklingDFlash2V5Upload* up, c
 void dflash_inject_context(DFlashDrafterGpu* df, const float* t_feats, int count, int pos_base, cudaStream_t stream);
 void dflash_draft_block8(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, cudaStream_t stream);
 void dflash_draft_block8_conf(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
+int dflash_last_draft_confidences(const DFlashDrafterGpu* df, float* out_probs, int max_n);
 
 __global__ void batch_embed_rmsnorm_f32_kernel(const __nv_bfloat16* embed_table, const __nv_bfloat16* embed_norm, const int32_t* token_ids, float* out_f32, int M);
 __global__ void batch_rms_norm_f32_to_bf16_kernel(const float* x, const __nv_bfloat16* g, __nv_bfloat16* dst, int M, int hidden);
@@ -165,6 +166,11 @@ void launch_batch_lora_direct_sgmv(
     const __nv_bfloat16* x, __nv_bfloat16* y,
     const __nv_bfloat16* a, const __nv_bfloat16* b,
     float* mid, float scale, int M, int K, int N, int R, cudaStream_t stream);
+void launch_snap_kv12s_spill_cnt_all8(
+    const int32_t* const live_ptrs[16],
+    int32_t* const snap_ptrs[16],
+    int n_ptrs,
+    cudaStream_t stream);
 
 // Forward declarations from sibling .cu files
 void launch_dense_gemm_bf16(
@@ -964,8 +970,8 @@ struct InklingRuntimeHandle {
     float* d_partial_l;    // [24, 64]
     float* d_logits;       // [200058]
 
-    // ---- R7/R8 Batched M<=8 Buffers, SConv4 Rollback History, Target Feature Taps, DFlash2 & CUDA Graphs ----
-    static constexpr int MAX_BM = 8;
+    // ---- R15 Batched M<=16 Buffers, SConv4 Rollback History, Target Feature Taps, DFlash2 & CUDA Graphs ----
+    static constexpr int MAX_BM = 16;
     int32_t* d_b_toks;          // [8]
     int32_t* d_b_pos_base;      // [1]
     float* d_b_cur;             // [8, 2304]
@@ -1020,11 +1026,11 @@ struct InklingRuntimeHandle {
     int32_t* d_b_cert_cnt;      // [8]
     float* d_b_cert_part_v;     // [8, 16]
     int32_t* d_b_cert_part_id;  // [8, 16]
-    // Exact per-step SConv4 history for lossless speculative rollback [48 visits][8 steps x 3 x 6656 SoA]
+    // Exact per-step SConv4 history for lossless speculative rollback [48 visits][16 steps x 3 x 6656 SoA]
     float* d_sconv_hist[RT_VISITS];
     float** d_sconv_state_ptrs; // [48] device table for 1-launch fused restore
     float** d_sconv_hist_ptrs;  // [48] device table for 1-launch fused restore
-    // Target feature taps at logical visits {5, 23, 41, 48}: [4, 8, 2304]
+    // Target feature taps at logical visits {5, 23, 41, 48}: [4, 16, 2304]
     float* d_t_feats;
     float* d_t_feats_compact;   // [4, accepted, 2304]
     int last_batch_M;
@@ -1033,6 +1039,8 @@ struct InklingRuntimeHandle {
     DFlashDrafterGpu* dflash;
     // CUDA Graph cache keyed by (M, adapter_slot, global_split_bucket, swa_split_bucket, compute_logits, capture_hist, inplace_slot)
     std::map<std::tuple<int, int, int, int, int, int, int>, cudaGraphExec_t> graph_cache;
+    // R15: Blackwell L2 persistence window size (<= 12 MiB for d_b_partial_out); toggled off during prefill.
+    size_t l2_persist_win_bytes;
 };
 
 static void* gpu_alloc_copy(const void* host_ptr, size_t nbytes, cudaStream_t stream) {
@@ -1419,7 +1427,7 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     cudaMalloc(&rt->d_scales, 8 * sizeof(float));
     cudaMalloc(&rt->d_token_slot, 8 * sizeof(int32_t));
 
-    // R7/R8 Batched M<=8 scratchpads
+    // R15 Batched M<=16 scratchpads
     constexpr int BM = InklingRuntimeHandle::MAX_BM;
     cudaMalloc(&rt->d_b_toks, BM * sizeof(int32_t));
     cudaMalloc(&rt->d_b_pos_base, sizeof(int32_t));
@@ -1485,6 +1493,45 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     rt->dflash = nullptr;
     rt->last_batch_M = 0;
     rt->last_pos_base = 0;
+
+    // R15: Optional Blackwell L2 Cache Persistence (clamped to partial_bytes <= 12 MiB) for decode/verify reuse.
+    // Toggled off during prefill so PF_MAX=1024 gets full 24 MiB L2. Non-fatal if unsupported.
+    rt->l2_persist_win_bytes = 0;
+    {
+        int dev = 0;
+        int max_persist = 0;
+        int max_win = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess &&
+            max_persist > 0 &&
+            cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) == cudaSuccess &&
+            max_win > 0) {
+            constexpr size_t kCap = (size_t)16 * 1024 * 1024;
+            size_t partial_bytes = (size_t)BM * 24 * 64 * 128 * sizeof(float); // 12 MiB
+            size_t win_bytes = partial_bytes;
+            if ((size_t)max_persist < win_bytes) win_bytes = (size_t)max_persist;
+            if ((size_t)max_win < win_bytes) win_bytes = (size_t)max_win;
+            if (kCap < win_bytes) win_bytes = kCap;
+            if (win_bytes > 0 && rt->d_b_partial_out &&
+                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, win_bytes) == cudaSuccess) {
+                cudaStreamAttrValue attr{};
+                attr.accessPolicyWindow.base_ptr = rt->d_b_partial_out;
+                attr.accessPolicyWindow.num_bytes = win_bytes;
+                attr.accessPolicyWindow.hitRatio = 1.0f;
+                attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+                attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+                if (cudaStreamSetAttribute(rt->stream, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
+                    rt->l2_persist_win_bytes = win_bytes;
+                } else {
+                    cudaGetLastError();
+                }
+            } else {
+                cudaGetLastError();
+            }
+        } else {
+            cudaGetLastError();
+        }
+    }
 
     cudaStreamSynchronize(rt->stream);
     return rt;
@@ -1837,7 +1884,7 @@ extern "C" void inkling_runtime_destroy(void* handle) {
 }
 
 // ===========================================================================
-// R7 / R8: Batched M=1..=8 CUDA-Graph-Capturable 48-Visit Runtime + DFlash2
+// R15: Batched M=1..=16 CUDA-Graph-Capturable 48-Visit Runtime + DFlash2
 // ===========================================================================
 namespace inkling {
 
@@ -1861,24 +1908,29 @@ static void batch_run_loop_control(
     const auto& L = rt->layers[phys_layer];
     int core_i = phys_layer - 6;
     const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
+    bool apply_lora = (ls && ls->loaded && active_slot >= 0 && rt->inplace_merged_slot != active_slot);
 
     batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, M), 256, 0, rt->stream>>>(cur_f32, msg_f32, rt->d_b_ctrl_in, M);
     launch_dense_gemm_bf16(rt->d_b_ctrl_in, L.ctrl_down[ctrl_idx], rt->d_b_ctrl_mid, M, 64, 4608, 1, rt->stream);
-    if (ls && ls->loaded) {
-        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_ctrl_in, rt->d_b_ctrl_mid,
-            ls->ctrl_a[core_i][ctrl_idx][0], ls->ctrl_b[core_i][ctrl_idx][0], ls->ctrl_scale, 4608, 64, ls->ctrl_rank);
+    if (apply_lora) {
+        // Apply `down` LoRA BEFORE base `forget` and `gain` GEMMs consume `d_b_ctrl_mid`.
+        inkling_cuda_lora_loop_ctrl_fused_batch_bf16(
+            rt->d_b_ctrl_in, nullptr, rt->d_b_ctrl_mid, nullptr, nullptr,
+            ls->ctrl_a[core_i][ctrl_idx][0], ls->ctrl_b[core_i][ctrl_idx][0],
+            nullptr, nullptr, nullptr, nullptr,
+            ls->ctrl_scale, active_slot, M, 4608, 64, RT_HIDDEN, ls->ctrl_rank, rt->stream);
     }
 
     launch_dense_gemm_bf16(rt->d_b_ctrl_mid, L.ctrl_forget[ctrl_idx], rt->d_b_ctrl_f, M, RT_HIDDEN, 64, 1, rt->stream);
-    if (ls && ls->loaded) {
-        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_ctrl_mid, rt->d_b_ctrl_f,
-            ls->ctrl_a[core_i][ctrl_idx][1], ls->ctrl_b[core_i][ctrl_idx][1], ls->ctrl_scale, 64, RT_HIDDEN, ls->ctrl_rank);
-    }
-
     launch_dense_gemm_bf16(rt->d_b_ctrl_mid, L.ctrl_gain[ctrl_idx], rt->d_b_ctrl_g, M, RT_HIDDEN, 64, 1, rt->stream);
-    if (ls && ls->loaded) {
-        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_ctrl_mid, rt->d_b_ctrl_g,
-            ls->ctrl_a[core_i][ctrl_idx][2], ls->ctrl_b[core_i][ctrl_idx][2], ls->ctrl_scale, 64, RT_HIDDEN, ls->ctrl_rank);
+    if (apply_lora) {
+        // Fuse `{forget, gain}` LoRA in 1 launch reading shared `d_b_ctrl_mid` once in SMEM.
+        inkling_cuda_lora_loop_ctrl_fused_batch_bf16(
+            nullptr, rt->d_b_ctrl_mid, nullptr, rt->d_b_ctrl_f, rt->d_b_ctrl_g,
+            nullptr, nullptr,
+            ls->ctrl_a[core_i][ctrl_idx][1], ls->ctrl_b[core_i][ctrl_idx][1],
+            ls->ctrl_a[core_i][ctrl_idx][2], ls->ctrl_b[core_i][ctrl_idx][2],
+            ls->ctrl_scale, active_slot, M, 0, 64, RT_HIDDEN, ls->ctrl_rank, rt->stream);
     }
 
     int n = M * RT_HIDDEN;
@@ -1967,11 +2019,15 @@ static void batch_run_visit(
             M, rt->stream);
     }
 
-    if (ls && ls->loaded) {
-        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_norm_q, rt->d_b_q, ls->attn_a[phys][0], ls->attn_b[phys][0], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank);
-        batch_apply_lora_if_active(rt, M, active_slot, bx_k, rt->d_b_k, ls->attn_a[phys][1], ls->attn_b[phys][1], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank);
-        batch_apply_lora_if_active(rt, M, active_slot, bx_v, rt->d_b_v, ls->attn_a[phys][2], ls->attn_b[phys][2], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank);
-        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_norm_q, rt->d_b_gate, ls->attn_a[phys][3], ls->attn_b[phys][3], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank);
+    if (ls && ls->loaded && active_slot >= 0 && rt->inplace_merged_slot != active_slot) {
+        inkling_cuda_lora_qkvg_fused_batch_bf16(
+            rt->d_b_norm_q, bx_k, bx_v,
+            rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_gate,
+            ls->attn_a[phys][0], ls->attn_b[phys][0],
+            ls->attn_a[phys][1], ls->attn_b[phys][1],
+            ls->attn_a[phys][2], ls->attn_b[phys][2],
+            ls->attn_a[phys][3], ls->attn_b[phys][3],
+            ls->attn_scale, active_slot, M, RT_HIDDEN, ls->attn_rank, rt->stream);
     }
 
     // 5. Batched Causal SConv4 on K & V (with exact per-step history snapshots if capture_sconv_hist!)
@@ -2309,9 +2365,10 @@ extern "C" int inkling_runtime_forward_batch(
 
     rt->last_batch_M = M;
     rt->last_pos_base = pos_base;
-    int end_len = pos_base + M;
-    int split_bucket = (end_len <= 1024) ? 0 : ((end_len <= 16384) ? 1 : ((end_len <= 131072) ? 2 : 3));
-    int global_splits = (split_bucket == 0) ? 8 : ((split_bucket == 1) ? 24 : ((split_bucket == 2) ? 48 : 64));
+    // R16-Lean: Multiples of 6 (48, 192, 384 CTAs across 48 GB10 SMs = 100% wave efficiency at 1/2/4 CTA/SM)
+    // and keyed on pos_base (not pos_base + M) so M=1 and M=2..16 never pick different split buckets at boundaries!
+    int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 65536) ? 1 : 2);
+    int global_splits = (split_bucket == 0) ? 6 : ((split_bucket == 1) ? 24 : 48);
     // R13-A: Always use fixed swa_splits = 8 (eliminates pos+M < 256 parity flip!).
     int swa_split_bucket = 0;
     int swa_splits = 8;
@@ -2320,14 +2377,19 @@ extern "C" int inkling_runtime_forward_batch(
     cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
     cudaMemcpyAsync(rt->d_b_pos_base, &pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
     if (rt->use_kv12s && capture_sconv_hist) {
+        const int32_t* live_ptrs[RT_GLOBAL_VISITS * 2];
+        int32_t* snap_ptrs[RT_GLOBAL_VISITS * 2];
         for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
-            cudaMemcpyAsync(rt->global_k_kv12_spill_cnt_snap[g], rt->global_k_kv12_spill_cnt[g], sizeof(int32_t), cudaMemcpyDeviceToDevice, rt->stream);
-            cudaMemcpyAsync(rt->global_v_kv12_spill_cnt_snap[g], rt->global_v_kv12_spill_cnt[g], sizeof(int32_t), cudaMemcpyDeviceToDevice, rt->stream);
+            live_ptrs[2 * g + 0] = rt->global_k_kv12_spill_cnt[g];
+            snap_ptrs[2 * g + 0] = rt->global_k_kv12_spill_cnt_snap[g];
+            live_ptrs[2 * g + 1] = rt->global_v_kv12_spill_cnt[g];
+            snap_ptrs[2 * g + 1] = rt->global_v_kv12_spill_cnt_snap[g];
         }
+        launch_snap_kv12s_spill_cnt_all8(live_ptrs, snap_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
     }
 
-    // R10-B: CUDA Graph caching for ALL M in {1, 2, 3, 4, 5, 6, 8}!
-    bool use_graph = (M >= 1 && M <= 6) || (M == 8);
+    // R15: CUDA Graph caching for ALL 9 widths M in {1, 2, 3, 4, 5, 6, 8, 12, 16}!
+    bool use_graph = (M >= 1 && M <= 6) || (M == 8) || (M == 12) || (M == 16);
     if (use_graph) {
         auto key = std::make_tuple(M, adapter_slot, split_bucket, swa_split_bucket, compute_logits, capture_sconv_hist, rt->inplace_merged_slot);
         auto it = rt->graph_cache.find(key);
@@ -2423,6 +2485,17 @@ extern "C" int inkling_runtime_draft_block8_conf(
     if (!rt->dflash) return -1;
     dflash_draft_block8_conf(rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft8_host, out_mean_margin_host, rt->stream);
     return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_runtime_dflash_last_draft_confidences(
+    void* handle,
+    float* out_probs,
+    int max_n
+) {
+    if (!handle || !out_probs || max_n <= 0) return 0;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->dflash) return 0;
+    return dflash_last_draft_confidences(rt->dflash, out_probs, max_n);
 }
 
 // ===========================================================================
@@ -2683,6 +2756,13 @@ extern "C" int inkling_runtime_prefill_chunk(
     if (!rt->pf_scratch) {
         rt->pf_scratch = prefill_scratch_create();
     }
+    if (rt->l2_persist_win_bytes > 0) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.num_bytes = 0;
+        if (cudaStreamSetAttribute(rt->stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+            cudaGetLastError();
+        }
+    }
     PrefillScratch* pf = rt->pf_scratch;
     int M = count;
     size_t m_hid_bytes = (size_t)M * RT_HIDDEN * sizeof(float);
@@ -2737,6 +2817,17 @@ extern "C" int inkling_runtime_prefill_chunk(
         copy_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
             pf->d_norm_q, pf->d_t_feats + (size_t)3 * M * RT_HIDDEN, M * RT_HIDDEN);
         dflash_inject_context(rt->dflash, pf->d_t_feats, M, pos_base, rt->stream);
+    }
+    if (rt->l2_persist_win_bytes > 0 && rt->d_b_partial_out) {
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.base_ptr = rt->d_b_partial_out;
+        attr.accessPolicyWindow.num_bytes = rt->l2_persist_win_bytes;
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        if (cudaStreamSetAttribute(rt->stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+            cudaGetLastError();
+        }
     }
     return static_cast<int>(cudaGetLastError());
 }

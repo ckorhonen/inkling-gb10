@@ -804,7 +804,7 @@ void launch_batch_causal_attn_split_stage1(
     cudaStream_t stream
 ) {
     if (M <= 1) {
-        // R13-C: Unify M=1 BF16 attention with shared-KV kernel (<1>, 3 warps) for exact 0-ULP M=1==M=8 parity!
+        // R13-C: Unify M=1 BF16 attention with shared-KV kernel (<1>, 3 warps) for exact 0-ULP M=1==M=16 parity!
         batch_causal_attn_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, block_table, d_pos_base, is_swa, num_splits, M,
             partial_out, partial_m, partial_l);
@@ -813,9 +813,19 @@ void launch_batch_causal_attn_split_stage1(
         batch_causal_attn_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, block_table, d_pos_base, is_swa, num_splits, M,
             partial_out, partial_m, partial_l);
-    } else {
+    } else if (M <= 8) {
         // 6 warps (192 threads) sharing 1 KV tile across all 3 GQA heads x up to 8 query tokens!
         batch_causal_attn_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 192, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, block_table, d_pos_base, is_swa, num_splits, M,
+            partial_out, partial_m, partial_l);
+    } else if (M <= 12) {
+        // 9 warps (288 threads) sharing 1 KV tile across all 3 GQA heads x up to 12 query tokens (0 extra regs/thread)!
+        batch_causal_attn_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 288, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, block_table, d_pos_base, is_swa, num_splits, M,
+            partial_out, partial_m, partial_l);
+    } else {
+        // 12 warps (384 threads) sharing 1 KV tile across all 3 GQA heads x up to 16 query tokens (0 extra regs/thread)!
+        batch_causal_attn_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 384, 0, stream>>>(
             q, rel_bias, k_cache, v_cache, block_table, d_pos_base, is_swa, num_splits, M,
             partial_out, partial_m, partial_l);
     }
@@ -944,15 +954,27 @@ void launch_batch_fused_attn_6proj_pico12(
     int M, cudaStream_t stream
 ) {
     dim3 grid((8600 + 3) / 4);
-    if (M <= 1) {
-        batch_fused_attn_6proj_pico12_kernel<1><<<grid, 128, 0, stream>>>(
-            x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, M);
-    } else if (M <= 4) {
-        batch_fused_attn_6proj_pico12_kernel<4><<<grid, 128, 0, stream>>>(
-            x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, M);
-    } else {
-        batch_fused_attn_6proj_pico12_kernel<8><<<grid, 128, 0, stream>>>(
-            x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, M);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int cm = (M - m0 < 8) ? (M - m0) : 8;
+        const __nv_bfloat16* xq = x_q + (size_t)m0 * B_HIDDEN;
+        const __nv_bfloat16* xk = x_k + (size_t)m0 * B_HIDDEN;
+        const __nv_bfloat16* xv = x_v + (size_t)m0 * B_HIDDEN;
+        __nv_bfloat16* oyq = yq + (size_t)m0 * 3072;
+        __nv_bfloat16* oyk = yk + (size_t)m0 * 1024;
+        __nv_bfloat16* oyv = yv + (size_t)m0 * 1024;
+        __nv_bfloat16* oyr = yr + (size_t)m0 * 384;
+        __nv_bfloat16* oyg = ygate + (size_t)m0 * 3072;
+        __nv_bfloat16* oys = ysink + (size_t)m0 * 24;
+        if (cm <= 1) {
+            batch_fused_attn_6proj_pico12_kernel<1><<<grid, 128, 0, stream>>>(
+                xq, xk, xv, wq, wk, wv, wr, wgate, wsink, oyq, oyk, oyv, oyr, oyg, oys, cm);
+        } else if (cm <= 4) {
+            batch_fused_attn_6proj_pico12_kernel<4><<<grid, 128, 0, stream>>>(
+                xq, xk, xv, wq, wk, wv, wr, wgate, wsink, oyq, oyk, oyv, oyr, oyg, oys, cm);
+        } else {
+            batch_fused_attn_6proj_pico12_kernel<8><<<grid, 128, 0, stream>>>(
+                xq, xk, xv, wq, wk, wv, wr, wgate, wsink, oyq, oyk, oyv, oyr, oyg, oys, cm);
+        }
     }
 }
 
@@ -1015,12 +1037,17 @@ void launch_batch_dense_gemm_pico12(
     int M, cudaStream_t stream
 ) {
     dim3 grid((w.rows + 3) / 4);
-    if (M <= 1) {
-        batch_dense_gemm_pico12_kernel<1><<<grid, 128, 0, stream>>>(x, w, y, M);
-    } else if (M <= 4) {
-        batch_dense_gemm_pico12_kernel<4><<<grid, 128, 0, stream>>>(x, w, y, M);
-    } else {
-        batch_dense_gemm_pico12_kernel<8><<<grid, 128, 0, stream>>>(x, w, y, M);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int cm = (M - m0 < 8) ? (M - m0) : 8;
+        const __nv_bfloat16* xm = x + (size_t)m0 * w.cols;
+        __nv_bfloat16* ym = y + (size_t)m0 * w.rows;
+        if (cm <= 1) {
+            batch_dense_gemm_pico12_kernel<1><<<grid, 128, 0, stream>>>(xm, w, ym, cm);
+        } else if (cm <= 4) {
+            batch_dense_gemm_pico12_kernel<4><<<grid, 128, 0, stream>>>(xm, w, ym, cm);
+        } else {
+            batch_dense_gemm_pico12_kernel<8><<<grid, 128, 0, stream>>>(xm, w, ym, cm);
+        }
     }
 }
 
@@ -1215,19 +1242,19 @@ __global__ void batch_causal_attn_kv12s_shared_kv_stage1_kernel(
         int p_end = min(win_end, (page + 1) << 7);
         for (int t_base = p_start; t_base < p_end; t_base += 16) {
             int tile_len = min(16, p_end - t_base);
-            int total_vec = tile_len * 16; // 16 chunks of 8 BF16s per KV12S head!
-            for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
-                bool is_v = idx >= total_vec;
-                int idx2 = is_v ? (idx - total_vec) : idx;
-                int ti = idx2 >> 4;
-                int vi = idx2 & 15; // exact KV12S chunk index 0..15!
+            int num_warps = blockDim.x >> 5;
+            int total_heads = 2 * tile_len;
+            for (int h_idx = warp_id; h_idx < total_heads; h_idx += num_warps) {
+                bool is_v = h_idx >= tile_len;
+                int ti = is_v ? (h_idx - tile_len) : h_idx;
                 int pos = t_base + ti;
                 size_t slot = block_table ? (((size_t)block_table[pos >> 7] << 7) | (size_t)(pos & 127)) : (size_t)pos;
                 size_t head_idx = slot * B_KV_HEADS + kvh;
-                uint4 val = is_v ? kv12s_load8_stream(v_heads, v_spills, head_idx, vi, l2_pol)
-                                 : kv12s_load8_stream(k_heads, k_spills, head_idx, vi, l2_pol);
-                if (is_v) s_v[ti][vi] = val;
-                else s_k[ti][vi] = val;
+                if (is_v) {
+                    kv12s_decode_head_warp_smem(v_heads, v_spills, head_idx, s_v[ti], l2_pol);
+                } else {
+                    kv12s_decode_head_warp_smem(k_heads, k_spills, head_idx, s_k[ti], l2_pol);
+                }
             }
             __syncthreads();
 
@@ -1297,7 +1324,7 @@ void launch_batch_causal_attn_kv12s_stage1(
     cudaStream_t stream
 ) {
     if (M <= 1) {
-        // Unified 32-lane (4 elems/lane, b_warp_allreduce) reduction tree -> 100% bitwise parity with M=2..8!
+        // Unified 32-lane (4 elems/lane, b_warp_allreduce) reduction tree -> 100% bitwise parity with M=2..16!
         batch_causal_attn_kv12s_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, block_table, d_pos_base,
             num_splits, M, partial_out, partial_m, partial_l);
@@ -1305,8 +1332,16 @@ void launch_batch_causal_attn_kv12s_stage1(
         batch_causal_attn_kv12s_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 96, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, block_table, d_pos_base,
             num_splits, M, partial_out, partial_m, partial_l);
-    } else {
+    } else if (M <= 8) {
         batch_causal_attn_kv12s_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 192, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, block_table, d_pos_base,
+            num_splits, M, partial_out, partial_m, partial_l);
+    } else if (M <= 12) {
+        batch_causal_attn_kv12s_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 288, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, block_table, d_pos_base,
+            num_splits, M, partial_out, partial_m, partial_l);
+    } else {
+        batch_causal_attn_kv12s_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 384, 0, stream>>>(
             q, rel_bias, k_heads, k_spills, v_heads, v_spills, block_table, d_pos_base,
             num_splits, M, partial_out, partial_m, partial_l);
     }
@@ -1720,15 +1755,21 @@ void launch_batch_lora_direct_sgmv(
 ) {
     dim3 g1((R + 3) / 4);
     dim3 g2((N + 127) / 128);
-    if (M <= 1) {
-        batch_lora_direct_shrink_single_read_kernel<1><<<g1, 128, 0, stream>>>(x, a, mid, M, K, R);
-        batch_lora_direct_expand_single_read_kernel<1><<<g2, 128, 0, stream>>>(mid, b, scale, y, M, N, R);
-    } else if (M <= 4) {
-        batch_lora_direct_shrink_single_read_kernel<4><<<g1, 128, 0, stream>>>(x, a, mid, M, K, R);
-        batch_lora_direct_expand_single_read_kernel<4><<<g2, 128, 0, stream>>>(mid, b, scale, y, M, N, R);
-    } else {
-        batch_lora_direct_shrink_single_read_kernel<8><<<g1, 128, 0, stream>>>(x, a, mid, M, K, R);
-        batch_lora_direct_expand_single_read_kernel<8><<<g2, 128, 0, stream>>>(mid, b, scale, y, M, N, R);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int cm = (M - m0 < 8) ? (M - m0) : 8;
+        const __nv_bfloat16* xm = x + (size_t)m0 * K;
+        __nv_bfloat16* ym = y + (size_t)m0 * N;
+        float* mm = mid + (size_t)m0 * R;
+        if (cm <= 1) {
+            batch_lora_direct_shrink_single_read_kernel<1><<<g1, 128, 0, stream>>>(xm, a, mm, cm, K, R);
+            batch_lora_direct_expand_single_read_kernel<1><<<g2, 128, 0, stream>>>(mm, b, scale, ym, cm, N, R);
+        } else if (cm <= 4) {
+            batch_lora_direct_shrink_single_read_kernel<4><<<g1, 128, 0, stream>>>(xm, a, mm, cm, K, R);
+            batch_lora_direct_expand_single_read_kernel<4><<<g2, 128, 0, stream>>>(mm, b, scale, ym, cm, N, R);
+        } else {
+            batch_lora_direct_shrink_single_read_kernel<8><<<g1, 128, 0, stream>>>(xm, a, mm, cm, K, R);
+            batch_lora_direct_expand_single_read_kernel<8><<<g2, 128, 0, stream>>>(mm, b, scale, ym, cm, N, R);
+        }
     }
 }
 
@@ -1742,15 +1783,27 @@ void launch_batch_fused_attn_6proj(
     int M, cudaStream_t stream
 ) {
     dim3 grid((8600 + 3) / 4);
-    if (M == 1) {
-        batch_fused_attn_6proj_bf16_kernel<1><<<grid, 128, 0, stream>>>(
-            x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, 1);
-    } else if (M <= 4) {
-        batch_fused_attn_6proj_bf16_kernel<4><<<grid, 128, 0, stream>>>(
-            x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, M);
-    } else {
-        batch_fused_attn_6proj_bf16_kernel<8><<<grid, 128, 0, stream>>>(
-            x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, M);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int cm = (M - m0 < 8) ? (M - m0) : 8;
+        const __nv_bfloat16* xq = x_q + (size_t)m0 * B_HIDDEN;
+        const __nv_bfloat16* xk = x_k + (size_t)m0 * B_HIDDEN;
+        const __nv_bfloat16* xv = x_v + (size_t)m0 * B_HIDDEN;
+        __nv_bfloat16* oyq = yq + (size_t)m0 * 3072;
+        __nv_bfloat16* oyk = yk + (size_t)m0 * 1024;
+        __nv_bfloat16* oyv = yv + (size_t)m0 * 1024;
+        __nv_bfloat16* oyr = yr + (size_t)m0 * 384;
+        __nv_bfloat16* oyg = ygate + (size_t)m0 * 3072;
+        __nv_bfloat16* oys = ysink + (size_t)m0 * 24;
+        if (cm == 1) {
+            batch_fused_attn_6proj_bf16_kernel<1><<<grid, 128, 0, stream>>>(
+                xq, xk, xv, wq, wk, wv, wr, wgate, wsink, oyq, oyk, oyv, oyr, oyg, oys, 1);
+        } else if (cm <= 4) {
+            batch_fused_attn_6proj_bf16_kernel<4><<<grid, 128, 0, stream>>>(
+                xq, xk, xv, wq, wk, wv, wr, wgate, wsink, oyq, oyk, oyv, oyr, oyg, oys, cm);
+        } else {
+            batch_fused_attn_6proj_bf16_kernel<8><<<grid, 128, 0, stream>>>(
+                xq, xk, xv, wq, wk, wv, wr, wgate, wsink, oyq, oyk, oyv, oyr, oyg, oys, cm);
+        }
     }
 }
 
@@ -1761,11 +1814,16 @@ void launch_batch_lm_head(
     int M, cudaStream_t stream
 ) {
     dim3 grid((B_VOCAB + 3) / 4);
-    size_t smem = (size_t)M * B_HIDDEN * sizeof(__nv_bfloat16);
-    if (M == 1) {
-        batch_lm_head_softcap_f32_kernel<1><<<grid, 128, smem, stream>>>(x_bf16, unembed_w, logits_f32, 1);
-    } else {
-        batch_lm_head_softcap_f32_kernel<8><<<grid, 128, smem, stream>>>(x_bf16, unembed_w, logits_f32, M);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int cm = (M - m0 < 8) ? (M - m0) : 8;
+        size_t smem = (size_t)cm * B_HIDDEN * sizeof(__nv_bfloat16);
+        const __nv_bfloat16* xm = x_bf16 + (size_t)m0 * B_HIDDEN;
+        float* lm = logits_f32 + (size_t)m0 * B_VOCAB;
+        if (cm == 1) {
+            batch_lm_head_softcap_f32_kernel<1><<<grid, 128, smem, stream>>>(xm, unembed_w, lm, 1);
+        } else {
+            batch_lm_head_softcap_f32_kernel<8><<<grid, 128, smem, stream>>>(xm, unembed_w, lm, cm);
+        }
     }
 }
 
@@ -2185,18 +2243,22 @@ void launch_batch_certified_lm_head_argmax(
 ) {
     constexpr int N_BLKS = 192;
     batch_cert_prep_x_kernel<<<M, 256, 0, stream>>>(x_bf16, scratch_xnorm, M);
-    if (M <= 1) {
-        batch_cert_fp8_pass1_kernel<1><<<N_BLKS, 256, 0, stream>>>(
-            x_bf16, scratch_xnorm, unembed_fp8, unembed_row_scale, unembed_cert_err,
-            approx_logits, blk_max_lb, M);
-    } else if (M <= 4) {
-        batch_cert_fp8_pass1_kernel<4><<<N_BLKS, 256, 0, stream>>>(
-            x_bf16, scratch_xnorm, unembed_fp8, unembed_row_scale, unembed_cert_err,
-            approx_logits, blk_max_lb, M);
-    } else {
-        batch_cert_fp8_pass1_kernel<8><<<N_BLKS, 256, 0, stream>>>(
-            x_bf16, scratch_xnorm, unembed_fp8, unembed_row_scale, unembed_cert_err,
-            approx_logits, blk_max_lb, M);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        int cm = (M - m0 < 8) ? (M - m0) : 8;
+        const __nv_bfloat16* xm = x_bf16 + (size_t)m0 * B_HIDDEN;
+        const float* xnm = scratch_xnorm + m0;
+        float* alm = approx_logits + (size_t)m0 * B_VOCAB;
+        float* blm = blk_max_lb + (size_t)m0 * N_BLKS;
+        if (cm <= 1) {
+            batch_cert_fp8_pass1_kernel<1><<<N_BLKS, 256, 0, stream>>>(
+                xm, xnm, unembed_fp8, unembed_row_scale, unembed_cert_err, alm, blm, cm);
+        } else if (cm <= 4) {
+            batch_cert_fp8_pass1_kernel<4><<<N_BLKS, 256, 0, stream>>>(
+                xm, xnm, unembed_fp8, unembed_row_scale, unembed_cert_err, alm, blm, cm);
+        } else {
+            batch_cert_fp8_pass1_kernel<8><<<N_BLKS, 256, 0, stream>>>(
+                xm, xnm, unembed_fp8, unembed_row_scale, unembed_cert_err, alm, blm, cm);
+        }
     }
     batch_cert_reduce_lb_kernel<<<1, M, 0, stream>>>(blk_max_lb, N_BLKS, max_lb, cand_cnt, M);
     batch_cert_collect_cands_kernel<<<dim3(192, M), 256, 0, stream>>>(
@@ -2205,6 +2267,39 @@ void launch_batch_certified_lm_head_argmax(
         x_bf16, unembed_w, cand_ids, cand_cnt, exact_part_vals, exact_part_ids, M);
     batch_cert_exact_bf16_stage2_kernel<<<1, M, 0, stream>>>(
         exact_part_vals, exact_part_ids, out_argmax, M);
+}
+
+// ---------------------------------------------------------------------------
+// R15: 1-CTA KV12S spill counter snapshot (replaces 16x cudaMemcpyAsync calls)
+// ---------------------------------------------------------------------------
+struct Kv12sSnapArgs {
+    const int32_t* live[16];
+    int32_t* snap[16];
+};
+
+__global__ void snap_kv12s_spill_cnt_all8_kernel(
+    Kv12sSnapArgs args,
+    int n_ptrs
+) {
+    int i = threadIdx.x;
+    if (i < n_ptrs) {
+        *args.snap[i] = *args.live[i];
+    }
+}
+
+void launch_snap_kv12s_spill_cnt_all8(
+    const int32_t* const live_ptrs[16],
+    int32_t* const snap_ptrs[16],
+    int n_ptrs,
+    cudaStream_t stream
+) {
+    Kv12sSnapArgs args{};
+    int n = (n_ptrs < 16) ? n_ptrs : 16;
+    for (int i = 0; i < n; ++i) {
+        args.live[i] = live_ptrs[i];
+        args.snap[i] = snap_ptrs[i];
+    }
+    snap_kv12s_spill_cnt_all8_kernel<<<1, 32, 0, stream>>>(args, n);
 }
 
 } // namespace inkling

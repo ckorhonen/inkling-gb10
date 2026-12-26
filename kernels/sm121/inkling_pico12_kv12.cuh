@@ -252,9 +252,73 @@ __device__ __forceinline__ uint16_t kv12s_restore(uint8_t sm, uint8_t exp) {
     return static_cast<uint16_t>(((sm & 0x80u) << 8) | (static_cast<uint16_t>(exp) << 7) | (sm & 0x7Fu));
 }
 
+__device__ __forceinline__ uint32_t kv12s_escape_mask(uint32_t codes) {
+    return (codes & (codes >> 1) & (codes >> 2) & (codes >> 3)) & 0x11111111u;
+}
+
 __device__ __forceinline__ int kv12s_count_escapes(uint32_t codes) {
-    uint32_t ones = (codes & (codes >> 1) & (codes >> 2) & (codes >> 3)) & 0x11111111u;
-    return __popc(ones);
+    return __popc(kv12s_escape_mask(codes));
+}
+
+// Counts all 32 nibble escapes across 4 contiguous codes words in ONE __popc!
+__device__ __forceinline__ int kv12s_count_escapes_u4(uint4 v) {
+    uint32_t m0 = kv12s_escape_mask(v.x);
+    uint32_t m1 = kv12s_escape_mask(v.y);
+    uint32_t m2 = kv12s_escape_mask(v.z);
+    uint32_t m3 = kv12s_escape_mask(v.w);
+    return __popc(m0 | (m1 << 1) | (m2 << 2) | (m3 << 3));
+}
+
+// Pure-register escape byte lookup (rank in 0..14) from preloaded h.words[48..51].
+__device__ __forceinline__ uint8_t kv12s_get_escape_byte(uint4 esc_w, int rank) {
+    uint32_t w = (rank < 8)
+        ? ((rank < 4) ? esc_w.x : esc_w.y)
+        : ((rank < 12) ? esc_w.z : esc_w.w);
+    return static_cast<uint8_t>((w >> (8 * (rank & 3))) & 0xFFu);
+}
+
+// Bit-exact (0-ULP, Z3 Theorem #6) 8-BF16 decode from preloaded registers.
+// Uses wrap-free formula `base - (c - 1)` to stay exact even when base == 255 (Inf/NaN).
+__device__ __forceinline__ uint4 kv12s_decode8_from_regs(
+    uint32_t codes,
+    uint2 sm_words,
+    uint8_t base,
+    uint4 esc_w,
+    int rank
+) {
+    uint32_t out[4];
+    if (kv12s_escape_mask(codes) == 0u) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            uint32_t sm_pair = ((p < 2) ? sm_words.x : sm_words.y) >> (16 * (p & 1));
+            uint32_t pair = 0u;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint8_t c = static_cast<uint8_t>((codes >> (8 * p + 4 * j)) & 0xFu);
+                uint8_t exp = (c == 0) ? uint8_t(0) : static_cast<uint8_t>(base - (c - 1));
+                uint8_t sm = static_cast<uint8_t>((sm_pair >> (8 * j)) & 0xFFu);
+                pair |= static_cast<uint32_t>(kv12s_restore(sm, exp)) << (16 * j);
+            }
+            out[p] = pair;
+        }
+    } else {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            uint32_t sm_pair = ((p < 2) ? sm_words.x : sm_words.y) >> (16 * (p & 1));
+            uint32_t pair = 0u;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint8_t c = static_cast<uint8_t>((codes >> (8 * p + 4 * j)) & 0xFu);
+                uint8_t exp = (c == 15) ? kv12s_get_escape_byte(esc_w, rank++)
+                            : (c == 0)  ? uint8_t(0)
+                            : static_cast<uint8_t>(base - (c - 1));
+                uint8_t sm = static_cast<uint8_t>((sm_pair >> (8 * j)) & 0xFFu);
+                pair |= static_cast<uint32_t>(kv12s_restore(sm, exp)) << (16 * j);
+            }
+            out[p] = pair;
+        }
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
 }
 
 __device__ __forceinline__ uint32_t kv12s_ld_u32_stream(const uint32_t* p, uint64_t l2_pol) {
@@ -361,6 +425,8 @@ __device__ __forceinline__ void kv12s_pack4_warp(
 }
 
 // Warp-free 8-channel streaming decode (`chunk in 0..16`) returning 4 packed BF16 pairs (uint4).
+// Eliminates O(16^2) serial `codes` re-scans & per-byte escape loads via 128-bit `uint4` loads
+// of `h.words[48..51]` and at most 3 prior `uint4` codes groups (issued with ILP).
 // Uses wrap-free formula `base - (c - 1)` to stay exact even when base == 255 (Inf/NaN).
 __device__ __forceinline__ uint4 kv12s_load8_stream(
     const Kv12sHead* head_cache,
@@ -370,45 +436,205 @@ __device__ __forceinline__ uint4 kv12s_load8_stream(
     uint64_t l2_pol
 ) {
     const Kv12sHead& h = head_cache[head_idx];
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&h);
-    uint32_t w51 = kv12s_ld_u32_stream(&h.words[51], l2_pol);
+    // Single 128-bit load brings in esc[0..14] AND base (byte[207]) / 24-bit raw spill slot (w51[23:0]).
+    uint4 esc_w = ld_stream_evict_first_u4(h.words + 48, l2_pol);
+    uint32_t w51 = esc_w.w;
     uint8_t base = static_cast<uint8_t>(w51 >> 24);
     if (base == 0) {
         const Kv12sSpill& s = spill_pool[w51 & 0x00FFFFFFu];
-        uint32_t out[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int p = chunk * 4 + j;
-            out[j] = (p < 51) ? kv12s_ld_u32_stream(&h.words[p], l2_pol)
-                              : kv12s_ld_u32_stream(&s.words[p - 51], l2_pol);
+        int p0 = chunk * 4;
+        if (p0 < 48) {
+            return ld_stream_evict_first_u4(h.words + p0, l2_pol);
         }
-        return make_uint4(out[0], out[1], out[2], out[3]);
-    }
-    uint32_t codes = kv12s_ld_u32_stream(h.words + 32 + chunk, l2_pol);
-    int rank = 0;
-    if (kv12s_count_escapes(codes) != 0) {
-        for (int c = 0; c < chunk; ++c) {
-            rank += kv12s_count_escapes(kv12s_ld_u32_stream(h.words + 32 + c, l2_pol));
+        if (p0 == 48) {
+            return make_uint4(esc_w.x, esc_w.y, esc_w.z, kv12s_ld_u32_stream(&s.words[0], l2_pol));
         }
+        int sp0 = p0 - 51;
+        return make_uint4(
+            kv12s_ld_u32_stream(&s.words[sp0 + 0], l2_pol),
+            kv12s_ld_u32_stream(&s.words[sp0 + 1], l2_pol),
+            kv12s_ld_u32_stream(&s.words[sp0 + 2], l2_pol),
+            kv12s_ld_u32_stream(&s.words[sp0 + 3], l2_pol));
     }
+    int cgrp = chunk >> 2;  // 0..3 (which 16B codes uint4 contains this chunk)
+    int clane = chunk & 3;  // 0..3 (word index inside that uint4)
+    uint4 cur_c = ld_stream_evict_first_u4(h.words + 32 + (cgrp << 2), l2_pol);
+    uint32_t codes = (clane < 2) ? ((clane == 0) ? cur_c.x : cur_c.y)
+                                 : ((clane == 2) ? cur_c.z : cur_c.w);
     uint2 sm_words = ld_stream_evict_first_u2(h.words + 2 * chunk, l2_pol);
-    uint32_t out[4];
-    #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        uint32_t sm_pair = ((p < 2) ? sm_words.x : sm_words.y) >> (16 * (p & 1));
-        uint32_t pair = 0u;
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            uint8_t c = static_cast<uint8_t>((codes >> (8 * p + 4 * j)) & 0xFu);
-            uint8_t exp = (c == 15) ? kv12s_ld_u8(bytes + 192 + rank++)
-                        : (c == 0)  ? uint8_t(0)
-                        : static_cast<uint8_t>(base - (c - 1));
-            uint8_t sm = static_cast<uint8_t>((sm_pair >> (8 * j)) & 0xFFu);
-            pair |= static_cast<uint32_t>(kv12s_restore(sm, exp)) << (16 * j);
+    int rank = 0;
+    if (kv12s_escape_mask(codes) != 0u) {
+        // Earlier words already in `cur_c` (0 extra DRAM loads!).
+        if (clane > 0) rank += kv12s_count_escapes(cur_c.x);
+        if (clane > 1) rank += kv12s_count_escapes(cur_c.y);
+        if (clane > 2) rank += kv12s_count_escapes(cur_c.z);
+        // Earlier 16B codes groups: at most 3 vectorized uint4 loads with ILP.
+        if (cgrp == 1) {
+            rank += kv12s_count_escapes_u4(ld_stream_evict_first_u4(h.words + 32, l2_pol));
+        } else if (cgrp == 2) {
+            uint4 prev0 = ld_stream_evict_first_u4(h.words + 32, l2_pol);
+            uint4 prev1 = ld_stream_evict_first_u4(h.words + 36, l2_pol);
+            rank += kv12s_count_escapes_u4(prev0) + kv12s_count_escapes_u4(prev1);
+        } else if (cgrp == 3) {
+            uint4 prev0 = ld_stream_evict_first_u4(h.words + 32, l2_pol);
+            uint4 prev1 = ld_stream_evict_first_u4(h.words + 36, l2_pol);
+            uint4 prev2 = ld_stream_evict_first_u4(h.words + 40, l2_pol);
+            rank += kv12s_count_escapes_u4(prev0) + kv12s_count_escapes_u4(prev1) + kv12s_count_escapes_u4(prev2);
         }
-        out[p] = pair;
     }
-    return make_uint4(out[0], out[1], out[2], out[3]);
+    return kv12s_decode8_from_regs(codes, sm_words, base, esc_w, rank);
+}
+
+// 16-lane subwarp-cooperative streaming decode (ZERO re-loads of codes/esc, ZERO SMEM!).
+// All 16 lanes in the calling half-warp (lanes 0..15 or 16..31) must call together;
+// lane16 receives chunk `lane16` (8 BF16 elements = uint4) directly in registers.
+__device__ __forceinline__ uint4 kv12s_load8_subwarp16_stream(
+    const Kv12sHead* head_cache,
+    const Kv12sSpill* spill_pool,
+    size_t head_idx,
+    uint64_t l2_pol
+) {
+    const Kv12sHead& h = head_cache[head_idx];
+    const uint4* h4 = reinterpret_cast<const uint4*>(&h);
+    int lane16 = threadIdx.x & 15;
+    unsigned mask16 = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+
+    // Single coalesced wave: lanes 0..12 load ALL 13 x uint4 = 208 B of Kv12sHead ONCE.
+    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+    if (lane16 < 13) {
+        raw = ld_stream_evict_first_u4(h4 + lane16, l2_pol);
+    }
+
+    uint4 esc_w;
+    esc_w.x = __shfl_sync(mask16, raw.x, 12, 16);
+    esc_w.y = __shfl_sync(mask16, raw.y, 12, 16);
+    esc_w.z = __shfl_sync(mask16, raw.z, 12, 16);
+    esc_w.w = __shfl_sync(mask16, raw.w, 12, 16);
+
+    uint8_t base = static_cast<uint8_t>(esc_w.w >> 24);
+    if (base == 0) {
+        const Kv12sSpill& s = spill_pool[esc_w.w & 0x00FFFFFFu];
+        if (lane16 < 12) return raw;
+        if (lane16 == 12) {
+            return make_uint4(raw.x, raw.y, raw.z, kv12s_ld_u32_stream(&s.words[0], l2_pol));
+        }
+        int sp0 = lane16 * 4 - 51; // lane 13->1, 14->5, 15->9
+        return make_uint4(
+            kv12s_ld_u32_stream(&s.words[sp0 + 0], l2_pol),
+            kv12s_ld_u32_stream(&s.words[sp0 + 1], l2_pol),
+            kv12s_ld_u32_stream(&s.words[sp0 + 2], l2_pol),
+            kv12s_ld_u32_stream(&s.words[sp0 + 3], l2_pol));
+    }
+
+    int sm_src = lane16 >> 1;
+    uint32_t sx = __shfl_sync(mask16, raw.x, sm_src, 16);
+    uint32_t sy = __shfl_sync(mask16, raw.y, sm_src, 16);
+    uint32_t sz = __shfl_sync(mask16, raw.z, sm_src, 16);
+    uint32_t sw = __shfl_sync(mask16, raw.w, sm_src, 16);
+    uint2 sm_words = (lane16 & 1) ? make_uint2(sz, sw) : make_uint2(sx, sy);
+
+    int c_src = 8 + (lane16 >> 2);
+    uint32_t cx = __shfl_sync(mask16, raw.x, c_src, 16);
+    uint32_t cy = __shfl_sync(mask16, raw.y, c_src, 16);
+    uint32_t cz = __shfl_sync(mask16, raw.z, c_src, 16);
+    uint32_t cw = __shfl_sync(mask16, raw.w, c_src, 16);
+    int clane = lane16 & 3;
+    uint32_t codes = (clane < 2) ? ((clane == 0) ? cx : cy) : ((clane == 2) ? cz : cw);
+
+    // Exact escape rank across all 16 chunks in ONE 4-step subwarp-16 prefix sum.
+    int n_esc = kv12s_count_escapes(codes);
+    int rank = 0;
+    if (__ballot_sync(mask16, n_esc != 0) != 0u) {
+        int prefix = n_esc;
+        #pragma unroll
+        for (int delta = 1; delta < 16; delta <<= 1) {
+            int left = __shfl_up_sync(mask16, prefix, delta, 16);
+            if (lane16 >= delta) prefix += left;
+        }
+        rank = prefix - n_esc;
+    }
+    return kv12s_decode8_from_regs(codes, sm_words, base, esc_w, rank);
+}
+
+// Warp-cooperative 208 B Kv12sHead decode into caller-provided `out_smem[16]` (256 B = 128 BF16).
+// All 32 lanes of the warp must call together. Loads 13 x uint4 = 208 B ONCE using L2::evict_first,
+// computes all 16 chunk escape ranks in ONE 4-step __shfl_up_sync prefix sum (ZERO re-loads of
+// `codes`, zero per-byte escape loads), and preserves 100% 0-ULP bit-exact BF16 reconstruction
+// matching Z3 Theorem #6 (`base - (c - 1)`, byte[207] == 0 raw sentinel, 24-bit pool slot index).
+__device__ __forceinline__ void kv12s_decode_head_warp_smem(
+    const Kv12sHead* head_cache,
+    const Kv12sSpill* spill_pool,
+    size_t head_idx,
+    uint4 out_smem[16],
+    uint64_t l2_pol
+) {
+    constexpr unsigned mask = 0xFFFFFFFFu;
+    const Kv12sHead& h = head_cache[head_idx];
+    const uint4* h4 = reinterpret_cast<const uint4*>(&h);
+    int lane = threadIdx.x & 31;
+
+    // Single coalesced wave: lanes 0..12 load ALL 13 x uint4 = 208 B of Kv12sHead ONCE.
+    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+    if (lane < 13) {
+        raw = ld_stream_evict_first_u4(h4 + lane, l2_pol);
+    }
+
+    uint4 esc_w;
+    esc_w.x = __shfl_sync(mask, raw.x, 12);
+    esc_w.y = __shfl_sync(mask, raw.y, 12);
+    esc_w.z = __shfl_sync(mask, raw.z, 12);
+    esc_w.w = __shfl_sync(mask, raw.w, 12);
+
+    uint8_t base = static_cast<uint8_t>(esc_w.w >> 24);
+    if (base == 0) {
+        const Kv12sSpill& s = spill_pool[esc_w.w & 0x00FFFFFFu];
+        if (lane < 12) {
+            out_smem[lane] = raw;
+        } else if (lane == 12) {
+            out_smem[12] = make_uint4(raw.x, raw.y, raw.z, kv12s_ld_u32_stream(&s.words[0], l2_pol));
+        } else if (lane < 16) {
+            int sp0 = lane * 4 - 51; // lane 13->1, 14->5, 15->9
+            out_smem[lane] = make_uint4(
+                kv12s_ld_u32_stream(&s.words[sp0 + 0], l2_pol),
+                kv12s_ld_u32_stream(&s.words[sp0 + 1], l2_pol),
+                kv12s_ld_u32_stream(&s.words[sp0 + 2], l2_pol),
+                kv12s_ld_u32_stream(&s.words[sp0 + 3], l2_pol));
+        }
+        return;
+    }
+
+    // Gather sm_words (lanes 0..7) and codes (lanes 8..11) from registers (ZERO re-loads!).
+    int sm_src = (lane < 16) ? (lane >> 1) : 0;
+    uint32_t sx = __shfl_sync(mask, raw.x, sm_src);
+    uint32_t sy = __shfl_sync(mask, raw.y, sm_src);
+    uint32_t sz = __shfl_sync(mask, raw.z, sm_src);
+    uint32_t sw = __shfl_sync(mask, raw.w, sm_src);
+    uint2 sm_words = (lane & 1) ? make_uint2(sz, sw) : make_uint2(sx, sy);
+
+    int c_src = (lane < 16) ? (8 + (lane >> 2)) : 8;
+    uint32_t cx = __shfl_sync(mask, raw.x, c_src);
+    uint32_t cy = __shfl_sync(mask, raw.y, c_src);
+    uint32_t cz = __shfl_sync(mask, raw.z, c_src);
+    uint32_t cw = __shfl_sync(mask, raw.w, c_src);
+    int clane = lane & 3;
+    uint32_t codes = (clane < 2) ? ((clane == 0) ? cx : cy) : ((clane == 2) ? cz : cw);
+
+    // Exact escape rank for all 16 chunks in ONE 4-step __shfl_up_sync prefix sum.
+    int n_esc = (lane < 16) ? kv12s_count_escapes(codes) : 0;
+    int rank = 0;
+    if (__any_sync(mask, n_esc != 0)) {
+        int prefix = n_esc;
+        #pragma unroll
+        for (int delta = 1; delta < 16; delta <<= 1) {
+            int left = __shfl_up_sync(mask, prefix, delta);
+            if (lane >= delta) prefix += left;
+        }
+        rank = prefix - n_esc;
+    }
+
+    if (lane < 16) {
+        out_smem[lane] = kv12s_decode8_from_regs(codes, sm_words, base, esc_w, rank);
+    }
 }
 
 } // namespace inkling

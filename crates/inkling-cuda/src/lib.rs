@@ -280,6 +280,11 @@ extern "C" {
         out_draft8_host: *mut i32,
         out_mean_margin_host: *mut f32,
     ) -> i32;
+    fn inkling_runtime_dflash_last_draft_confidences(
+        handle: *mut c_void,
+        out_probs: *mut f32,
+        max_n: i32,
+    ) -> i32;
     fn inkling_runtime_prefill_chunk(
         handle: *mut c_void,
         tokens_host: *const i32,
@@ -554,9 +559,9 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let m = tokens.len();
-            assert!((1..=8).contains(&m));
+            assert!((1..=16).contains(&m));
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            let mut arg_i32 = [0i32; 8];
+            let mut arg_i32 = [0i32; 16];
             let arg_ptr = if compute_logits && out_argmax.is_some() {
                 arg_i32.as_mut_ptr()
             } else {
@@ -590,7 +595,7 @@ impl GpuRuntime {
         }
     }
 
-    /// R13-B/R14: Fast cuBLAS Tensor Core chunked prefill for `1..=512` tokens (keeps decode CUDA graphs untouched).
+    /// R13-B/R15: Fast cuBLAS Tensor Core chunked prefill for `1..=1024` tokens (keeps decode CUDA graphs untouched).
     pub fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -601,7 +606,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=512).contains(&count));
+            assert!((1..=1024).contains(&count));
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
             let rc = unsafe {
                 inkling_runtime_prefill_chunk(
@@ -678,6 +683,31 @@ impl GpuRuntime {
         {
             let _ = (anchor_tok, anchor_pos, last_f_rnn_idx);
             Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// Copy per-position Top-16 softmax draft probabilities from the last v5 draft step (zero sync).
+    /// Returns `Some([f32; 7])` when 7 confidences are available, or `None` on v3 / CPU stubs.
+    pub fn dflash_last_draft_confidences(&self) -> Option<[f32; 7]> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let mut probs = [0.0f32; 7];
+            let n = unsafe {
+                inkling_runtime_dflash_last_draft_confidences(
+                    self.handle,
+                    probs.as_mut_ptr(),
+                    probs.len() as i32,
+                )
+            };
+            if n == 7 {
+                Some(probs)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            None
         }
     }
 }

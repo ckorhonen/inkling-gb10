@@ -17,19 +17,53 @@ use tokenizers::Tokenizer;
 pub const DEFAULT_DFLASH2_V5_DIR: &str =
     "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/drafter";
 
-/// Fast O(1) hash-indexed 12 -> 8 -> 4-gram rolling suffix matcher (SAM).
+/// Maximum speculative verify width supported by the CUDA runtime (`inkling_runtime.cu` `MAX_BM`).
+pub const MAX_VERIFY_M: usize = 16;
+
+/// Maximum verbatim suffix-match (SAM-16) verify width (1 anchor + 15 continuation tokens).
+/// Safe under the SWA-2048 physical ring (Z3 Theorem #2 allows up to M=1024).
+pub const MAX_SAM_VERIFY_M: usize = 16;
+
+/// Calibrated GB10 verify latency curve parameters (`v(M) = fixed_ms + exp_ms * 8 * M^0.72`).
+/// Fitted to R14/R15 GB10 timings: M=1: 26ms, M=2: 33ms, M=3: 37ms, M=4: 41ms, M=5: 44ms, M=6: 47ms, M=8: 53ms.
+pub const GB10_VERIFY_FIXED_MS: f64 = 19.77;
+pub const GB10_VERIFY_EXP_MS: f64 = 0.946;
+/// Calibrated R15A CUDA-Graphed 5-layer `dflash2-v5-fp8` draft latency (ms).
+pub const GB10_DRAFT_MS: f64 = 2.5;
+/// Expected per-token continuation acceptance probability for verbatim SAM hits.
+pub const SAM_CONTINUE_PROB: f64 = 0.94;
+
+/// Allowed CUDA-Graph verify widths (sorted ascending).
+const GRAPH_VERIFY_WIDTHS: [usize; 9] = [1, 2, 3, 4, 5, 6, 8, 12, 16];
+
+/// Predicted GB10 target verify latency in milliseconds for verify width `m`.
+#[inline]
+pub fn gb10_verify_latency_ms(m: usize) -> f64 {
+    GB10_VERIFY_FIXED_MS + GB10_VERIFY_EXP_MS * 8.0 * (m.max(1) as f64).powf(0.72)
+}
+
+/// Fast O(1) hash-indexed 12 -> 8 -> 4-gram rolling suffix matcher (SAM-16).
 /// Replaces the O(N) backwards scan so speculative suffix matching is zero-latency even at 1M context.
 #[derive(Debug, Default)]
 pub struct RollingSuffixMatcher {
-    gram12: HashMap<u64, usize>,
-    gram8: HashMap<u64, usize>,
-    gram4: HashMap<u64, usize>,
+    /// Stores `(previous_end, latest_end)` exclusive indices per hash so a self-indexed tail
+    /// never masks the immediately preceding verbatim match.
+    gram12: HashMap<u64, (usize, usize)>,
+    gram8: HashMap<u64, (usize, usize)>,
+    gram4: HashMap<u64, (usize, usize)>,
     indexed_len: usize,
 }
 
 impl RollingSuffixMatcher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Maximum SAM verify width currently enabled by the target runtime (`MAX_VERIFY_M`).
+    /// Returns `8` today; automatically becomes `16` once `MAX_VERIFY_M` is flipped to `16`.
+    #[inline]
+    pub const fn max_sam_verify_m() -> usize {
+        MAX_VERIFY_M
     }
 
     #[inline]
@@ -45,8 +79,20 @@ impl RollingSuffixMatcher {
         h
     }
 
+    #[inline]
+    fn push_occ(map: &mut HashMap<u64, (usize, usize)>, h: u64, end: usize) {
+        map.entry(h)
+            .and_modify(|slot| {
+                if slot.1 != end {
+                    slot.0 = slot.1;
+                    slot.1 = end;
+                }
+            })
+            .or_insert((0, end));
+    }
+
     /// Incrementally index newly finalized tokens in `history` up to `history.len()`.
-    /// We store `end` indices strictly earlier than the current tail on lookup so we never self-match.
+    /// We store `(prev_end, latest_end)` exclusive indices so self-matches are strictly excluded.
     pub fn sync_history(&mut self, history: &[u32]) {
         let target = history.len();
         if target <= self.indexed_len {
@@ -59,29 +105,37 @@ impl RollingSuffixMatcher {
             let end = self.indexed_len + 1; // exclusive end
             if end >= 4 {
                 let h4 = Self::hash_slice(&history[end - 4..end]);
-                self.gram4.insert(h4, end);
+                Self::push_occ(&mut self.gram4, h4, end);
             }
             if end >= 8 {
                 let h8 = Self::hash_slice(&history[end - 8..end]);
-                self.gram8.insert(h8, end);
+                Self::push_occ(&mut self.gram8, h8, end);
             }
             if end >= 12 {
                 let h12 = Self::hash_slice(&history[end - 12..end]);
-                self.gram12.insert(h12, end);
+                Self::push_occ(&mut self.gram12, h12, end);
             }
             self.indexed_len = end;
         }
     }
 
     /// Query 12 -> 8 -> 4-gram suffix match against `history` (excluding self at `history.len()`).
-    /// Returns `[anchor_tok, d1..d7]` if a collision-verified match with >= 7 continuation tokens exists.
-    pub fn match_draft(&self, history: &[u32], anchor_tok: u32) -> Option<[u32; 8]> {
+    /// Returns `(draft_buf, valid_m)` with up to `max_m.clamp(1, 16) - 1` verbatim continuation tokens
+    /// (requires at least 7 continuation tokens strictly before `history.len()`).
+    pub fn match_draft_16(
+        &self,
+        history: &[u32],
+        anchor_tok: u32,
+        max_m: usize,
+    ) -> Option<([u32; MAX_SAM_VERIFY_M], usize)> {
         let hlen = history.len();
-        if hlen < 12 {
+        let cap_m = max_m.clamp(1, MAX_SAM_VERIFY_M);
+        if hlen < 11 || cap_m < 2 {
             return None;
         }
+        let max_cont = cap_m - 1;
         // Search orders 12 -> 8 -> 4 (longest context match first for highest acceptance rate).
-        let tables: [(usize, &HashMap<u64, usize>); 3] = [
+        let tables: [(usize, &HashMap<u64, (usize, usize)>); 3] = [
             (12, &self.gram12),
             (8, &self.gram8),
             (4, &self.gram4),
@@ -92,22 +146,35 @@ impl RollingSuffixMatcher {
             }
             let pat = &history[hlen - order..hlen];
             let h = Self::hash_slice(pat);
-            if let Some(&cand_end) = map.get(&h) {
-                // Must be strictly earlier and have at least 7 continuation tokens.
-                if cand_end >= order
-                    && cand_end < hlen
-                    && cand_end + 7 <= hlen
-                    && &history[cand_end - order..cand_end] == pat
-                {
-                    let mut draft = [anchor_tok; 8];
-                    for k in 1..8 {
-                        draft[k] = history[cand_end + (k - 1)];
+            if let Some(&(prev_end, latest_end)) = map.get(&h) {
+                for cand_end in [latest_end, prev_end] {
+                    // Must be strictly earlier (never self-match) and have >= 7 continuation tokens.
+                    if cand_end >= order
+                        && cand_end < hlen
+                        && cand_end + 7 <= hlen
+                        && &history[cand_end - order..cand_end] == pat
+                    {
+                        let cont = (hlen - cand_end).min(max_cont);
+                        let mut draft = [anchor_tok; MAX_SAM_VERIFY_M];
+                        for k in 0..cont {
+                            draft[k + 1] = history[cand_end + k];
+                        }
+                        return Some((draft, 1 + cont));
                     }
-                    return Some(draft);
                 }
             }
         }
         None
+    }
+
+    /// Query 12 -> 8 -> 4-gram suffix match against `history` (excluding self at `history.len()`).
+    /// Returns `[anchor_tok, d1..d7]` if a collision-verified match with >= 7 continuation tokens exists.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn match_draft(&self, history: &[u32], anchor_tok: u32) -> Option<[u32; 8]> {
+        let (draft16, _) = self.match_draft_16(history, anchor_tok, 8)?;
+        let mut draft8 = [anchor_tok; 8];
+        draft8.copy_from_slice(&draft16[..8]);
+        Some(draft8)
     }
 
     /// Insert all tokens in `history[..history.len().saturating_sub(1)]` before querying `history` tail.
@@ -119,40 +186,130 @@ impl RollingSuffixMatcher {
     }
 }
 
-/// Choose adaptive verify-width `M in {1, 2, 3, 4, 5, 6, 8}` from acceptance EMA and drafter margin.
-/// Preserves 100% bitwise exact greedy parity while cutting unique MoE experts 30-55% on Prose/JSON/LoRA.
+/// Expected accepted tokens (including guaranteed anchor token at index 0) for verify width `m`
+/// under a geometric acceptance rate `p`.
+#[inline]
+fn expected_accept_geometric(p: f64, m: usize) -> f64 {
+    if p >= 0.999_999 {
+        return m as f64;
+    }
+    if p <= 0.0 {
+        return 1.0;
+    }
+    (1.0 - p.powi(m as i32)) / (1.0 - p)
+}
+
+/// Expected accepted tokens (including guaranteed anchor token) using SpecDec++ per-position
+/// draft probabilities `probs` (cumulative product survival `prod_{i=0..k-1} probs[i]`).
+#[inline]
+fn expected_accept_from_probs(probs: &[f32], m: usize) -> f64 {
+    let mut expected = 1.0f64;
+    let mut cum_prob = 1.0f64;
+    let limit = m.saturating_sub(1);
+    for k in 0..limit {
+        let p = probs.get(k).copied().unwrap_or(0.0) as f64;
+        let p = p.clamp(0.0, 1.0);
+        cum_prob *= p;
+        expected += cum_prob;
+    }
+    expected
+}
+
+/// SpecDec++ (`arXiv:2502.14862`) cost-calibrated adaptive verify-width controller.
+///
+/// Maximizes expected throughput `E[accepted(M)] / (draft_ms + v(M))` over the cached CUDA-Graph
+/// width set `{1, 2, 3, 4, 5, 6, 8, 12, 16}` using the calibrated GB10 verify curve:
+/// `v(M) = 19.77 + 0.946 * 8 * M^0.72` ms.
+///
+/// When `pos_probs` is `Some(probs)`, evaluates exact cumulative survival `prod_{i=1..k} p_i`
+/// (equivalent to stopping extension once marginal verify cost exceeds marginal token gain).
+/// Preserves 100% bitwise exact greedy parity.
+pub fn select_adaptive_verify_width_specdec(
+    accepted_ema: f64,
+    used_sam: bool,
+    mean_margin: f32,
+    pos_probs: Option<&[f32]>,
+    remaining_tokens: usize,
+) -> usize {
+    let cap_max = if used_sam { MAX_SAM_VERIFY_M } else { 8 };
+    let cap = remaining_tokens.clamp(1, cap_max);
+
+    if used_sam {
+        // SAM lookup is O(1) (~us) so draft_ms = 0.0 and verbatim continuation rate is high.
+        let mut best_m = 1usize;
+        let mut best_tps = -1.0f64;
+        for &m in &GRAPH_VERIFY_WIDTHS {
+            if m > cap {
+                break;
+            }
+            let tps = expected_accept_geometric(SAM_CONTINUE_PROB, m) / gb10_verify_latency_ms(m);
+            if tps > best_tps {
+                best_tps = tps;
+                best_m = m;
+            }
+        }
+        return best_m;
+    }
+
+    let draft_ms = GB10_DRAFT_MS;
+    if let Some(probs) = pos_probs.filter(|p| !p.is_empty()) {
+        // SpecDec++ exact per-position survival policy (early-stops on confidence cliffs,
+        // extends on confident spans).
+        let mut best_m = 1usize;
+        let mut best_tps = -1.0f64;
+        for &m in &GRAPH_VERIFY_WIDTHS {
+            if m > cap {
+                break;
+            }
+            let exp_acc = expected_accept_from_probs(probs, m);
+            let tps = exp_acc / (draft_ms + gb10_verify_latency_ms(m));
+            if tps > best_tps {
+                best_tps = tps;
+                best_m = m;
+            }
+        }
+        return best_m;
+    }
+
+    // Geometric EMA + margin fallback when per-position probabilities are not yet provided.
+    let margin_boost = if mean_margin >= 4.0 {
+        0.75
+    } else if mean_margin >= 2.5 {
+        0.35
+    } else {
+        0.0
+    };
+    let eff = (accepted_ema + margin_boost).max(1.0);
+    let p_ema = (1.0 - 1.0 / eff).clamp(0.0, 0.985);
+    let min_m = if cap >= 3 { 3 } else { 1 };
+    let mut best_m = min_m.min(cap);
+    let mut best_tps = -1.0f64;
+    for &m in &GRAPH_VERIFY_WIDTHS {
+        if m > cap {
+            break;
+        }
+        if m < min_m {
+            continue;
+        }
+        let tps = expected_accept_geometric(p_ema, m) / (draft_ms + gb10_verify_latency_ms(m));
+        if tps > best_tps {
+            best_tps = tps;
+            best_m = m;
+        }
+    }
+    best_m
+}
+
+/// Choose adaptive verify-width `M in {1, 2, 3, 4, 5, 6, 8, 12, 16}` from acceptance EMA and drafter margin.
+/// Backwards-compatible wrapper over [`select_adaptive_verify_width_specdec`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn select_adaptive_verify_width(
     accepted_ema: f64,
     used_sam: bool,
     mean_margin: f32,
     remaining_tokens: usize,
 ) -> usize {
-    let raw = if used_sam {
-        8
-    } else {
-        let margin_boost = if mean_margin >= 4.0 {
-            0.75
-        } else if mean_margin >= 2.5 {
-            0.35
-        } else {
-            0.0
-        };
-        let eff = accepted_ema + margin_boost;
-        if eff >= 5.0 {
-            8
-        } else if eff >= 3.8 {
-            6
-        } else if eff >= 2.8 {
-            5
-        } else if eff >= 2.0 {
-            4
-        } else {
-            3
-        }
-    };
-    let clamped = raw.min(remaining_tokens.max(1));
-    // Restrict to the cached CUDA Graph width set {1, 2, 3, 4, 5, 6, 8}.
-    if clamped == 7 { 6 } else { clamped }
+    select_adaptive_verify_width_specdec(accepted_ema, used_sam, mean_margin, None, remaining_tokens)
 }
 
 fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<Vec<i32>> {
@@ -734,7 +891,7 @@ impl InklingEngineRuntime {
         let n = prompt_tokens.len();
         let mut pos = 0usize;
         while n - pos >= 64 {
-            let chunk = (n - pos - 1).min(512);
+            let chunk = (n - pos - 1).min(1024);
             self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, false)?;
             pos += chunk;
         }
@@ -799,7 +956,7 @@ impl InklingEngineRuntime {
         let n = prompt_tokens.len();
         let mut pos = 0usize;
         while n - pos >= 64 {
-            let chunk = (n - pos - 1).min(512);
+            let chunk = (n - pos - 1).min(1024);
             self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, true)?;
             pos += chunk;
         }
@@ -845,35 +1002,50 @@ impl InklingEngineRuntime {
         let mut total_verify_ms = 0.0f64;
         let mut accepted_ema = 5.0f64; // optimistic warm start (M=8)
 
+        let sam_cap_m = RollingSuffixMatcher::max_sam_verify_m();
         let t_dec = Instant::now();
         while out.len() < max_new_tokens && anchor_tok != eos {
-            // 2. Propose 7 candidate tokens: O(1) hash-indexed 12->8->4-gram SAM first, else DFlash2!
+            // 2. Propose candidate tokens: O(1) hash-indexed 12->8->4-gram SAM-16 first, else DFlash2!
             let td = Instant::now();
-            let mut draft_block = [anchor_tok; 8];
+            let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
+            let mut sam_len = 0usize;
             let mut used_sam = false;
             let mut mean_margin = 0.0f32;
             if enable_sam {
                 sam.sync_before_query(&history);
-                if let Some(sam_draft) = sam.match_draft(&history, anchor_tok) {
+                if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
                     draft_block = sam_draft;
+                    sam_len = len;
                     used_sam = true;
                     sam_hits += 1;
                 }
             }
             if !used_sam {
                 let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
-                draft_block = toks;
+                draft_block[..8].copy_from_slice(&toks);
                 mean_margin = margin;
             }
             total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
 
-            // Adaptive verify-width M in {1, 2, 3, 4, 5, 6, 8} (cuts unique MoE experts on Prose/JSON/LoRA!)
+            // SpecDec++ cost-calibrated adaptive verify-width M in {1,2,3,4,5,6,8,12,16}.
+            let pos_probs = if !used_sam {
+                self.gpu.dflash_last_draft_confidences()
+            } else {
+                None
+            };
+            let max_step_m = if used_sam { sam_cap_m.min(sam_len) } else { 8 };
             let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
-            let verify_m = select_adaptive_verify_width(accepted_ema, used_sam, mean_margin, remaining.min(8));
+            let verify_m = select_adaptive_verify_width_specdec(
+                accepted_ema,
+                used_sam,
+                mean_margin,
+                pos_probs.as_ref().map(|p| p.as_slice()),
+                remaining.min(max_step_m),
+            );
 
             // 3. Run ONE CUDA-Graph-captured M-token target verification step (with exact SConv4 history!)
             let tv = Instant::now();
-            let mut target_preds = [0u32; 8];
+            let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
             self.gpu.forward_batch(
                 &draft_block[..verify_m],
                 pos,
@@ -951,7 +1123,10 @@ impl InklingEngineRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_adaptive_verify_width, RollingSuffixMatcher};
+    use super::{
+        gb10_verify_latency_ms, select_adaptive_verify_width, select_adaptive_verify_width_specdec,
+        RollingSuffixMatcher, MAX_VERIFY_M,
+    };
 
     #[test]
     fn sam_prefers_longest_12_over_8_over_4_gram() {
@@ -981,14 +1156,129 @@ mod tests {
     }
 
     #[test]
+    fn sam16_returns_up_to_15_verbatim_tokens_and_falls_back_cleanly() {
+        let mut sam = RollingSuffixMatcher::new();
+        // Default runtime gate is 8 until integrator flips MAX_VERIFY_M to 16.
+        assert_eq!(RollingSuffixMatcher::max_sam_verify_m(), MAX_VERIFY_M);
+
+        // 1. 12-gram match with 15+ verbatim continuation tokens -> returns M=16 (anchor + 15).
+        let mut history: Vec<u32> = Vec::new();
+        history.extend_from_slice(&[20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+        let cont15: Vec<u32> = (700..715).collect();
+        history.extend_from_slice(&cont15);
+        history.extend_from_slice(&[20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+        sam.sync_before_query(&history);
+
+        let (d16, m16) = sam.match_draft_16(&history, 31, 16).expect("expected SAM-16 12-gram match");
+        assert_eq!(m16, 16);
+        assert_eq!(d16[0], 31);
+        assert_eq!(&d16[1..16], &cont15[..]);
+
+        // Gated max_m=8 caps cleanly to 8.
+        let (d8, m8) = sam.match_draft_16(&history, 31, 8).expect("expected gated M=8 match");
+        assert_eq!(m8, 8);
+        assert_eq!(&d8[1..8], &cont15[..7]);
+
+        // 2. Even if sync_history(&history) indexed the full tail, self-match is strictly forbidden.
+        sam.sync_history(&history);
+        let (d_noself, m_noself) = sam.match_draft_16(&history, 31, 16).expect("expected non-self match");
+        assert_eq!(m_noself, 16);
+        assert_eq!(&d_noself[1..16], &cont15[..]);
+
+        // 3. Unique 12-gram with NO earlier occurrence must return None (never self-match).
+        let mut unique_sam = RollingSuffixMatcher::new();
+        let uniq: Vec<u32> = (1000..1024).collect();
+        unique_sam.sync_history(&uniq);
+        assert!(unique_sam.match_draft_16(&uniq, 1023, 16).is_none());
+
+        // 4. 8-gram fallback: query repeats [101..108] after 10 distinct tokens -> full 15 verbatim tokens
+        //    (10 distinct tokens + first 5 tokens of the repeated phrase, strictly < hlen).
+        let mut sam8 = RollingSuffixMatcher::new();
+        let mut h8 = vec![101, 102, 103, 104, 105, 106, 107, 108];
+        let cont10: Vec<u32> = (500..510).collect();
+        h8.extend_from_slice(&cont10);
+        h8.extend_from_slice(&[101, 102, 103, 104, 105, 106, 107, 108]);
+        sam8.sync_before_query(&h8);
+        let (d16_8, m16_8) = sam8.match_draft_16(&h8, 108, 16).expect("expected 8-gram match");
+        assert_eq!(m16_8, 16);
+        assert_eq!(d16_8[0], 108);
+        assert_eq!(&d16_8[1..11], &cont10[..]);
+        assert_eq!(&d16_8[11..16], &[101, 102, 103, 104, 105]);
+
+        // 4b. Partial continuation (< 15 tokens strictly before hlen): returns exact available length (11).
+        let mut sam_part = RollingSuffixMatcher::new();
+        let mut hp = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        hp.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // cand_end = 8, hlen = 18 -> 10 cont tokens
+        sam_part.sync_before_query(&hp);
+        let (d11, m11) = sam_part.match_draft_16(&hp, 8, 16).expect("expected partial 8-gram match");
+        assert_eq!(m11, 11);
+        assert_eq!(d11[0], 8);
+        assert_eq!(&d11[1..11], &hp[8..18]);
+
+        // 5. 4-gram fallback with 15 continuation tokens -> returns M=16.
+        let mut sam4 = RollingSuffixMatcher::new();
+        let mut h4 = vec![50, 51, 52, 53];
+        let cont_f: Vec<u32> = (900..915).collect();
+        h4.extend_from_slice(&cont_f);
+        h4.extend_from_slice(&[99, 98, 97, 96, 50, 51, 52, 53]);
+        sam4.sync_before_query(&h4);
+        let (df, mf) = sam4.match_draft_16(&h4, 53, 16).expect("expected 4-gram fallback match");
+        assert_eq!(mf, 16);
+        assert_eq!(df[0], 53);
+        assert_eq!(&df[1..16], &cont_f[..]);
+    }
+
+    #[test]
     fn adaptive_verify_width_maps_to_allowed_graph_set() {
+        // Verify GB10 latency curve matches R14/R15 timings within +-1.5 ms.
+        for &(m, expected_ms) in &[(1, 26.0), (2, 33.0), (3, 37.0), (4, 41.0), (5, 44.0), (6, 47.0), (8, 53.0)] {
+            let err = (gb10_verify_latency_ms(m) - expected_ms).abs();
+            assert!(err < 1.5, "M={m}: pred={} expected={expected_ms} err={err}", gb10_verify_latency_ms(m));
+        }
+
+        // Low-confidence Prose -> M=3..4
+        assert!((3..=4).contains(&select_adaptive_verify_width(1.5, false, 0.5, 8)));
+        assert!((3..=4).contains(&select_adaptive_verify_width(2.2, false, 1.0, 8)));
+
+        // JSON -> M=4..5
+        assert!((4..=5).contains(&select_adaptive_verify_width(2.8, false, 1.5, 8)));
+        assert!((4..=5).contains(&select_adaptive_verify_width(3.5, false, 2.0, 8)));
+
+        // Math/Code -> M=6..8
+        assert!((6..=8).contains(&select_adaptive_verify_width(4.2, false, 3.0, 8)));
+        assert_eq!(select_adaptive_verify_width(5.2, false, 4.0, 8), 8);
+
+        // High-length SAM hits -> M=8 / 12 / 16 depending on remaining continuation
         assert_eq!(select_adaptive_verify_width(1.5, true, 0.0, 8), 8);
-        assert_eq!(select_adaptive_verify_width(5.2, false, 0.0, 8), 8);
-        assert_eq!(select_adaptive_verify_width(4.0, false, 0.0, 8), 6);
-        assert_eq!(select_adaptive_verify_width(3.0, false, 0.0, 8), 5);
-        assert_eq!(select_adaptive_verify_width(2.2, false, 0.0, 8), 4);
-        assert_eq!(select_adaptive_verify_width(1.5, false, 0.0, 8), 3);
+        assert_eq!(select_adaptive_verify_width(1.5, true, 0.0, 12), 12);
+        assert_eq!(select_adaptive_verify_width(1.5, true, 0.0, 16), 16);
+
+        // Remaining-token clamping snaps to cached CUDA-Graph width set (skipping 7)
         assert_eq!(select_adaptive_verify_width(6.0, false, 0.0, 7), 6);
         assert_eq!(select_adaptive_verify_width(6.0, false, 0.0, 2), 2);
+        assert_eq!(select_adaptive_verify_width(6.0, true, 0.0, 15), 12);
+    }
+
+    #[test]
+    fn specdec_pp_per_position_probs_early_stops_on_cliff_and_extends_on_confident_span() {
+        // High confidence for 3 draft tokens, cliff drop at position 4 -> stops at M=4 even if EMA=5.5!
+        let cliff_probs = [0.95f32, 0.92, 0.90, 0.25, 0.15, 0.10, 0.05];
+        assert_eq!(
+            select_adaptive_verify_width_specdec(5.5, false, 4.0, Some(&cliff_probs), 8),
+            4
+        );
+
+        // Uniformly high confidence across all 7 draft positions -> extends to M=8 even if EMA=2.0!
+        let high_probs = [0.98f32, 0.96, 0.95, 0.94, 0.92, 0.91, 0.90];
+        assert_eq!(
+            select_adaptive_verify_width_specdec(2.0, false, 1.0, Some(&high_probs), 8),
+            8
+        );
+
+        // Immediate collapse at position 1 -> falls back to M=1 or M=2!
+        let collapse_probs = [0.05f32, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05];
+        assert!(
+            select_adaptive_verify_width_specdec(5.0, false, 3.0, Some(&collapse_probs), 8) <= 2
+        );
     }
 }

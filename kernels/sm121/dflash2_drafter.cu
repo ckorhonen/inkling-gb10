@@ -12,6 +12,7 @@
 #include "inkling_sm121.h"
 #include "inkling_l2.cuh"
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
@@ -544,6 +545,31 @@ constexpr int D5_CODEBOOK_VOCAB = 201024;
 constexpr int D5_MAX_ATTN_SPLITS = 16;
 constexpr int D5_TOPK_CHUNKS = 128;
 constexpr int D5_DRAFT_POS = 7;      // block positions 1..7
+constexpr int D5_PREFILL_CHUNK = 1024; // R15A batched cublasGemmEx chunk for dflash_inject_context
+constexpr int D5_GRAPH_BUCKETS = 4;    // (g_splits, s_splits): (4,2), (4,4), (8,4), (16,4)
+
+// Dynamic per-step parameters read from device memory inside captured draft CUDA Graphs.
+struct D5DraftDynState {
+    int32_t anchor_tok;
+    int32_t anchor_pos; // also ctx_len
+};
+
+// Packed single-D2H output struct (92 bytes): zero extra cudaStreamSynchronize!
+struct D5DraftOutput {
+    int32_t tokens[D_BLOCK];         // [8]: [anchor_tok, d1..d7]
+    float mean_margin;               // mean (top1 - top2) margin across draft positions
+    float pos_probs[D5_DRAFT_POS];   // [7]: Top-16 softmax prob of chosen token per position
+    float pos_margins[D5_DRAFT_POS]; // [7]: (top1 - top2) margin per position
+};
+
+struct D5GraphEntry {
+    bool valid;
+    cudaGraphExec_t exec;
+    const __nv_bfloat16* target_embed;
+    const __nv_bfloat16* target_embed_norm;
+    int g_splits;
+    int s_splits;
+};
 
 struct DFlashFp8Linear {
     uint8_t* w_fp8;   // [N, K]
@@ -642,6 +668,23 @@ struct DFlashDrafterGpu {
     int32_t* v5_topk_ids;        // [7, 16]
     __nv_bfloat16* v5_h_proj;    // [7, 256]
     float* v5_mean_margin;       // [1]
+    // --- R15A: cuBLAS batched inject_context + Draft CUDA Graphs + Per-Position Confidence ---
+    cublasHandle_t cublas;
+    bool pf_scratch_ready;
+    __nv_bfloat16* pf_cat9216;   // [D5_PREFILL_CHUNK, 9216]
+    __nv_bfloat16* pf_ctx_hid;   // [D5_PREFILL_CHUNK, 2304]
+    __nv_bfloat16* pf_norm;      // [D5_PREFILL_CHUNK, 2304]
+    __nv_bfloat16* pf_k;         // [D5_PREFILL_CHUNK, 1024]
+    __nv_bfloat16* pf_v;         // [D5_PREFILL_CHUNK, 1024]
+    __nv_bfloat16* pf_w_bf16;    // [1024, 2304] staging for FP8->BF16 K/V dequant
+    D5DraftDynState* d_v5_state;
+    D5DraftDynState* h_v5_state; // pinned host
+    D5DraftOutput* d_v5_out;
+    D5DraftOutput* h_v5_out;     // pinned host
+    D5GraphEntry v5_graphs[D5_GRAPH_BUCKETS];
+    float last_pos_probs[D5_DRAFT_POS];
+    float last_pos_margins[D5_DRAFT_POS];
+    bool last_conf_valid;
 };
 
 static void* df_alloc_copy(const void* src, size_t nbytes, cudaStream_t stream) {
@@ -862,8 +905,75 @@ __global__ void d5_dyn_conv_bf16_kernel(
     out[(size_t)i * D + d] = __float2bfloat16(acc);
 }
 
+// Dequantize per-row-scaled FP8 E4M3 [N, K] -> BF16 [N, K] once per prefill chunk for cublasGemmEx.
+__global__ void d5_dequant_fp8_to_bf16_kernel(
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scale,
+    __nv_bfloat16* __restrict__ w_bf16,
+    int N, int K
+) {
+    int r = blockIdx.x;
+    if (r >= N) return;
+    float sc = __ldg(row_scale + r);
+    const uint8_t* src = w_fp8 + (size_t)r * K;
+    __nv_bfloat16* dst = w_bf16 + (size_t)r * K;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        dst[i] = __float2bfloat16(d_decode_fp8(src[i]) * sc);
+    }
+}
+
+static inline void d5_cublas_gemm_bf16(
+    cublasHandle_t cublas,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int M, int N, int K
+) {
+    float alpha = 1.0f, beta = 0.0f;
+    cublasGemmEx(
+        cublas,
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        w, CUDA_R_16BF, K,
+        x, CUDA_R_16BF, K,
+        &beta,
+        y, CUDA_R_16BF, N,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
+    );
+}
+
+static bool d5_ensure_prefill_scratch(DFlashDrafterGpu* df) {
+    if (df->pf_scratch_ready) return true;
+    if (!df->cublas) {
+        if (cublasCreate(&df->cublas) != CUBLAS_STATUS_SUCCESS) {
+            df->cublas = nullptr;
+            return false;
+        }
+    }
+    cudaError_t err = cudaSuccess;
+    if (!df->pf_cat9216) err = cudaMalloc(&df->pf_cat9216, (size_t)D5_PREFILL_CHUNK * 9216 * sizeof(__nv_bfloat16));
+    if (err == cudaSuccess && !df->pf_ctx_hid) err = cudaMalloc(&df->pf_ctx_hid, (size_t)D5_PREFILL_CHUNK * D5_HIDDEN * sizeof(__nv_bfloat16));
+    if (err == cudaSuccess && !df->pf_norm) err = cudaMalloc(&df->pf_norm, (size_t)D5_PREFILL_CHUNK * D5_HIDDEN * sizeof(__nv_bfloat16));
+    if (err == cudaSuccess && !df->pf_k) err = cudaMalloc(&df->pf_k, (size_t)D5_PREFILL_CHUNK * D5_KV_DIM * sizeof(__nv_bfloat16));
+    if (err == cudaSuccess && !df->pf_v) err = cudaMalloc(&df->pf_v, (size_t)D5_PREFILL_CHUNK * D5_KV_DIM * sizeof(__nv_bfloat16));
+    if (err == cudaSuccess && !df->pf_w_bf16) err = cudaMalloc(&df->pf_w_bf16, (size_t)D5_KV_DIM * D5_HIDDEN * sizeof(__nv_bfloat16));
+    if (err != cudaSuccess) {
+        if (df->pf_cat9216) { cudaFree(df->pf_cat9216); df->pf_cat9216 = nullptr; }
+        if (df->pf_ctx_hid) { cudaFree(df->pf_ctx_hid); df->pf_ctx_hid = nullptr; }
+        if (df->pf_norm)    { cudaFree(df->pf_norm);    df->pf_norm = nullptr; }
+        if (df->pf_k)       { cudaFree(df->pf_k);       df->pf_k = nullptr; }
+        if (df->pf_v)       { cudaFree(df->pf_v);       df->pf_v = nullptr; }
+        if (df->pf_w_bf16)  { cudaFree(df->pf_w_bf16);  df->pf_w_bf16 = nullptr; }
+        cudaGetLastError();
+        return false;
+    }
+    df->pf_scratch_ready = true;
+    return true;
+}
+
 // Per-head RMSNorm + NeoX RoPE with configurable rope_theta (1e6 global / 1e4 sliding)
-__global__ void d5_head_rmsnorm_rope_kernel(
+__device__ __forceinline__ void d5_head_rmsnorm_rope_body(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ norm,
     int pos_base,
@@ -890,6 +1000,24 @@ __global__ void d5_head_rmsnorm_rope_kernel(
     row[tid + 64] = __float2bfloat16(v1 * c + v0 * s);
 }
 
+__global__ void d5_head_rmsnorm_rope_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ norm,
+    int pos_base,
+    int M, int n_heads, float rope_theta
+) {
+    d5_head_rmsnorm_rope_body(x, norm, pos_base, M, n_heads, rope_theta);
+}
+
+__global__ void d5_head_rmsnorm_rope_dyn_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ norm,
+    const D5DraftDynState* __restrict__ d_state,
+    int M, int n_heads, float rope_theta
+) {
+    d5_head_rmsnorm_rope_body(x, norm, d_state->anchor_pos, M, n_heads, rope_theta);
+}
+
 __global__ void d5_write_ctx_kv_kernel(
     const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v,
@@ -907,7 +1035,7 @@ __global__ void d5_write_ctx_kv_kernel(
 }
 
 // Block-8 input: embed_norm(embed[anchor]) at row 0, embed_norm(embed[mask_token_id]) at rows 1..7
-__global__ void d5_build_block_input_kernel(
+__device__ __forceinline__ void d5_build_block_input_body(
     const __nv_bfloat16* __restrict__ embed_table,
     const __nv_bfloat16* __restrict__ embed_norm,
     int anchor_tok,
@@ -941,10 +1069,30 @@ __global__ void d5_build_block_input_kernel(
     }
 }
 
+__global__ void d5_build_block_input_kernel(
+    const __nv_bfloat16* __restrict__ embed_table,
+    const __nv_bfloat16* __restrict__ embed_norm,
+    int anchor_tok,
+    int mask_tok,
+    float* __restrict__ out_f32 // [8, 2304]
+) {
+    d5_build_block_input_body(embed_table, embed_norm, anchor_tok, mask_tok, out_f32);
+}
+
+__global__ void d5_build_block_input_dyn_kernel(
+    const __nv_bfloat16* __restrict__ embed_table,
+    const __nv_bfloat16* __restrict__ embed_norm,
+    const D5DraftDynState* __restrict__ d_state,
+    int mask_tok,
+    float* __restrict__ out_f32 // [8, 2304]
+) {
+    d5_build_block_input_body(embed_table, embed_norm, d_state->anchor_tok, mask_tok, out_f32);
+}
+
 // 32Q / 8KV (G=4) Flash Split-K Attention over [ctx_KV ; blk_KV] (bidirectional within block-8,
 // per-query sliding window 2048 for layers [0, 2, 4], global for [1, 3]).
 // Grid: (8 KV heads, num_splits, 4 token-pairs), Block: 256 (8 warps = 4 Q-heads x 2 tokens/CTA)
-__global__ void d5_attn_split_stage1_kernel(
+__device__ __forceinline__ void d5_attn_split_stage1_body(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_ctx,
     const __nv_bfloat16* __restrict__ v_ctx,
@@ -1044,6 +1192,42 @@ __global__ void d5_attn_split_stage1_kernel(
     }
 }
 
+__global__ void d5_attn_split_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_ctx,
+    const __nv_bfloat16* __restrict__ v_ctx,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    int ctx_len,
+    int window_size,
+    int num_splits,
+    int kv_cap,
+    int is_global,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l
+) {
+    d5_attn_split_stage1_body(q, k_ctx, v_ctx, k_blk, v_blk, ctx_len, window_size, num_splits, kv_cap, is_global, part_out, part_m, part_l);
+}
+
+__global__ void d5_attn_split_stage1_dyn_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_ctx,
+    const __nv_bfloat16* __restrict__ v_ctx,
+    const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk,
+    const D5DraftDynState* __restrict__ d_state,
+    int window_size,
+    int num_splits,
+    int kv_cap,
+    int is_global,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l
+) {
+    d5_attn_split_stage1_body(q, k_ctx, v_ctx, k_blk, v_blk, d_state->anchor_pos, window_size, num_splits, kv_cap, is_global, part_out, part_m, part_l);
+}
+
 __global__ void d5_attn_split_stage2_kernel(
     const float* __restrict__ part_out,
     const float* __restrict__ part_m,
@@ -1075,6 +1259,154 @@ __device__ __forceinline__ void d5_warp_reduce_argmax(float& val, int32_t& idx) 
         float ov = __shfl_down_sync(0xFFFFFFFFu, val, off);
         int32_t oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
         if (ov > val || (ov == val && oi < idx)) { val = ov; idx = oi; }
+    }
+}
+
+// R15A: Fused Hot-Vocab FP8 GEMV + Per-CTA Top-16 Extraction!
+// Eliminates writing & re-reading the 1.84 MB `v5_hot_logits` buffer AND `d5_topk16_stage1_kernel`.
+// CRITICAL PRECISION INVARIANT: Exact FP32 `fmaf` accumulation (NO __hfma2 FP16 accum!).
+// Grid: (D5_TOPK_CHUNKS = 128), Block: 256 (8 warps)
+__global__ void d5_hot_vocab_fp8_topk16_stage1_kernel(
+    const __nv_bfloat16* __restrict__ x,       // [7, K]
+    const uint8_t* __restrict__ hot_fp8,       // [hot_vocab_n, K]
+    const float* __restrict__ hot_scale,       // [hot_vocab_n]
+    const int32_t* __restrict__ hot_to_vocab,  // [hot_vocab_n]
+    int hot_vocab_n,
+    int K,
+    float* __restrict__ s1_vals,               // [7, num_chunks, 16]
+    int32_t* __restrict__ s1_ids               // [7, num_chunks, 16]
+) {
+    constexpr int WARPS = 8;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_chunks = gridDim.x;
+    int total_warps = num_chunks * WARPS;
+    int global_warp = blockIdx.x * WARPS + warp_id;
+    int warp_base = warp_id * D5_SEL_TOPK;
+
+    __shared__ float s_wv[D5_DRAFT_POS][WARPS * D5_SEL_TOPK];
+    __shared__ int32_t s_wi[D5_DRAFT_POS][WARPS * D5_SEL_TOPK];
+
+    if (lane < D5_SEL_TOPK) {
+        #pragma unroll
+        for (int m = 0; m < D5_DRAFT_POS; ++m) {
+            s_wv[m][warp_base + lane] = -INFINITY;
+            s_wi[m][warp_base + lane] = INT32_MAX;
+        }
+    }
+    __syncwarp();
+
+    float min_v[D5_DRAFT_POS];
+    int32_t min_id[D5_DRAFT_POS];
+    int min_s[D5_DRAFT_POS];
+    #pragma unroll
+    for (int m = 0; m < D5_DRAFT_POS; ++m) {
+        min_v[m] = -INFINITY;
+        min_id[m] = INT32_MAX;
+        min_s[m] = 0;
+    }
+
+    const uint64_t l2_pol = l2_policy_evict_first();
+    const int chunks = K / 16;
+
+    for (int row = global_warp; row < hot_vocab_n; row += total_warps) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(hot_fp8 + (size_t)row * K);
+        float acc[D5_DRAFT_POS];
+        #pragma unroll
+        for (int m = 0; m < D5_DRAFT_POS; ++m) acc[m] = 0.0f;
+
+        for (int c = lane; c < chunks; c += 32) {
+            uint4 wp = ld_stream_evict_first_u4(w4 + c, l2_pol);
+            const uint16_t* w16 = reinterpret_cast<const uint16_t*>(&wp);
+            float2 dw[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dw[j] = __half22float2(static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(
+                    static_cast<__nv_fp8x2_storage_t>(w16[j]), __NV_E4M3)));
+            }
+            int k0 = c * 16;
+            #pragma unroll
+            for (int m = 0; m < D5_DRAFT_POS; ++m) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)m * K + k0);
+                uint4 x0 = __ldg(xv + 0), x1 = __ldg(xv + 1);
+                const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                float d = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f0 = __bfloat1622float2(xb0[j]);
+                    float2 f1 = __bfloat1622float2(xb1[j]);
+                    d = fmaf(dw[j].x, f0.x, fmaf(dw[j].y, f0.y, d));
+                    d = fmaf(dw[4 + j].x, f1.x, fmaf(dw[4 + j].y, f1.y, d));
+                }
+                acc[m] += d;
+            }
+        }
+
+        float sc = __ldg(hot_scale + row);
+        int32_t gid = __ldg(hot_to_vocab + row);
+        #pragma unroll
+        for (int m = 0; m < D5_DRAFT_POS; ++m) {
+            float v = d_warp_sum(acc[m]) * sc;
+            if (lane == 0) {
+                v = isfinite(v) ? v : (v > 0.0f ? INFINITY : -INFINITY);
+                if (v > min_v[m] || (v == min_v[m] && gid < min_id[m])) {
+                    int slot = warp_base + min_s[m];
+                    s_wv[m][slot] = v;
+                    s_wi[m][slot] = gid;
+                    float nv = s_wv[m][warp_base];
+                    int32_t ni = s_wi[m][warp_base];
+                    int ns = 0;
+                    #pragma unroll
+                    for (int s = 1; s < D5_SEL_TOPK; ++s) {
+                        float cv = s_wv[m][warp_base + s];
+                        int32_t ci = s_wi[m][warp_base + s];
+                        if (cv < nv || (cv == nv && ci > ni)) {
+                            nv = cv; ni = ci; ns = s;
+                        }
+                    }
+                    min_v[m] = nv;
+                    min_id[m] = ni;
+                    min_s[m] = ns;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Merge 8 warps * 16 candidates = 128 candidates per position (warps 0..6 run in parallel!).
+    if (warp_id < D5_DRAFT_POS) {
+        int p = warp_id;
+        float lv[4];
+        int32_t li[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int idx = lane + c * 32;
+            lv[c] = s_wv[p][idx];
+            li[c] = s_wi[p][idx];
+        }
+        int obase = (p * num_chunks + blockIdx.x) * D5_SEL_TOPK;
+        for (int k = 0; k < D5_SEL_TOPK; ++k) {
+            float bv = lv[0];
+            int32_t bi = li[0];
+            #pragma unroll
+            for (int c = 1; c < 4; ++c) {
+                if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) {
+                    bv = lv[c];
+                    bi = li[c];
+                }
+            }
+            d5_warp_reduce_argmax(bv, bi);
+            int32_t wi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            if (lane == 0) {
+                s1_vals[obase + k] = bv;
+                s1_ids[obase + k] = wi;
+            }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (li[c] == wi) lv[c] = -INFINITY;
+            }
+        }
     }
 }
 
@@ -1190,10 +1522,12 @@ __global__ void d5_topk16_stage2_kernel(
 }
 
 // Sequential Rank-256 Markov CandidateSelector (selector_softcap_mode="after_correction", softcap=30.0)
-// Also writes mean top1-top2 confidence margin to *out_mean_margin for adaptive verify-width M!
-__global__ void d5_select_step_f32_kernel(
+// Also writes mean top1-top2 confidence margin and optional per-position softmax probs & margins for SpecDec++!
+__device__ __forceinline__ void d5_select_step_f32_body(
     int32_t* __restrict__ out_tokens,     // [M + 1]
-    float* __restrict__ out_mean_margin,  // [1]
+    float* __restrict__ out_mean_margin,  // [1] (optional)
+    float* __restrict__ out_pos_probs,    // [M] (optional)
+    float* __restrict__ out_pos_margins,  // [M] (optional)
     const int32_t* __restrict__ top_ids,  // [M, 16]
     const float* __restrict__ top_vals,   // [M, 16]
     const __nv_bfloat16* __restrict__ h_proj,  // [M, 256] BF16
@@ -1264,11 +1598,16 @@ __global__ void d5_select_step_f32_kernel(
             float v2 = (lane < 16 && id != bi) ? v : -INFINITY;
             int32_t i2 = (lane < 16 && id != bi) ? id : INT32_MAX;
             d5_warp_reduce_argmax(v2, i2);
+            float e = (lane < 16 && isfinite(v) && isfinite(bv)) ? expf(v - bv) : 0.0f;
+            float denom = d_warp_sum(e);
             if (lane == 0) {
                 int32_t pick = (bi >= 0 && bi < vocab_valid) ? bi : anchor_tok;
                 prev_token = pick;
                 out_tokens[p + 1] = pick;
                 float marg = (isfinite(bv) && isfinite(v2)) ? (bv - v2) : 0.0f;
+                float prob = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                if (out_pos_probs) out_pos_probs[p] = prob;
+                if (out_pos_margins) out_pos_margins[p] = marg;
                 margin_sum += marg;
             }
         }
@@ -1278,6 +1617,39 @@ __global__ void d5_select_step_f32_kernel(
     if (tid == 0 && out_mean_margin != nullptr) {
         *out_mean_margin = (M > 0) ? (margin_sum / (float)M) : 0.0f;
     }
+}
+
+__global__ void d5_select_step_f32_kernel(
+    int32_t* __restrict__ out_tokens,     // [M + 1]
+    float* __restrict__ out_mean_margin,  // [1]
+    const int32_t* __restrict__ top_ids,  // [M, 16]
+    const float* __restrict__ top_vals,   // [M, 16]
+    const __nv_bfloat16* __restrict__ h_proj,  // [M, 256] BF16
+    const __nv_bfloat16* __restrict__ pred_cb, // [201024, 256] BF16
+    const __nv_bfloat16* __restrict__ succ_cb, // [201024, 256] BF16
+    float softcap,
+    int anchor_tok,
+    int M, int vocab_valid
+) {
+    d5_select_step_f32_body(
+        out_tokens, out_mean_margin, nullptr, nullptr,
+        top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap, anchor_tok, M, vocab_valid);
+}
+
+__global__ void d5_select_step_f32_dyn_kernel(
+    D5DraftOutput* __restrict__ out,
+    const int32_t* __restrict__ top_ids,       // [M, 16]
+    const float* __restrict__ top_vals,        // [M, 16]
+    const __nv_bfloat16* __restrict__ h_proj,  // [M, 256] BF16
+    const __nv_bfloat16* __restrict__ pred_cb, // [201024, 256] BF16
+    const __nv_bfloat16* __restrict__ succ_cb, // [201024, 256] BF16
+    float softcap,
+    const D5DraftDynState* __restrict__ d_state,
+    int M, int vocab_valid
+) {
+    d5_select_step_f32_body(
+        out->tokens, &out->mean_margin, out->pos_probs, out->pos_margins,
+        top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap, d_state->anchor_tok, M, vocab_valid);
 }
 
 // ---------------------------------------------------------------------------
@@ -1488,6 +1860,12 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     cudaMalloc(&df->v5_topk_ids, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t));
     cudaMalloc(&df->v5_h_proj, (size_t)D5_DRAFT_POS * D5_SEL_RANK * 2);
     cudaMalloc(&df->v5_mean_margin, sizeof(float));
+    cudaMalloc(&df->d_v5_state, sizeof(D5DraftDynState));
+    cudaMallocHost(&df->h_v5_state, sizeof(D5DraftDynState));
+    cudaMalloc(&df->d_v5_out, sizeof(D5DraftOutput));
+    cudaMallocHost(&df->h_v5_out, sizeof(D5DraftOutput));
+    memset(df->h_v5_state, 0, sizeof(D5DraftDynState));
+    memset(df->h_v5_out, 0, sizeof(D5DraftOutput));
 
     df->loaded = true;
     cudaStreamSynchronize(stream);
@@ -1521,6 +1899,57 @@ void dflash_inject_context(
     if (!df->loaded || count <= 0) return;
 
     if (df->is_v5) {
+        // R15A: Batched cublasGemmEx prefill path (up to M=1024 chunks, ~256x less DRAM at 32K!).
+        // Threshold at count > 32 so SAM-16 commits (9..16) stay on the direct FP8 GEMV path without 47 MB dequant.
+        if (count > 32 && d5_ensure_prefill_scratch(df)) {
+            cublasSetStream(df->cublas, stream);
+            for (int off = 0; off < count; off += D5_PREFILL_CHUNK) {
+                int ch = (count - off < D5_PREFILL_CHUNK) ? (count - off) : D5_PREFILL_CHUNK;
+                int pb = pos_base + off;
+                d5_pack_4taps_bf16_strided_kernel<<<dim3((D5_HIDDEN + 255) / 256, ch, 4), 256, 0, stream>>>(
+                    t_feats, df->pf_cat9216, ch, count, off);
+                d5_cublas_gemm_bf16(df->cublas, df->pf_cat9216, df->v5_fc_bf16, df->pf_ctx_hid, ch, D5_HIDDEN, 9216);
+                d5_rms_norm_bf16_to_bf16_kernel<<<ch, 256, 0, stream>>>(
+                    df->pf_ctx_hid, df->v5_hidden_norm, df->pf_norm, ch, D5_HIDDEN);
+                for (int l = 0; l < D5_LAYERS; ++l) {
+                    const auto& L = df->v5_layers[l];
+                    int local_start = 0;
+                    int ch_eff = ch;
+                    if (L.is_global) {
+                        if (pb >= L.kv_cap) continue;
+                        if (pb + ch_eff > L.kv_cap) ch_eff = L.kv_cap - pb;
+                    } else {
+                        // Sliding-window layers [0, 2, 4] overwrite ring slots < count - kv_cap.
+                        int swa_keep_start = (count > L.kv_cap) ? (count - L.kv_cap) : 0;
+                        if (off + ch <= swa_keep_start) continue;
+                        if (off < swa_keep_start) {
+                            local_start = swa_keep_start - off;
+                            ch_eff = ch - local_start;
+                        }
+                    }
+                    int pb_eff = pb + local_start;
+                    const __nv_bfloat16* x_eff = df->pf_norm + (size_t)local_start * D5_HIDDEN;
+                    if (ch_eff > D_BLOCK) {
+                        d5_dequant_fp8_to_bf16_kernel<<<L.k_proj.N, 256, 0, stream>>>(
+                            L.k_proj.w_fp8, L.k_proj.row_scale, df->pf_w_bf16, L.k_proj.N, L.k_proj.K);
+                        d5_cublas_gemm_bf16(df->cublas, x_eff, df->pf_w_bf16, df->pf_k, ch_eff, L.k_proj.N, L.k_proj.K);
+                        d5_dequant_fp8_to_bf16_kernel<<<L.v_proj.N, 256, 0, stream>>>(
+                            L.v_proj.w_fp8, L.v_proj.row_scale, df->pf_w_bf16, L.v_proj.N, L.v_proj.K);
+                        d5_cublas_gemm_bf16(df->cublas, x_eff, df->pf_w_bf16, df->pf_v, ch_eff, L.v_proj.N, L.v_proj.K);
+                    } else {
+                        d5_launch_fp8_bf16(x_eff, L.k_proj, df->pf_k, ch_eff, stream);
+                        d5_launch_fp8_bf16(x_eff, L.v_proj, df->pf_v, ch_eff, stream);
+                    }
+                    d5_head_rmsnorm_rope_kernel<<<dim3(D5_KV_HEADS, ch_eff), 64, 0, stream>>>(
+                        df->pf_k, L.k_norm, pb_eff, ch_eff, D5_KV_HEADS, L.rope_theta);
+                    d5_write_ctx_kv_kernel<<<dim3((D5_KV_DIM + 255) / 256, ch_eff), 256, 0, stream>>>(
+                        df->pf_k, df->pf_v, L.ctx_k, L.ctx_v, pb_eff, ch_eff, L.kv_cap);
+                }
+            }
+            return;
+        }
+
+        // Small-batch decode commit path (count <= D_BLOCK) or fallback if scratch allocation failed.
         for (int off = 0; off < count; off += D_BLOCK) {
             int ch = (count - off < D_BLOCK) ? (count - off) : D_BLOCK;
             int pb = pos_base + off;
@@ -1539,6 +1968,7 @@ void dflash_inject_context(
                 // Sliding layers [0, 2, 4] always wrap cleanly in their 2048-slot ring buffer;
                 // only guard global layers [1, 3] against exceeding kv_cap.
                 if (L.is_global && pb + ch > L.kv_cap) continue;
+                if (!L.is_global && count > L.kv_cap && off + ch <= count - L.kv_cap) continue;
                 d5_launch_fp8_bf16(df->d_norm, L.k_proj, df->d_k, ch, stream);
                 d5_launch_fp8_bf16(df->d_norm, L.v_proj, df->d_v, ch, stream);
                 d5_head_rmsnorm_rope_kernel<<<dim3(D5_KV_HEADS, ch), 64, 0, stream>>>(
@@ -1582,6 +2012,95 @@ void dflash_inject_context(
     }
 }
 
+// R15A: Pure-CUDA-kernel body for 5-layer DFlash2 draft (100% CUDA-Graph capture safe!).
+// Dynamic anchor_tok and anchor_pos (ctx_len) are read from device memory `df->d_v5_state`.
+static void d5_emit_draft_graph_body(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int g_splits,
+    int s_splits,
+    cudaStream_t stream
+) {
+    // 1. Build block-8 input [embed_norm(anchor), embed_norm(mask_token_id) x 7]
+    d5_build_block_input_dyn_kernel<<<D_BLOCK, 256, 0, stream>>>(
+        target_embed, target_embed_norm, df->d_v5_state, df->v5_mask_token_id, df->d_cur);
+
+    // 2. Run 5 FP8-linear DFlash2 layers with 2-tap GroupedDynamicCausalConv & 32Q/8KV attention
+    for (int l = 0; l < D5_LAYERS; ++l) {
+        const auto& L = df->v5_layers[l];
+        batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
+            df->d_cur, L.input_ln, df->d_norm, D_BLOCK, D5_HIDDEN);
+        launch_dense_gemm_bf16(df->d_norm, L.attn_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
+        d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+            df->v5_conv_out, df->d_norm, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
+
+        d5_launch_fp8_bf16(df->v5_conv_out, L.q_proj, df->d_q, D_BLOCK, stream);
+        d5_launch_fp8_bf16(df->v5_conv_out, L.k_proj, df->d_k, D_BLOCK, stream);
+        d5_launch_fp8_bf16(df->v5_conv_out, L.v_proj, df->d_v, D_BLOCK, stream);
+        d5_head_rmsnorm_rope_dyn_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), 64, 0, stream>>>(
+            df->d_q, L.q_norm, df->d_v5_state, D_BLOCK, D5_Q_HEADS, L.rope_theta);
+        d5_head_rmsnorm_rope_dyn_kernel<<<dim3(D5_KV_HEADS, D_BLOCK), 64, 0, stream>>>(
+            df->d_k, L.k_norm, df->d_v5_state, D_BLOCK, D5_KV_HEADS, L.rope_theta);
+
+        int win = L.is_global ? 0 : D5_SWA_WIN;
+        int splits = L.is_global ? g_splits : s_splits;
+        d5_attn_split_stage1_dyn_kernel<<<dim3(D5_KV_HEADS, splits, 4), 256, 0, stream>>>(
+            df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
+            df->d_v5_state, win, splits, L.kv_cap, L.is_global ? 1 : 0,
+            df->v5_part_out, df->v5_part_m, df->v5_part_l);
+        d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), D5_HEAD_DIM, 0, stream>>>(
+            df->v5_part_out, df->v5_part_m, df->v5_part_l, splits, df->d_attn);
+
+        d5_launch_fp8_bf16(df->d_attn, L.o_proj, df->d_wo, D_BLOCK, stream);
+        d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+            df->v5_conv_out, df->d_wo, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 1);
+        dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+            df->d_cur, df->v5_conv_out, D_BLOCK * D5_HIDDEN);
+
+        // MLP block
+        batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
+            df->d_cur, L.post_attn_ln, df->d_norm, D_BLOCK, D5_HIDDEN);
+        launch_dense_gemm_bf16(df->d_norm, L.mlp_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
+        d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+            df->v5_conv_out, df->d_norm, L.mlp_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
+
+        d5_launch_fp8_bf16(df->v5_conv_out, L.gate_proj, df->d_gate, D_BLOCK, stream);
+        d5_launch_fp8_bf16(df->v5_conv_out, L.up_proj, df->d_up, D_BLOCK, stream);
+        dflash_swiglu_bf16_kernel<<<(D_BLOCK * D5_INTER + 255) / 256, 256, 0, stream>>>(
+            df->d_gate, df->d_up, df->d_gate, D_BLOCK * D5_INTER);
+        d5_launch_fp8_bf16(df->d_gate, L.down_proj, df->d_mlp, D_BLOCK, stream);
+        d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
+            df->v5_conv_out, df->d_mlp, L.mlp_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 1);
+        dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+            df->d_cur, df->v5_conv_out, D_BLOCK * D5_HIDDEN);
+    }
+
+    // 3. Final norm -> hidden [8, 2304]
+    batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
+        df->d_cur, df->final_norm, df->d_norm, D_BLOCK, D5_HIDDEN);
+
+    // 4. FUSED 64K FP8 hot-vocab GEMV + per-CTA Top-16 (exact FP32 fmaf, zero v5_hot_logits DRAM!)
+    const __nv_bfloat16* h_draft = df->d_norm + D5_HIDDEN;
+    d5_hot_vocab_fp8_topk16_stage1_kernel<<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+        h_draft, df->hot_fp8, df->hot_scale, df->hot_to_vocab,
+        df->hot_vocab_n, D5_HIDDEN, df->v5_topk_s1_vals, df->v5_topk_s1_ids);
+
+    // 5. Stage-2 Top-16 merge -> [7, 16]
+    d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
+        df->v5_topk_vals, df->v5_topk_ids,
+        df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+
+    // 6. candidate_selector.hidden_projection [7, 256] + sequential Rank-256 Markov selector
+    //    Writes tokens[8], mean_margin, pos_probs[7], pos_margins[7] to contiguous df->d_v5_out!
+    launch_dense_gemm_bf16(h_draft, df->v5_sel_hidden_proj, df->v5_h_proj, D5_DRAFT_POS, D5_SEL_RANK, D5_HIDDEN, 1, stream);
+    d5_select_step_f32_dyn_kernel<<<1, 256, 0, stream>>>(
+        df->d_v5_out,
+        df->v5_topk_ids, df->v5_topk_vals,
+        df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
+        df->v5_softcap, df->d_v5_state, D5_DRAFT_POS, D_FULL_VOCAB);
+}
+
 // Draft 7 speculative tokens starting from `anchor_tok` at position `anchor_pos` (ctx_len = anchor_pos)
 void dflash_draft_block8_conf(
     DFlashDrafterGpu* df,
@@ -1595,93 +2114,77 @@ void dflash_draft_block8_conf(
     cudaStream_t stream
 ) {
     if (df->is_v5) {
-        // 1. Build block-8 input [embed_norm(anchor), embed_norm(mask_token_id) x 7]
-        d5_build_block_input_kernel<<<D_BLOCK, 256, 0, stream>>>(
-            target_embed, target_embed_norm, anchor_tok, df->v5_mask_token_id, df->d_cur);
+        // Update dynamic state (anchor_tok, anchor_pos) before graph launch (zero re-capture!).
+        df->h_v5_state->anchor_tok = anchor_tok;
+        df->h_v5_state->anchor_pos = anchor_pos;
+        cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
 
-        // 2. Run 5 FP8-linear DFlash2 layers with 2-tap GroupedDynamicCausalConv & 32Q/8KV attention
-        for (int l = 0; l < D5_LAYERS; ++l) {
-            const auto& L = df->v5_layers[l];
-            batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
-                df->d_cur, L.input_ln, df->d_norm, D_BLOCK, D5_HIDDEN);
-            launch_dense_gemm_bf16(df->d_norm, L.attn_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
-            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
-                df->v5_conv_out, df->d_norm, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
+        int g_splits = (anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16);
+        int s_splits = (anchor_pos <= 256) ? 2 : 4;
+        int bucket = (anchor_pos <= 256) ? 0 : ((anchor_pos <= 1024) ? 1 : ((anchor_pos <= 8192) ? 2 : 3));
 
-            d5_launch_fp8_bf16(df->v5_conv_out, L.q_proj, df->d_q, D_BLOCK, stream);
-            d5_launch_fp8_bf16(df->v5_conv_out, L.k_proj, df->d_k, D_BLOCK, stream);
-            d5_launch_fp8_bf16(df->v5_conv_out, L.v_proj, df->d_v, D_BLOCK, stream);
-            d5_head_rmsnorm_rope_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), 64, 0, stream>>>(
-                df->d_q, L.q_norm, anchor_pos, D_BLOCK, D5_Q_HEADS, L.rope_theta);
-            d5_head_rmsnorm_rope_kernel<<<dim3(D5_KV_HEADS, D_BLOCK), 64, 0, stream>>>(
-                df->d_k, L.k_norm, anchor_pos, D_BLOCK, D5_KV_HEADS, L.rope_theta);
-
-            int win = L.is_global ? 0 : D5_SWA_WIN;
-            int splits = L.is_global
-                ? ((anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16))
-                : ((anchor_pos <= 256) ? 2 : 4);
-            d5_attn_split_stage1_kernel<<<dim3(D5_KV_HEADS, splits, 4), 256, 0, stream>>>(
-                df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
-                anchor_pos, win, splits, L.kv_cap, L.is_global ? 1 : 0,
-                df->v5_part_out, df->v5_part_m, df->v5_part_l);
-            d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), D5_HEAD_DIM, 0, stream>>>(
-                df->v5_part_out, df->v5_part_m, df->v5_part_l, splits, df->d_attn);
-
-            d5_launch_fp8_bf16(df->d_attn, L.o_proj, df->d_wo, D_BLOCK, stream);
-            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
-                df->v5_conv_out, df->d_wo, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 1);
-            dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
-                df->d_cur, df->v5_conv_out, D_BLOCK * D5_HIDDEN);
-
-            // MLP block
-            batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
-                df->d_cur, L.post_attn_ln, df->d_norm, D_BLOCK, D5_HIDDEN);
-            launch_dense_gemm_bf16(df->d_norm, L.mlp_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
-            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
-                df->v5_conv_out, df->d_norm, L.mlp_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
-
-            d5_launch_fp8_bf16(df->v5_conv_out, L.gate_proj, df->d_gate, D_BLOCK, stream);
-            d5_launch_fp8_bf16(df->v5_conv_out, L.up_proj, df->d_up, D_BLOCK, stream);
-            dflash_swiglu_bf16_kernel<<<(D_BLOCK * D5_INTER + 255) / 256, 256, 0, stream>>>(
-                df->d_gate, df->d_up, df->d_gate, D_BLOCK * D5_INTER);
-            d5_launch_fp8_bf16(df->d_gate, L.down_proj, df->d_mlp, D_BLOCK, stream);
-            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
-                df->v5_conv_out, df->d_mlp, L.mlp_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 1);
-            dflash_add_bf16_to_f32_kernel<<<(D_BLOCK * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
-                df->d_cur, df->v5_conv_out, D_BLOCK * D5_HIDDEN);
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cap_st);
+        if (cap_st == cudaStreamCaptureStatusNone) {
+            D5GraphEntry& ge = df->v5_graphs[bucket];
+            if (ge.valid &&
+                ge.target_embed == target_embed &&
+                ge.target_embed_norm == target_embed_norm &&
+                ge.g_splits == g_splits &&
+                ge.s_splits == s_splits) {
+                cudaGraphLaunch(ge.exec, stream);
+            } else {
+                if (ge.valid && ge.exec) {
+                    cudaGraphExecDestroy(ge.exec);
+                    ge.exec = nullptr;
+                    ge.valid = false;
+                }
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+                if (begin_err == cudaSuccess) {
+                    d5_emit_draft_graph_body(df, target_embed, target_embed_norm, g_splits, s_splits, stream);
+                    cudaError_t cap_err = cudaStreamEndCapture(stream, &graph);
+                    if (cap_err == cudaSuccess && graph != nullptr) {
+                        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                        if (inst_err == cudaSuccess && exec != nullptr) {
+                            ge.valid = true;
+                            ge.exec = exec;
+                            ge.target_embed = target_embed;
+                            ge.target_embed_norm = target_embed_norm;
+                            ge.g_splits = g_splits;
+                            ge.s_splits = s_splits;
+                            cudaGraphLaunch(ge.exec, stream);
+                        } else {
+                            cudaGetLastError();
+                            d5_emit_draft_graph_body(df, target_embed, target_embed_norm, g_splits, s_splits, stream);
+                        }
+                    } else {
+                        if (graph) cudaGraphDestroy(graph);
+                        cudaGetLastError();
+                        d5_emit_draft_graph_body(df, target_embed, target_embed_norm, g_splits, s_splits, stream);
+                    }
+                } else {
+                    cudaGetLastError();
+                    d5_emit_draft_graph_body(df, target_embed, target_embed_norm, g_splits, s_splits, stream);
+                }
+            }
+        } else {
+            d5_emit_draft_graph_body(df, target_embed, target_embed_norm, g_splits, s_splits, stream);
         }
 
-        // 3. Final norm -> hidden [8, 2304]
-        batch_rms_norm_f32_to_bf16_kernel<<<D_BLOCK, 256, 0, stream>>>(
-            df->d_cur, df->final_norm, df->d_norm, D_BLOCK, D5_HIDDEN);
-
-        // 4. ONE batched 64K FP8 hot-vocab head pass across ALL 7 draft positions [1..7] (7x less DRAM!)
-        const __nv_bfloat16* h_draft = df->d_norm + D5_HIDDEN;
-        d5_linear_fp8_batched_kernel<8, true><<<(df->hot_vocab_n + 3) / 4, 128, 0, stream>>>(
-            h_draft, df->hot_fp8, df->hot_scale,
-            D5_DRAFT_POS, df->hot_vocab_n, D5_HIDDEN, nullptr, df->v5_hot_logits);
-
-        // 5. Exact Top-16 over [7, hot_vocab_n] -> global vocab IDs
-        d5_topk16_stage1_kernel<<<dim3(D5_TOPK_CHUNKS, D5_DRAFT_POS), 256, 0, stream>>>(
-            df->v5_topk_s1_vals, df->v5_topk_s1_ids,
-            df->v5_hot_logits, df->hot_to_vocab, df->hot_vocab_n, D5_TOPK_CHUNKS);
-        d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
-            df->v5_topk_vals, df->v5_topk_ids,
-            df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
-
-        // 6. candidate_selector.hidden_projection [7, 256] + sequential Rank-256 Markov selector
-        launch_dense_gemm_bf16(h_draft, df->v5_sel_hidden_proj, df->v5_h_proj, D5_DRAFT_POS, D5_SEL_RANK, D5_HIDDEN, 1, stream);
-        d5_select_step_f32_kernel<<<1, 256, 0, stream>>>(
-            df->d_draft_toks, df->v5_mean_margin,
-            df->v5_topk_ids, df->v5_topk_vals,
-            df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
-            df->v5_softcap, anchor_tok, D5_DRAFT_POS, D_FULL_VOCAB);
-
-        cudaMemcpyAsync(out_draft_host, df->d_draft_toks, D_BLOCK * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        if (out_mean_margin_host) {
-            cudaMemcpyAsync(out_mean_margin_host, df->v5_mean_margin, sizeof(float), cudaMemcpyDeviceToHost, stream);
-        }
+        // Single 92-byte D2H copy + single sync returns tokens, mean_margin, pos_probs[7], pos_margins[7].
+        cudaMemcpyAsync(df->h_v5_out, df->d_v5_out, sizeof(D5DraftOutput), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
+
+        memcpy(out_draft_host, df->h_v5_out->tokens, D_BLOCK * sizeof(int32_t));
+        if (out_mean_margin_host) {
+            *out_mean_margin_host = df->h_v5_out->mean_margin;
+        }
+        memcpy(df->last_pos_probs, df->h_v5_out->pos_probs, D5_DRAFT_POS * sizeof(float));
+        memcpy(df->last_pos_margins, df->h_v5_out->pos_margins, D5_DRAFT_POS * sizeof(float));
+        df->last_conf_valid = true;
         return;
     }
 
@@ -1738,6 +2241,7 @@ void dflash_draft_block8_conf(
     }
 
     if (out_mean_margin_host) *out_mean_margin_host = 0.0f;
+    df->last_conf_valid = false;
     cudaMemcpyAsync(out_draft_host, df->d_draft_toks, D_BLOCK * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
 }
@@ -1755,4 +2259,30 @@ void dflash_draft_block8(
     dflash_draft_block8_conf(df, target_embed, target_embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft_host, nullptr, stream);
 }
 
+// R15A: Copy cached per-position Top-16 softmax probabilities from the last v5 draft step (zero sync!).
+// Returns the number of probabilities written (7 for v5 after a draft, 0 otherwise).
+int dflash_last_draft_confidences(const DFlashDrafterGpu* df, float* out_probs, int max_n) {
+    if (!df || !df->last_conf_valid || !out_probs || max_n <= 0) return 0;
+    int n = (max_n < D5_DRAFT_POS) ? max_n : D5_DRAFT_POS;
+    memcpy(out_probs, df->last_pos_probs, (size_t)n * sizeof(float));
+    return n;
+}
+
+// R15A: Copy cached per-position (top1 - top2) margins from the last v5 draft step (zero sync!).
+// Returns the number of margins written (7 for v5 after a draft, 0 otherwise).
+int dflash_last_draft_margins(const DFlashDrafterGpu* df, float* out_margins, int max_n) {
+    if (!df || !df->last_conf_valid || !out_margins || max_n <= 0) return 0;
+    int n = (max_n < D5_DRAFT_POS) ? max_n : D5_DRAFT_POS;
+    memcpy(out_margins, df->last_pos_margins, (size_t)n * sizeof(float));
+    return n;
+}
+
 } // namespace inkling
+
+extern "C" int inkling_dflash_last_draft_confidences(void* h, float* out_probs, int max_n) {
+    return inkling::dflash_last_draft_confidences(static_cast<const inkling::DFlashDrafterGpu*>(h), out_probs, max_n);
+}
+
+extern "C" int inkling_dflash_last_draft_margins(void* h, float* out_margins, int max_n) {
+    return inkling::dflash_last_draft_margins(static_cast<const inkling::DFlashDrafterGpu*>(h), out_margins, max_n);
+}
