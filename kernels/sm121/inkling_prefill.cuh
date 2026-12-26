@@ -6,7 +6,7 @@
 
 namespace inkling {
 
-constexpr int PF_MAX = 256;
+constexpr int PF_MAX = 512;
 constexpr int PF_HIDDEN = 2304;
 constexpr int PF_INTER = 1152;
 constexpr int PF_Q_HEADS = 24;

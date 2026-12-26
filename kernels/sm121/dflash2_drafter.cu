@@ -737,11 +737,11 @@ __global__ void d5_linear_fp8_batched_kernel(
     for (int c = lane; c < chunks; c += 32) {
         uint4 wp = ld_stream_evict_first_u4(w4 + c, l2_pol);
         const uint16_t* w16 = reinterpret_cast<const uint16_t*>(&wp);
-        __half2 hw[8];
+        float2 dw[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            hw[j] = static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(
-                static_cast<__nv_fp8x2_storage_t>(w16[j]), __NV_E4M3));
+            dw[j] = __half22float2(static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(
+                static_cast<__nv_fp8x2_storage_t>(w16[j]), __NV_E4M3)));
         }
 
         int k0 = c * 16;
@@ -752,18 +752,15 @@ __global__ void d5_linear_fp8_batched_kernel(
                 uint4 x0 = __ldg(xv + 0), x1 = __ldg(xv + 1);
                 const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
                 const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-                __half2 h0 = __float2half2_rn(0.0f);
-                __half2 h1 = __float2half2_rn(0.0f);
+                float d = 0.0f;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    __half2 hx0 = __float22half2_rn(__bfloat1622float2(xb0[j]));
-                    __half2 hx1 = __float22half2_rn(__bfloat1622float2(xb1[j]));
-                    h0 = __hfma2(hw[j], hx0, h0);
-                    h1 = __hfma2(hw[4 + j], hx1, h1);
+                    float2 f0 = __bfloat1622float2(xb0[j]);
+                    float2 f1 = __bfloat1622float2(xb1[j]);
+                    d = fmaf(dw[j].x, f0.x, fmaf(dw[j].y, f0.y, d));
+                    d = fmaf(dw[4 + j].x, f1.x, fmaf(dw[4 + j].y, f1.y, d));
                 }
-                float2 f0 = __half22float2(h0);
-                float2 f1 = __half22float2(h1);
-                acc[m] += (f0.x + f0.y) + (f1.x + f1.y);
+                acc[m] += d;
             }
         }
     }

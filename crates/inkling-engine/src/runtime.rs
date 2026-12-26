@@ -733,8 +733,8 @@ impl InklingEngineRuntime {
         let t0 = Instant::now();
         let n = prompt_tokens.len();
         let mut pos = 0usize;
-        while n - pos > 8 {
-            let chunk = (n - pos - 1).min(256);
+        while n - pos >= 64 {
+            let chunk = (n - pos - 1).min(512);
             self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, false)?;
             pos += chunk;
         }
@@ -798,8 +798,8 @@ impl InklingEngineRuntime {
         let t0 = Instant::now();
         let n = prompt_tokens.len();
         let mut pos = 0usize;
-        while n - pos > 8 {
-            let chunk = (n - pos - 1).min(256);
+        while n - pos >= 64 {
+            let chunk = (n - pos - 1).min(512);
             self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, true)?;
             pos += chunk;
         }

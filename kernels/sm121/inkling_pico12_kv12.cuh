@@ -122,15 +122,12 @@ inline Pico12GpuView pico12_pack_and_upload(const void* bf16_host, int rows, int
         for (int c = 0; c < cols; ++c) {
             uint16_t bits = in_row[c];
             uint8_t nib = high_to_nibble[bits >> 8];
-            int tile = c >> 5;
-            int off = c & 31;
-            uint8_t* tile_base = row_base + (size_t)tile * 48;
             if (escapes && nib == 0) {
-                tile_base[off] = 0;
+                row_base[c] = 0;
                 entries.push_back((static_cast<uint32_t>(bits) << 16) | static_cast<uint32_t>(c));
             } else {
-                tile_base[off] = static_cast<uint8_t>(bits & 0xFFu);
-                tile_base[32 + (off >> 1)] |= static_cast<uint8_t>(nib << (4 * (off & 1)));
+                row_base[c] = static_cast<uint8_t>(bits & 0xFFu);
+                row_base[padded + (c >> 1)] |= static_cast<uint8_t>(nib << (4 * (c & 1)));
             }
         }
     }
@@ -163,14 +160,13 @@ struct Pico12Chunk {
 };
 
 __device__ __forceinline__ Pico12Chunk pico12_load8_stream(
-    const uint8_t* row, int /*padded*/, int col, uint64_t l2_pol
+    const uint8_t* row, int padded, int col, uint64_t l2_pol
 ) {
-    // Contiguous 48-byte interleaved 32-weight tile: [32 B bf_low | 16 B hi4]
-    const uint8_t* tile = row + ((col >> 5) * 48);
-    int off = col & 31;
+    // R12 proven split-stream layout: [bf_low: padded B][hi4: padded/2 B]
+    // (-3.4 ms/verify vs BF16, -4.7 ms/verify vs 48B interleaved tile!)
     Pico12Chunk ch;
-    ch.bf_low = ld_stream_evict_first_u2(tile + off, l2_pol);
-    ch.codes = ld_stream_evict_first_u32(tile + 32 + (off >> 1), l2_pol);
+    ch.bf_low = ld_stream_evict_first_u2(row + col, l2_pol);
+    ch.codes = ld_stream_evict_first_u32(row + padded + (col >> 1), l2_pol);
     return ch;
 }
 

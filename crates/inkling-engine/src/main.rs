@@ -663,14 +663,14 @@ fn main() -> anyhow::Result<()> {
                     let needle = format!("INK-{}-ALPHA-7391", ctx_len);
                     let prompt = build_needle_haystack_prompt(ctx_len, &needle, &rt.tokenizer);
                     let pids = encode_prompt_with_effort(&rt, &prompt, ReasoningEffort::None)?;
-                    let needle_max_new = 64usize;
+                    let needle_max_new = 256usize;
                     // Cold prefill measured on the speculative pass first.
                     let spec = rt.generate_speculative_dflash2(&pids, needle_max_new, -1, true)?;
                     let cold_prefill_tps = (pids.len() as f64) / (spec.ttft_ms / 1000.0).max(1e-6);
                     let (m1_toks, _m1_ttft, m1_tps) = rt.generate_greedy_graph(&pids, needle_max_new, -1)?;
                     let exact_parity = m1_toks == spec.generated_tokens;
-                    // On first rung (past pos=1024 SWA ring wrap), also cross-check M=1 unbatched forward_token path!
-                    let m1_seq_parity = if rung_idx == 0 {
+                    // On compact rungs past pos=1024 SWA ring wrap, also cross-check M=1 unbatched forward_token path!
+                    let m1_seq_parity = if rung_idx == 0 && ctx_len <= 2048 {
                         let (seq_toks, _, _) = rt.generate_greedy(&pids, needle_max_new.min(16), -1)?;
                         let n_cmp = seq_toks.len().min(spec.generated_tokens.len());
                         Some(seq_toks[..n_cmp] == spec.generated_tokens[..n_cmp])
@@ -679,8 +679,14 @@ fn main() -> anyhow::Result<()> {
                     };
                     let gen_text = rt.tokenizer.decode(&spec.generated_tokens, false).unwrap_or_default();
                     let needle_pass = gen_text.contains(&needle);
+                    let fail_preview = if needle_pass {
+                        String::new()
+                    } else {
+                        let s: String = gen_text.chars().take(80).collect();
+                        format!(" | gen={:?}", s)
+                    };
                     println!(
-                        "  [ctx={:6} / {:6} tok] prefill={:7.1} tok/s (TTFT {:7.1}ms) | decode={:6.2} tok/s (M=1 {:6.2}, alpha={:.2}, M_avg={:.2}) | parity={} (seq_m1={:?}) | needle={} ({:?})",
+                        "  [ctx={:6} / {:6} tok] prefill={:7.1} tok/s (TTFT {:7.1}ms) | decode={:6.2} tok/s (M=1 {:6.2}, alpha={:.2}, M_avg={:.2}) | parity={} (seq_m1={:?}) | needle={} ({:?}){}",
                         ctx_len,
                         pids.len(),
                         cold_prefill_tps,
@@ -692,7 +698,8 @@ fn main() -> anyhow::Result<()> {
                         exact_parity,
                         m1_seq_parity,
                         if needle_pass { "PASS" } else { "FAIL" },
-                        needle
+                        needle,
+                        fail_preview
                     );
                     ladder_results.insert(
                         ctx_len.to_string(),

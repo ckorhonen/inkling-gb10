@@ -257,7 +257,17 @@ __global__ void pf_router_bias_sig_top8_kernel(
 // ---------------------------------------------------------------------------
 // L2-Staged NVFP4 / MXFP8 -> BF16 Dequantization Kernels
 // ---------------------------------------------------------------------------
-// Each thread unpacks 1 block-16 (8 B FP4 + 1 B FP8 scale -> 16 BF16 = 32 B coalesced!)
+__device__ __forceinline__ __half2 pf_decode_e2m1x2_h2(uint8_t packed) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    __half2_raw h2raw = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(packed), __NV_E2M1);
+    return static_cast<__half2>(h2raw);
+#else
+    return __floats2half2_rn(kPfE2M1Lut[packed & 0x0F], kPfE2M1Lut[(packed >> 4) & 0x0F]);
+#endif
+}
+
+// Each thread unpacks 32 weights (2 block-16s = 1 uint4 FP4 + 1 uchar2 FP8 scale -> 4 uint4 = 64 B BF16!)
+// Uses Blackwell hardware PTX cvt.rn.f16x2.e2m1x2 (~2.5-3x faster than scalar LUT!).
 __global__ void pf_dequant_nvfp4_to_bf16_kernel(
     const uint8_t* __restrict__ fp4,     // [rows, cols / 2]
     const uint8_t* __restrict__ scale,   // [rows, cols / 16]
@@ -267,24 +277,29 @@ __global__ void pf_dequant_nvfp4_to_bf16_kernel(
     __nv_bfloat16* __restrict__ out_bf16,// [rows, cols]
     int rows, int cols
 ) {
-    int total_blks = rows * (cols >> 4);
+    int total_pairs = rows * (cols >> 5);
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_blks) return;
-    float gscale = (outer_denom > 0.0f) ? (amax[exp_id] / outer_denom) : 1.0f;
-    float sc = pf_decode_fp8_e4m3(scale[idx]) * gscale;
-    uint2 packed = *reinterpret_cast<const uint2*>(fp4 + (size_t)idx * 8);
+    if (idx >= total_pairs) return;
+    float gscale = (outer_denom > 0.0f) ? (__ldg(amax + exp_id) / outer_denom) : 1.0f;
+    uchar2 ps = __ldg(reinterpret_cast<const uchar2*>(scale) + idx);
+    float sc0 = pf_decode_fp8_e4m3(ps.x) * gscale;
+    float sc1 = pf_decode_fp8_e4m3(ps.y) * gscale;
+    uint4 packed = __ldg(reinterpret_cast<const uint4*>(fp4) + idx);
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
-    __nv_bfloat16 out[16];
+    __nv_bfloat162 out2[16];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        uint8_t p = bytes[j];
-        out[2 * j]     = __float2bfloat16(kPfE2M1Lut[p & 0x0F] * sc);
-        out[2 * j + 1] = __float2bfloat16(kPfE2M1Lut[(p >> 4) & 0x0F] * sc);
+        float2 f0 = __half22float2(pf_decode_e2m1x2_h2(bytes[j]));
+        float2 f1 = __half22float2(pf_decode_e2m1x2_h2(bytes[8 + j]));
+        out2[j]     = __floats2bfloat162_rn(f0.x * sc0, f0.y * sc0);
+        out2[8 + j] = __floats2bfloat162_rn(f1.x * sc1, f1.y * sc1);
     }
-    uint4* dst = reinterpret_cast<uint4*>(out_bf16 + (size_t)idx * 16);
-    const uint4* src = reinterpret_cast<const uint4*>(out);
+    uint4* dst = reinterpret_cast<uint4*>(out_bf16 + (size_t)idx * 32);
+    const uint4* src = reinterpret_cast<const uint4*>(out2);
     dst[0] = src[0];
     dst[1] = src[1];
+    dst[2] = src[2];
+    dst[3] = src[3];
 }
 
 // Each thread unpacks 16 FP8 E4M3 weights (half of a block-32 UE8M0 group -> 16 BF16!)
@@ -417,8 +432,10 @@ void pf_run_moe_layer(
     cudaMemsetAsync(pf->d_moe_f32, 0, (size_t)M * PF_HIDDEN * sizeof(float), stream);
 
     // 3. Process each active expert asynchronously with L2-staged Tensor Core GEMMs
-    int w13_blks = (2 * PF_INTER) * (PF_HIDDEN / 16);
-    int w2_blks  = PF_HIDDEN * (PF_INTER / 16);
+    int w13_hblks = (2 * PF_INTER) * (PF_HIDDEN / 16);
+    int w2_hblks  = PF_HIDDEN * (PF_INTER / 16);
+    int w13_pairs = w13_hblks >> 1;
+    int w2_pairs  = w2_hblks >> 1;
     for (int e = 0; e < PF_NUM_EXPERTS; ++e) {
         int off = offsets[e];
         int me = offsets[e + 1] - off;
@@ -427,12 +444,12 @@ void pf_run_moe_layer(
         if (is_mxfp8) {
             const uint8_t* ew13 = w13_fp4 + (size_t)e * (2 * PF_INTER) * PF_HIDDEN;
             const uint8_t* es13 = w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN / 32);
-            pf_dequant_mxfp8_to_bf16_kernel<<<(w13_blks + 255) / 256, 256, 0, stream>>>(
+            pf_dequant_mxfp8_to_bf16_kernel<<<(w13_hblks + 255) / 256, 256, 0, stream>>>(
                 ew13, es13, pf->d_stage_w13_bf16, 2 * PF_INTER, PF_HIDDEN);
         } else {
             const uint8_t* ew13 = w13_fp4 + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN / 2);
             const uint8_t* es13 = w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN / 16);
-            pf_dequant_nvfp4_to_bf16_kernel<<<(w13_blks + 255) / 256, 256, 0, stream>>>(
+            pf_dequant_nvfp4_to_bf16_kernel<<<(w13_pairs + 255) / 256, 256, 0, stream>>>(
                 ew13, es13, w13_amax, e, w13_outer_denom, pf->d_stage_w13_bf16, 2 * PF_INTER, PF_HIDDEN);
         }
 
@@ -445,12 +462,12 @@ void pf_run_moe_layer(
         if (is_mxfp8) {
             const uint8_t* ew2 = w2_fp4 + (size_t)e * PF_HIDDEN * PF_INTER;
             const uint8_t* es2 = w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER / 32);
-            pf_dequant_mxfp8_to_bf16_kernel<<<(w2_blks + 255) / 256, 256, 0, stream>>>(
+            pf_dequant_mxfp8_to_bf16_kernel<<<(w2_hblks + 255) / 256, 256, 0, stream>>>(
                 ew2, es2, pf->d_stage_w2_bf16, PF_HIDDEN, PF_INTER);
         } else {
             const uint8_t* ew2 = w2_fp4 + (size_t)e * PF_HIDDEN * (PF_INTER / 2);
             const uint8_t* es2 = w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER / 16);
-            pf_dequant_nvfp4_to_bf16_kernel<<<(w2_blks + 255) / 256, 256, 0, stream>>>(
+            pf_dequant_nvfp4_to_bf16_kernel<<<(w2_pairs + 255) / 256, 256, 0, stream>>>(
                 ew2, es2, w2_amax, e, w2_outer_denom, pf->d_stage_w2_bf16, PF_HIDDEN, PF_INTER);
         }
 

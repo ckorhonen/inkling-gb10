@@ -590,7 +590,7 @@ impl GpuRuntime {
         }
     }
 
-    /// R13-B: Fast cuBLAS Tensor Core chunked prefill for `1..=256` tokens (keeps decode CUDA graphs untouched).
+    /// R13-B/R14: Fast cuBLAS Tensor Core chunked prefill for `1..=512` tokens (keeps decode CUDA graphs untouched).
     pub fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -601,7 +601,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=256).contains(&count));
+            assert!((1..=512).contains(&count));
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
             let rc = unsafe {
                 inkling_runtime_prefill_chunk(

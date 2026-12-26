@@ -2095,7 +2095,7 @@ static void batch_run_visit(
 
     batch_moe_router_logits_kernel<<<dim3(32, M), 128, 0, rt->stream>>>(
         rt->d_b_norm_q, L.mlp_gate_w, L.mlp_gate_bias, rt->d_b_router_sig, rt->d_b_router_sel, M);
-    batch_moe_router_select_top8_kernel<<<1, M, 0, rt->stream>>>(
+    batch_moe_router_select_top8_kernel<<<M, 32, 0, rt->stream>>>(
         rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
 
     if (L.is_mxfp8) {
@@ -2677,7 +2677,7 @@ extern "C" int inkling_runtime_prefill_chunk(
     int inject_dflash_ctx
 ) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
-    if (count < 1 || count > 256) return -1;
+    if (count < 1 || count > PF_MAX) return -1;
     if (pos_base + count > rt->max_global_pages * RT_PAGE_SIZE) return -2;
 
     if (!rt->pf_scratch) {
