@@ -219,6 +219,12 @@ extern "C" {
     fn inkling_runtime_reset_kv(handle: *mut c_void) -> i32;
     fn inkling_runtime_save_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
     fn inkling_runtime_restore_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
+    fn inkling_runtime_kv12s_spill_stats(
+        handle: *mut c_void,
+        out_max_cnt: *mut i32,
+        out_max_slots: *mut i32,
+        out_ovf_sum: *mut i32,
+    ) -> i32;
     fn inkling_runtime_upload_root(
         handle: *mut c_void,
         embed: *const u8,
@@ -435,6 +441,28 @@ impl GpuRuntime {
         {
             let _ = ckpt_slot;
             Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn kv12s_spill_stats(&self) -> (i32, i32, i32) {
+        #[cfg(has_cuda_sm121)]
+        {
+            let mut max_cnt = 0i32;
+            let mut max_slots = 0i32;
+            let mut ovf_sum = 0i32;
+            let rc = unsafe {
+                inkling_runtime_kv12s_spill_stats(
+                    self.handle,
+                    &mut max_cnt,
+                    &mut max_slots,
+                    &mut ovf_sum,
+                )
+            };
+            if rc == 0 { (max_cnt, max_slots, ovf_sum) } else { (0, 0, 0) }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            (0, 0, 0)
         }
     }
 

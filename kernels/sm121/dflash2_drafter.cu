@@ -1931,11 +1931,12 @@ __global__ void d5_build_ddtree_dyn_kernel(
         __syncthreads();
     }
 
-    // SpecDec++ cost-aware prefix sizing: maximize sum_{m < B} P(m) / (2.5f + tree_verify_ms(B))
+    // R19.1 SpecDec++ cost-aware prefix sizing calibrated to real GB10 curve:
+    // maximize sum_{m < B} P(m) / (2.3f + tree_verify_ms(B))
     if (tid == 0) {
         constexpr int N_CANDS = 9;
         const int b_cands[N_CANDS] = {1, 2, 3, 4, 5, 6, 8, 12, 16};
-        const float verify_ms[N_CANDS] = {26.0f, 32.0f, 36.0f, 40.0f, 43.0f, 46.0f, 50.0f, 55.0f, 64.0f};
+        const float verify_ms[N_CANDS] = {25.4f, 31.5f, 36.0f, 40.0f, 43.5f, 46.8f, 52.5f, 71.0f, 84.0f};
 
         int best_b = 1;
         float best_rate = -1.0f;
@@ -1947,7 +1948,7 @@ __global__ void d5_build_ddtree_dyn_kernel(
             while (acc_idx < b) {
                 pref += s_node_prob[acc_idx++];
             }
-            float rate = pref / (2.5f + verify_ms[k]);
+            float rate = pref / (2.3f + verify_ms[k]);
             if (rate > best_rate) {
                 best_rate = rate;
                 best_b = b;

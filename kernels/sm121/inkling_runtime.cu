@@ -1618,44 +1618,9 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     rt->last_tree_M = 0;
     rt->last_pos_base = 0;
 
-    // R15: Optional Blackwell L2 Cache Persistence (clamped to partial_bytes <= 12 MiB) for decode/verify reuse.
-    // Toggled off during prefill so PF_MAX=1024 gets full 24 MiB L2. Non-fatal if unsupported.
+    // R18: Disabled 12 MiB L2 persistence pinning on d_b_partial_out (only 0.56 MiB used at M=8, splits=6).
+    // Leaves all 24 MiB of GB10 L2 available to core=[6,18) weights & activations.
     rt->l2_persist_win_bytes = 0;
-    {
-        int dev = 0;
-        int max_persist = 0;
-        int max_win = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess &&
-            max_persist > 0 &&
-            cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) == cudaSuccess &&
-            max_win > 0) {
-            constexpr size_t kCap = (size_t)16 * 1024 * 1024;
-            size_t partial_bytes = (size_t)BM * 24 * 64 * 128 * sizeof(float); // 12 MiB
-            size_t win_bytes = partial_bytes;
-            if ((size_t)max_persist < win_bytes) win_bytes = (size_t)max_persist;
-            if ((size_t)max_win < win_bytes) win_bytes = (size_t)max_win;
-            if (kCap < win_bytes) win_bytes = kCap;
-            if (win_bytes > 0 && rt->d_b_partial_out &&
-                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, win_bytes) == cudaSuccess) {
-                cudaStreamAttrValue attr{};
-                attr.accessPolicyWindow.base_ptr = rt->d_b_partial_out;
-                attr.accessPolicyWindow.num_bytes = win_bytes;
-                attr.accessPolicyWindow.hitRatio = 1.0f;
-                attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-                attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-                if (cudaStreamSetAttribute(rt->stream, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
-                    rt->l2_persist_win_bytes = win_bytes;
-                } else {
-                    cudaGetLastError();
-                }
-            } else {
-                cudaGetLastError();
-            }
-        } else {
-            cudaGetLastError();
-        }
-    }
 
     cudaStreamSynchronize(rt->stream);
     return rt;
@@ -1681,6 +1646,37 @@ extern "C" int inkling_runtime_reset_kv(void* handle) {
         }
     }
     cudaStreamSynchronize(rt->stream);
+    return 0;
+}
+
+extern "C" int inkling_runtime_kv12s_spill_stats(
+    void* handle,
+    int32_t* out_max_cnt,
+    int32_t* out_max_slots,
+    int32_t* out_ovf_sum
+) {
+    if (!handle) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    int32_t max_cnt = 0;
+    int32_t max_slots = 0;
+    int32_t ovf_sum = 0;
+    if (rt->use_kv12s) {
+        max_slots = rt->max_kv12_spill_slots;
+        cudaStreamSynchronize(rt->stream);
+        for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
+            int32_t kc = 0, ko = 0, vc = 0, vo = 0;
+            cudaMemcpy(&kc, rt->global_k_kv12_spill_cnt[g], sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&ko, rt->global_k_kv12_spill_ovf[g], sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&vc, rt->global_v_kv12_spill_cnt[g], sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&vo, rt->global_v_kv12_spill_ovf[g], sizeof(int32_t), cudaMemcpyDeviceToHost);
+            if (kc > max_cnt) max_cnt = kc;
+            if (vc > max_cnt) max_cnt = vc;
+            ovf_sum += (ko != 0 ? 1 : 0) + (vo != 0 ? 1 : 0);
+        }
+    }
+    if (out_max_cnt) *out_max_cnt = max_cnt;
+    if (out_max_slots) *out_max_slots = max_slots;
+    if (out_ovf_sum) *out_ovf_sum = ovf_sum;
     return 0;
 }
 
@@ -2606,7 +2602,7 @@ extern "C" int inkling_runtime_forward_batch(
     rt->last_pos_base = pos_base;
     // R16-Lean: Multiples of 6 (48, 192, 384 CTAs across 48 GB10 SMs = 100% wave efficiency at 1/2/4 CTA/SM)
     // and keyed on pos_base (not pos_base + M) so M=1 and M=2..16 never pick different split buckets at boundaries!
-    int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 65536) ? 1 : 2);
+    int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 16384) ? 1 : 2);
     int global_splits = (split_bucket == 0) ? 6 : ((split_bucket == 1) ? 24 : 48);
     // R13-A: Always use fixed swa_splits = 8 (eliminates pos+M < 256 parity flip!).
     int swa_split_bucket = 0;
@@ -3105,7 +3101,7 @@ extern "C" int inkling_runtime_forward_tree(
 
     rt->last_tree_M = M;
     rt->last_pos_base = pos_base;
-    int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 65536) ? 1 : 2);
+    int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 16384) ? 1 : 2);
     int global_splits = (split_bucket == 0) ? 6 : ((split_bucket == 1) ? 24 : 48);
     int swa_splits = 8;
 

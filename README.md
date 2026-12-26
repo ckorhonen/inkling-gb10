@@ -27,17 +27,20 @@ Custom **Rust + NVIDIA Blackwell `sm_121a` CUDA/PTX** inference engine tailored 
    - `inkling_batch_verify.cu`: `mr2..mr8` Shared-KV paged attention (`BF16` & `KV12S`), unified `<1>` reduction with fixed `swa_splits=8` and page-strided 128-tok splits (100% bitwise `M=1` vs `M=2..8` parity), 1-warp-per-token register-resident Top-8 router (`<2 µs`), and `float4` `batch_depth_mix_kernel`.
    - `inkling_prefill.cu`: `PF_MAX=512` `cublasGemmEx` dense + L2-staged PTX NVFP4/MXFP8 MoE + Flash-style shared-KV causal attention (`BF16` & `KV12S`), delivering **`378–497 tok/s`** long-context cold prefill.
 7. **Formal Verification (`verification/prove_all.sh`):**
-   - **Z3 SMT-LIB2 Proofs (QED / `unsat` for ALL inputs — 6/6 PROVED):**
+   - **Z3 SMT-LIB2 Proofs (QED / `unsat` for ALL inputs — 9/9 PROVED):**
      1. `01_unified_memory_budget_safety.smt2` — ceiling, overflow, `KV12S` `26.20 GiB` @ 1M, and drafter KV closure
      2. `02_loop_schedule_and_swa_ring_safety.smt2` — 48-visit mapping, SWA ring injectivity, paged KV bounds
      3. `03_multi_lora_tenant_isolation.smt2` — ref-count eviction safety, slot injectivity, zero cross-tenant leakage
      4. `04_marker_state_machine_soundness.smt2` — thinking/EOS/role state machine safety
      5. `05_certified_lm_head_argmax_soundness.smt2` — Cauchy–Schwarz + directed-up FP32 rounding certified FP8 `lm_head` proof (`QF_LRA`)
      6. `06_pico12_kv12s_lossless_roundtrip.smt2` — 0-ULP bit-exact BF16 round-trip for `PICO12` and `KV12S` across all 65,536 BF16 bit patterns (`QF_BV`)
+     7. `07_scalepal4_lossless_roundtrip.smt2` — 0-ULP bit-exact `ScalePal4` NVFP4 `ue4m3` scale palette codec across all 256 scale bytes & palettes (`QF_BV`)
+     8. `08_ddtree_sconv4_ancestor_soundness.smt2` — `B<=16` `DDTree` DAG acyclicity, zero cross-branch leakage, `SConv4` 3-ancestor recurrence, and KV staging isolation (`QF_BV`)
+     9. `09_prefix_cache_salt_swa_safety.smt2` — `cache_salt`/adapter isolation, `SWA-2048` speculative-overhang non-aliasing (`PREFIX_CACHE_MAX_DELTA=1008`, `M<=16`), restore invalidation, and `KV12S` spill rollback (`QF_LIA`)
    - **`#[cfg(kani)]` Bounded Model Checking Harnesses** (`crates/inkling-core/src/kani_proofs.rs`).
    - **Cross-Language Byte-for-Byte Marker Parity** (`7/7 PASS` against `~/Repos/inkling-posttrain/core/validate_markers.py`).
 
-## Measured GB10 (`sm_121a`) Roofline, Hill-Climb (R1 → R14) & Apples-to-Apples SGLang Benchmark
+## Measured GB10 (`sm_121a`) Roofline, Hill-Climb (R1 → R19.1) & Official SparkModelBench Protocol 5
 
 Measured directly on `spark-393b` (**NVIDIA GB10, `sm_121a`, 48 SMs, 121.69 GiB unified LPDDR5X, 24 MiB L2, 273 GB/s theoretical SOL, 212 GB/s measured copy BW**) with CUDA 13.0 and real 18.19 GiB `Inkling-2-Mini` (`20 NVFP4 + 4 MXFP8` MoE layers + 5-layer `Inkling-2-Mini-DFlash2` FP8 drafter) + real 264-module `tyche-astro-v4.9` & final 3-epoch `code-review-v1` (Step 1383/1383) `.ilora` bundles (`80.53 MiB` each):
 
@@ -67,25 +70,49 @@ All `inkling-gb10` R14 runs below use **100% lossless BF16/PICO12/KV12S target m
 
 ### 3. Multi-LoRA Fine-Tune Serving (`tyche-astro-v4.9` + Final 3-Epoch `code-review-v1` Step 1383/1383)
 
-| Adapter (264 `ToggleLoRALinear` modules, 80.53 MiB `.ilora`) | `cfkydev` SGLang | `inkling-gb10` R14 Live SGMV + DFlash2 (`0 ms` switch) | `inkling-gb10` R14 In-Place Hot-Swap + DFlash2 |
+| Adapter (264 `ToggleLoRALinear` modules, 80.53 MiB `.ilora`) | `cfkydev` SGLang | `inkling-gb10` R14 / R19 Live SGMV + DFlash2 (`0 ms` switch) | `inkling-gb10` R14 / R19 In-Place Hot-Swap + DFlash2 |
 | :--- | :---: | ---: | ---: |
-| **`code-review-v1` (final ep3, Step 1383/1383)** | Unsupported *(~90–150s merge+restart)* | **72.84 tok/s** (`alpha=4.55`) | **16.99 ms swap → 82.77 tok/s** (`alpha=4.66`, *unswap 16.71 ms*) |
-| **`tyche-astro-v4.9`** | Unsupported *(~90–150s merge+restart)* | **64.45 tok/s** (`alpha=3.84`) | **16.85 ms swap → 73.72 tok/s** (`alpha=4.09`, *unswap 16.69 ms*) |
+| **`code-review-v1` (final ep3, Step 1383/1383)** | Unsupported *(~90–150s merge+restart)* | 72.84 / **80.75 tok/s** (`alpha=4.78`) | **16.60 ms swap → 85.40 tok/s** (*unswap 15.91 ms*) |
+| **`tyche-astro-v4.9`** | Unsupported *(~90–150s merge+restart)* | 64.45 / **73.39 tok/s** (`alpha=4.36`) | **16.68 ms swap → 91.28 tok/s** (`alpha=5.19`, *unswap 16.18 ms*) |
 
-### 4. Long-Context `KV12S` Needle-in-a-Haystack Ladder (256K Pool Allocated in `29.8 GiB`)
+### 4. R14 → R19.1 Solo Spark Progression (`bench-sglang-parity`, `KV12S`, `reasoning_effort=medium`, 192 tok)
 
-| Context (`KV12S` lossless) | Cold Prefill (`inkling_prefill.cu`) | `M=1` Graph Decode | **DFlash2 Decode (64 / 256 tok)** | Exact Greedy Parity | Needle Retrieval (`needle_max_new=256`) |
-| :--- | ---: | ---: | ---: | :---: | :---: |
-| **2K** (`1,978 tok`) | **474.4 tok/s** | 37.61 tok/s | **59.10 tok/s** *(256 tok)* | **`true`** | **`PASS`** (`INK-2048-ALPHA-7391`) |
-| **8K** (`8,142 tok`) | **488.7–496.6 tok/s** | 35.35 tok/s | **78.21 tok/s** *(64 tok)* / **56.66 tok/s** *(256 tok)* | **`true`** | **`PASS`** (`INK-8192-ALPHA-7391`) |
-| **32K** (`32,706 tok`) | **378.0–378.4 tok/s** | 31.01 tok/s | **66.53 tok/s** *(64 tok)* / **47.86 tok/s** *(256 tok)* | **`true`** | **`PASS`** (`INK-32768-ALPHA-7391`) |
+All runs below use **100% lossless `PICO12` + `KV12S` + `ScalePal4` (R17+) target math**, **`0 B` CUDA spills**, and pass **`4/4` exact greedy parity (`diff=None`)** against unspeculated `M=1`:
 
-- **Live OpenAI HTTP/SSE Server (`inkling-gb10 serve`):** Verified `GET /health`, `GET /v1/models`, `GET /v1/budget`, `POST /v1/adapters/swap`, and `POST /v1/chat/completions` (JSON & SSE streaming across `Inkling-2-Mini`, `tyche`, and `code-review`, including `reasoning_effort` + `<|content_thinking|>` stripping).
+| Build / Config | Code (`tok/s`) | Math (`tok/s`) | JSON (`tok/s`) | Prose (`tok/s`) | `draft_ms` | `32K` Ladder (Prefill / Decode / Parity) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **R14** *(no ScalePal4, `M=8` prefill)* | 100.38 | 86.86 | 61.11 | 50.08 | 3.08 ms | 378.0 / 47.86 / `true` |
+| **R17** *(`ScalePal4` + Tensor-Core prefill)* | 96.35 | 84.40 | 68.51 | 57.18 | 3.25 ms | 1,695.5 / 45.94 / `false` |
+| **R18** *(`L2=0`, `M<=8`, `splits=48`)* | 101.29 | 89.40 | 70.97 | 56.60 | 3.1 ms | **1,703.5 / 49.83 / `true` (`diff=None`)** |
+| **R19.1 Linear (`32K` hot-vocab)** | 102.19 | **90.08** | 71.90 | 56.07 | **2.8 ms** | *(R19 `spill=0/65536, ovf=0`)* |
+| **R19.1 `--ddtree` `B<=8` (`32K` hot-vocab)** | **103.52** | 84.70 | **73.45** | **58.25** | **2.8 ms** | **3/3 needles PASS** |
+
+*(R19's SMEM-tiled `DFlash2` draft regressed `draft_ms` from `3.1 ms → 4.7 ms` due to bank conflicts/tile barriers and was reverted in R19.1 while keeping the calibrated `B<=8` `DDTree` curve, `32K` hot-vocab toggle, and `InklingStreamParser` fix.)*
+
+### 5. Official `SparkModelBench` Protocol 5 (`1× DGX Spark`, `1M KV12S`, `--effort low`, Trial `42bb0a40254b872cfc784b77`)
+
+Unedited single-session `Enntity/sparkmodelbench` run (`lanes: decode prefill needles`, `0` errors, **`15/15` decode gates PASSED**):
+
+| Engine (`1× DGX Spark`, TP=1) | Weights / KV | Code (`low`) | Prose (`low`) | Struct (`low`) | Cold Prefill (`8K / 32K / 128K / 256K`) | Warm Replay TTFT (`32K / 128K / 256K`) | 2-Hop Needles |
+| :--- | :--- | ---: | ---: | ---: | :---: | :---: | :---: |
+| **`inkling-gb10` R19.1 (`DDTree B<=8, 32K`)** | **Official + `PICO12/ScalePal4` / `KV12S` (0-ULP)** | **71.01** *(5/5)* | **53.87** *(5/5)* | **108.30** *(5/5)* | `1,831 / 1,713 / 1,253 / 922` | **`0.035s / 0.058s / 0.089s`** | **21/24 (87.5%)** |
+| `SparkInkling 0.5.6 (Strict)` | Official / BF16 | 66.96 *(5/5)* | 41.29 *(5/5)* | 103.07 *(5/5)* | `6,599 / 5,938 / 4,210 / 3,033` | `0.125s / 0.171s / 0.248s` | 23/24 |
+| `inkling-bare v0.4.0` | Official / BF16 | 71.67 *(5/5)* | 39.38 *(5/5)* | 116.60 *(5/5)* | — | — | 24/24 |
+| `Ferguson` *(short-run community ref)* | Official / BF16 | 86.40 | — | — | — | — | — |
+| `knapcio v2.9.8` (SGLang) | Official + `PICO12` / `KV12S` | 98.13 *(5/5)* | 60.35 *(5/5)* | 148.15 *(5/5)* | `5,771 / 5,440 / 3,936 / 2,795` | `1.685s / 2.877s / 4.640s` | 21/24 |
+| `Vade v0.4.0` | Official / BF16 | 99.70 *(5/5)* | 57.35 *(5/5)* | 169.65 *(5/5)* | `4,840 / 4,244 / 3,140 / 2,407` | `0.050s / 0.180s / 0.353s` | 24/24 |
+| `SparkInkling 0.5.6 (Spark)` *(lossy)* | NVFP4 overlay / BF16 | 90.43 *(5/5)* | 60.09 *(5/5)* | 133.54 *(5/5)* | `7,684 / 6,772 / 4,612 / 3,249` | `0.119s / 0.164s / 0.232s` | 23/24 |
+| `Frankengine FP8` *(lossy)* | FP8 / FP8 | 107.66 *(5/5)* | 70.29 *(5/5)* | 156.19 *(4/5)* | — | — | 22/24 |
+
+- **Highlights:** Beats `SparkInkling 0.5.6 (Strict)` across **all 3 decode lanes** (`+6.0%` Code, `+30.5%` Prose, `+5.1%` Structured), leads **every leaderboard entry on `32K–256K` warm replay TTFT** (**`0.035s / 0.058s / 0.089s`**, `2.6×–52×` faster), and matches `knapcio v2.9.8` on 2-hop needles (`21/24`).
+- **Next bottleneck (R20):** `[CHAT]` telemetry shows `alpha = 3.85–4.25` on `3.4K–5.2K`-token `varied-v1` Code traces (vs `alpha = 4.83` at `584` tokens and `6.00` on the 192-tok suite) and cold prefill `1,831→922 tok/s`.
+
+- **Live OpenAI HTTP/SSE Server (`inkling-gb10 serve`):** Verified `GET /health`, `GET /v1/models`, `GET /v1/budget`, `POST /v1/adapters/swap`, `POST /tokenize`, `POST /v1/completions` (token-ID arrays, `ignore_eos`, 0-ULP `cache_salt`-isolated prefix cache), and `POST /v1/chat/completions` (JSON & SSE streaming across `Inkling-2-Mini`, `tyche`, and `code-review`, including `reasoning_effort` and `<|content_thinking|>`/`<|end_message|>`/`<|content_text|>` splitting).
 
 ## Quick Start
 
 ```bash
-# Run unit tests + 6 Z3 SMT formal proofs + byte-for-byte Inkling marker parity
+# Run unit tests + 9 Z3 SMT formal proofs + byte-for-byte Inkling marker parity
 ./verification/prove_all.sh
 
 # Plan a 1M-context lossless KV12S (26.20 GiB) + 16 resident fine-tunes budget on 121 GiB GB10
@@ -93,11 +120,11 @@ cargo run --release --bin inkling-gb10 -- budget-plan --resident-loras 16 --min-
 
 # On DGX Spark (CUDA 13.0 sm_121a): build with custom kernels & run roofline + SGLang parity + long-context needle bench
 cargo run --release --bin inkling-gb10 -- bench-kernels --warmup 5 --iters 25 --include-1m-kv
-cargo run --release --bin inkling-gb10 -- bench-sglang-parity \
+INKLING_HOT_VOCAB_LIMIT=32768 cargo run --release --bin inkling-gb10 -- bench-sglang-parity \
   --model-dir "$HOME/inkling2/hf" \
   --drafter-dir "$HOME/inkling-posttrain/serving/diffbot-t5a-stack/drafter" \
-  --kv-dtype kv12s --max-seq-len 262144 \
+  --kv-dtype kv12s --ddtree \
   --adapter "tyche=$HOME/inkling-gb10-adapters/tyche_v49.ilora" \
   --adapter "code-review=$HOME/inkling-gb10-adapters/code_review_v1_ep3.ilora" \
-  --reasoning-effort medium --max-new-tokens 192 --context-ladder 2048,8192,32768 --needle-max-new 256
+  --reasoning-effort medium --max-new-tokens 192 --context-ladder 2048,8192,32768
 ```

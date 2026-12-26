@@ -175,21 +175,27 @@ impl IncrementalUtf8Decoder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamPhase {
     Initial,
+    Between,
     Thinking,
     Text,
     Finished,
 }
 
 /// Stateful streaming decoder for Inkling-2-Mini markers:
-/// `<|content_thinking|>`, `<|content_text|>`, `<|content_model_end_sampling|>`, `<|end_message|>`.
+/// `<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`,
+/// `<|end_message|>`, and `<|content_model_end_sampling|>`.
 /// Buffers partial marker prefixes split across chunks so markers never leak into output.
+/// Only `<|content_model_end_sampling|>` (EOS 200006) ends sampling; `<|end_message|>` closes
+/// the current block (e.g. thinking) and transitions to `Between` so the following
+/// `<|message_model|><|content_text|>...` answer streams intact!
 pub struct InklingStreamParser {
     phase: StreamPhase,
     pending: String,
     hit_stop_marker: bool,
 }
 
-const STREAM_MARKERS: [&str; 4] = [
+const STREAM_MARKERS: [&str; 5] = [
+    "<|message_model|>",
     "<|content_thinking|>",
     "<|content_text|>",
     "<|content_model_end_sampling|>",
@@ -216,7 +222,7 @@ impl InklingStreamParser {
         match phase {
             StreamPhase::Thinking => reasoning.push_str(seg),
             StreamPhase::Initial | StreamPhase::Text => content.push_str(seg),
-            StreamPhase::Finished => {}
+            StreamPhase::Between | StreamPhase::Finished => {}
         }
     }
 
@@ -267,13 +273,22 @@ impl InklingStreamParser {
                 let rest = self.pending[after..].to_string();
                 self.pending = rest;
                 match marker {
+                    "<|message_model|>" => {
+                        if self.phase != StreamPhase::Finished {
+                            self.phase = StreamPhase::Between;
+                        }
+                    }
                     "<|content_thinking|>" => {
                         self.phase = StreamPhase::Thinking;
                     }
                     "<|content_text|>" => {
                         self.phase = StreamPhase::Text;
                     }
-                    "<|content_model_end_sampling|>" | "<|end_message|>" => {
+                    "<|end_message|>" => {
+                        // Block terminator (e.g. end of thinking or text block), NOT turn EOS.
+                        self.phase = StreamPhase::Between;
+                    }
+                    "<|content_model_end_sampling|>" => {
                         self.phase = StreamPhase::Finished;
                         self.hit_stop_marker = true;
                         self.pending.clear();
@@ -323,7 +338,7 @@ impl InklingStreamParser {
 fn split_inkling_output(raw: &str) -> (Option<String>, String) {
     let trim_stops = |s: &str| -> String {
         let mut out = s;
-        for stop in ["<|content_model_end_sampling|>", "<|end_message|>"] {
+        for stop in ["<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>"] {
             if let Some((head, _)) = out.split_once(stop) {
                 out = head;
             }
@@ -335,6 +350,7 @@ fn split_inkling_output(raw: &str) -> (Option<String>, String) {
         let thought_raw = before_text
             .strip_prefix("<|content_thinking|>")
             .unwrap_or(before_text)
+            .replace("<|message_model|>", "")
             .replace("<|content_thinking|>", "");
         let thought = trim_stops(&thought_raw);
         let content = trim_stops(after_text);
@@ -342,6 +358,7 @@ fn split_inkling_output(raw: &str) -> (Option<String>, String) {
         (reasoning, content)
     } else {
         let cleaned = raw
+            .replace("<|message_model|>", "")
             .replace("<|content_thinking|>", "")
             .replace("<|content_text|>", "");
         (None, trim_stops(&cleaned))
@@ -732,6 +749,16 @@ fn handle_client(
 
                         let stopped = !req.ignore_eos && (res.hit_eos || parser.hit_stop_marker());
                         let finish_reason = if stopped { "stop" } else { "length" };
+                        eprintln!(
+                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} finish={}",
+                            prompt_ids.len(),
+                            res.generated_tokens.len(),
+                            res.cached_prompt_tokens,
+                            res.ttft_ms,
+                            res.decode_tps,
+                            res.mean_accept_len,
+                            finish_reason
+                        );
                         let final_chunk = json!({
                             "id": "chatcmpl-inkling-gb10",
                             "object": "chat.completion.chunk",
@@ -769,9 +796,7 @@ fn handle_client(
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
                         let (reasoning_content, text) = split_inkling_output(&raw_text);
                         let stopped = !req.ignore_eos
-                            && (res.hit_eos
-                                || raw_text.contains("<|content_model_end_sampling|>")
-                                || raw_text.contains("<|end_message|>"));
+                            && (res.hit_eos || raw_text.contains("<|content_model_end_sampling|>"));
                         let finish_reason = if stopped { "stop" } else { "length" };
                         let mut message = Map::new();
                         message.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -884,6 +909,39 @@ mod tests {
         }
         assert_eq!(reasoning, "step αβγ ");
         assert_eq!(content, "Answer: 42 🚀");
+        assert!(p.hit_stop_marker());
+    }
+
+    #[test]
+    fn stream_parser_emits_text_after_thinking_end_message() {
+        let mut p = InklingStreamParser::new();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let chunks = [
+            "<|content_thinking|>plan ",
+            "step<|end_mes",
+            "sage|><|message_",
+            "model|><|content_text|>def foo():\n    return 1",
+            "<|end_message|><|content_model_end_sampling|>",
+        ];
+        for ch in chunks {
+            let (r, c) = p.push(ch);
+            if let Some(rs) = r {
+                reasoning.push_str(&rs);
+            }
+            if let Some(cs) = c {
+                content.push_str(&cs);
+            }
+        }
+        let (fr, fc) = p.finish();
+        if let Some(rs) = fr {
+            reasoning.push_str(&rs);
+        }
+        if let Some(cs) = fc {
+            content.push_str(&cs);
+        }
+        assert_eq!(reasoning, "plan step");
+        assert_eq!(content, "def foo():\n    return 1");
         assert!(p.hit_stop_marker());
     }
 

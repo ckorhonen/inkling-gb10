@@ -18,7 +18,9 @@ pub const DEFAULT_DFLASH2_V5_DIR: &str =
     "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/drafter";
 
 /// Maximum speculative verify width supported by the CUDA runtime (`inkling_runtime.cu` `MAX_BM`).
-pub const MAX_VERIFY_M: usize = 16;
+/// Runtime gate for maximum speculative verify width (capped at 8 in R18 so SAM-16 does not
+/// pay M=12/16 MoE DRAM reads on GB10; flip back to 16 only if a faster MoE kernel justifies it).
+pub const MAX_VERIFY_M: usize = 8;
 
 /// Maximum verbatim suffix-match (SAM-16) verify width (1 anchor + 15 continuation tokens).
 /// Safe under the SWA-2048 physical ring (Z3 Theorem #2 allows up to M=1024).
@@ -60,7 +62,7 @@ impl RollingSuffixMatcher {
     }
 
     /// Maximum SAM verify width currently enabled by the target runtime (`MAX_VERIFY_M`).
-    /// Returns `8` today; automatically becomes `16` once `MAX_VERIFY_M` is flipped to `16`.
+    /// Returns `8` in R18; set `MAX_VERIFY_M` to `16` to re-enable SAM-16.
     #[inline]
     pub const fn max_sam_verify_m() -> usize {
         MAX_VERIFY_M
@@ -375,8 +377,9 @@ fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<
 }
 
 /// Maximum number of tokens that may be written past a saved prefix checkpoint
-/// without overwriting any live slot in the 2048-slot physical SWA ring (logical window = 1024).
-pub const PREFIX_CACHE_MAX_DELTA: usize = 1024;
+/// without overwriting any live slot in the 2048-slot physical SWA ring
+/// (logical window = 1024, speculative overhang <= MAX_SAM_VERIFY_M = 16 -> 2048 - 1024 - 16 = 1008).
+pub const PREFIX_CACHE_MAX_DELTA: usize = 1008;
 
 /// Metadata for a single 0-ULP exact GPU prefix-cache checkpoint slot.
 #[derive(Debug, Clone, Default)]
@@ -785,7 +788,12 @@ impl InklingEngineRuntime {
         let st_path = drafter_dir.join("model.safetensors");
         let st = SafeTensorsFile::open(&st_path)
             .with_context(|| format!("failed opening {}", st_path.display()))?;
-        let hot_ids = load_hot_vocab_ids(hot_vocab_path, 65_536)?;
+        let hot_limit = std::env::var("INKLING_HOT_VOCAB_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| (1024..=200_058).contains(&n))
+            .unwrap_or(65_536);
+        let hot_ids = load_hot_vocab_ids(hot_vocab_path, hot_limit)?;
 
         let layer_up = |l: usize| -> Result<InklingDFlash2V5LayerUpload> {
             let p = format!("layers.{}", l);
@@ -1215,7 +1223,7 @@ impl InklingEngineRuntime {
             }
             if !used_sam {
                 if ddtree_active {
-                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, 16)?;
+                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, MAX_VERIFY_M)?;
                     mean_margin = tree.mean_margin;
                     tree_opt = Some(tree);
                 } else {
@@ -1598,6 +1606,7 @@ impl InklingEngineRuntime {
         let mut hit_eos = !ignore_eos && anchor_tok == eos;
 
         let mut pos = n;
+        let mut max_written_pos = pos;
         let mut verify_steps = 0usize;
         let mut total_accepted = 0usize;
         let mut accepted_ema = 5.0f64;
@@ -1621,7 +1630,7 @@ impl InklingEngineRuntime {
             }
             if !used_sam {
                 if ddtree_active {
-                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, 16)?;
+                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, MAX_VERIFY_M)?;
                     mean_margin = tree.mean_margin;
                     tree_opt = Some(tree);
                 } else {
@@ -1643,6 +1652,8 @@ impl InklingEngineRuntime {
                 pos + max_d + 1 <= max_kv_toks
             }) {
                 let verify_m = tree.node_count;
+                let max_d = tree.depth[..verify_m].iter().copied().max().unwrap_or(0) as usize;
+                max_written_pos = max_written_pos.max(pos + max_d + 1);
                 let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
                 self.gpu.forward_tree(
                     tree,
@@ -1726,6 +1737,7 @@ impl InklingEngineRuntime {
                 )
             };
 
+            max_written_pos = max_written_pos.max(pos + verify_m);
             let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
             self.gpu.forward_batch(
                 &draft_block[..verify_m],
@@ -1789,7 +1801,7 @@ impl InklingEngineRuntime {
         } else {
             1.0
         };
-        self.prefix_cache.update_max_written(pos);
+        self.prefix_cache.update_max_written(max_written_pos);
 
         Ok(StreamGenResult {
             generated_tokens: out,
@@ -2034,7 +2046,7 @@ mod tests {
         assert!(!pc.slots[0].valid);
         assert!(pc.slots[1].valid);
 
-        // Generating within SWA-2048 margin (<= 1024 past ckpt) keeps slot 1 valid.
+        // Generating within SWA-2048 speculative-safe margin (<= PREFIX_CACHE_MAX_DELTA = 1008 past ckpt) keeps slot 1 valid.
         pc.update_max_written(372 + PREFIX_CACHE_MAX_DELTA);
         assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), Some((1, 372)));
 

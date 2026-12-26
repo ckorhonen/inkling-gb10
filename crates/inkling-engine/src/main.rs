@@ -675,9 +675,25 @@ fn main() -> anyhow::Result<()> {
                     let needle_max_new = 256usize;
                     // Cold prefill measured on the speculative pass first.
                     let spec = rt.generate_speculative_dflash2(&pids, needle_max_new, -1, true)?;
+                    let (spec_spill_max, spec_spill_cap, spec_spill_ovf) = rt.gpu.kv12s_spill_stats();
                     let cold_prefill_tps = (pids.len() as f64) / (spec.ttft_ms / 1000.0).max(1e-6);
                     let (m1_toks, _m1_ttft, m1_tps) = rt.generate_greedy_graph(&pids, needle_max_new, -1)?;
+                    let (m1_spill_max, m1_spill_cap, m1_spill_ovf) = rt.gpu.kv12s_spill_stats();
+                    let kv12s_spill_max = spec_spill_max.max(m1_spill_max);
+                    let kv12s_spill_cap = spec_spill_cap.max(m1_spill_cap);
+                    let kv12s_spill_ovf = spec_spill_ovf + m1_spill_ovf;
                     let exact_parity = m1_toks == spec.generated_tokens;
+                    let first_diff = m1_toks
+                        .iter()
+                        .zip(spec.generated_tokens.iter())
+                        .position(|(a, b)| a != b)
+                        .or_else(|| {
+                            if m1_toks.len() != spec.generated_tokens.len() {
+                                Some(m1_toks.len().min(spec.generated_tokens.len()))
+                            } else {
+                                None
+                            }
+                        });
                     // On compact rungs past pos=1024 SWA ring wrap, also cross-check M=1 unbatched forward_token path!
                     let m1_seq_parity = if rung_idx == 0 && ctx_len <= 2048 {
                         let (seq_toks, _, _) = rt.generate_greedy(&pids, needle_max_new.min(16), -1)?;
@@ -695,7 +711,7 @@ fn main() -> anyhow::Result<()> {
                         format!(" | gen={:?}", s)
                     };
                     println!(
-                        "  [ctx={:6} / {:6} tok] prefill={:7.1} tok/s (TTFT {:7.1}ms) | decode={:6.2} tok/s (M=1 {:6.2}, alpha={:.2}, M_avg={:.2}) | parity={} (seq_m1={:?}) | needle={} ({:?}){}",
+                        "  [ctx={:6} / {:6} tok] prefill={:7.1} tok/s (TTFT {:7.1}ms) | decode={:6.2} tok/s (M=1 {:6.2}, alpha={:.2}, M_avg={:.2}) | parity={} (diff={:?}, seq_m1={:?}) | spill={}/{} (ovf={}) | needle={} ({:?}){}",
                         ctx_len,
                         pids.len(),
                         cold_prefill_tps,
@@ -705,7 +721,11 @@ fn main() -> anyhow::Result<()> {
                         spec.mean_accept_len,
                         spec.mean_verify_m,
                         exact_parity,
+                        first_diff,
                         m1_seq_parity,
+                        kv12s_spill_max,
+                        kv12s_spill_cap,
+                        kv12s_spill_ovf,
                         if needle_pass { "PASS" } else { "FAIL" },
                         needle,
                         fail_preview
@@ -718,11 +738,15 @@ fn main() -> anyhow::Result<()> {
                             "cold_prefill_tps": cold_prefill_tps,
                             "ttft_ms": spec.ttft_ms,
                             "decode_tps": spec.decode_tps,
+                            "first_diff": first_diff,
                             "m1_graph_decode_tps": m1_tps,
                             "mean_accept_len": spec.mean_accept_len,
                             "mean_verify_m": spec.mean_verify_m,
                             "exact_greedy_parity": exact_parity,
                             "m1_seq_parity": m1_seq_parity,
+                            "kv12s_spill_max": kv12s_spill_max,
+                            "kv12s_spill_cap": kv12s_spill_cap,
+                            "kv12s_spill_ovf": kv12s_spill_ovf,
                             "needle_code": needle,
                             "needle_pass": needle_pass,
                             "generated_text": gen_text,

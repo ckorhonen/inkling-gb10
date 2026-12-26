@@ -22,8 +22,8 @@ for f in verification/smt/*.smt2; do
   proved=$((proved + 1))
 done
 echo "  Verified ${proved}/${total} standalone Z3 SMT-LIB2 theorems (unsat QED)."
-if [[ "$total" -lt 6 ]]; then
-  echo "ERROR: expected at least 6 SMT theorems, found $total" >&2
+if [[ "$total" -lt 9 ]]; then
+  echo "ERROR: expected at least 9 SMT theorems, found $total" >&2
   exit 1
 fi
 
