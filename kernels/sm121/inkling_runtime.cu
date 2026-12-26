@@ -1107,6 +1107,12 @@ struct InklingRuntimeHandle {
     float* d_sconv_hist[RT_VISITS];
     float** d_sconv_state_ptrs; // [48] device table for 1-launch fused restore
     float** d_sconv_hist_ptrs;  // [48] device table for 1-launch fused restore
+    // 0-ULP Exact Prefix-Cache Checkpoints (2 slots: [0] = n-1 replay, [1] = n-128 shared prefix)
+    static constexpr int RT_NUM_PREFIX_CKPTS = 2;
+    float* d_sconv_ckpt_buf;          // [2 * RT_VISITS * RT_SCONV_CH * 3] (7.31 MiB contiguous)
+    float* d_sconv_ckpt[RT_NUM_PREFIX_CKPTS];
+    int32_t* d_kv12s_spill_ckpt_buf;  // [2 * RT_GLOBAL_VISITS * 2] (128 B contiguous)
+    int32_t* d_kv12s_spill_ckpt[RT_NUM_PREFIX_CKPTS];
     // Target feature taps at logical visits {5, 23, 41, 48}: [4, 16, 2304]
     float* d_t_feats;
     float* d_t_feats_compact;   // [4, accepted, 2304]
@@ -1581,6 +1587,18 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     }
     rt->d_sconv_state_ptrs = static_cast<float**>(gpu_alloc_copy(rt->sconv_state, RT_VISITS * sizeof(float*), rt->stream));
     rt->d_sconv_hist_ptrs = static_cast<float**>(gpu_alloc_copy(rt->d_sconv_hist, RT_VISITS * sizeof(float*), rt->stream));
+    // 0-ULP Exact Prefix-Cache Checkpoints (2 contiguous slots for SConv4 + KV12S spill counters)
+    constexpr size_t kSconvCkptElems = (size_t)RT_VISITS * RT_SCONV_CH * 3;
+    cudaMalloc(&rt->d_sconv_ckpt_buf, (size_t)InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS * kSconvCkptElems * sizeof(float));
+    for (int s = 0; s < InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS; ++s) {
+        rt->d_sconv_ckpt[s] = rt->d_sconv_ckpt_buf + (size_t)s * kSconvCkptElems;
+    }
+    constexpr int kSpillCntPerCkpt = RT_GLOBAL_VISITS * 2;
+    rt->d_kv12s_spill_ckpt_buf = static_cast<int32_t*>(gpu_alloc_copy(
+        nullptr, (size_t)InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS * kSpillCntPerCkpt * sizeof(int32_t), rt->stream));
+    for (int s = 0; s < InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS; ++s) {
+        rt->d_kv12s_spill_ckpt[s] = rt->d_kv12s_spill_ckpt_buf + (size_t)s * kSpillCntPerCkpt;
+    }
     cudaMalloc(&rt->d_t_feats, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
     cudaMalloc(&rt->d_t_feats_compact, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
     // R16-A: Enable ScalePal4 by default (disable via INKLING_DISABLE_SCALEPAL4=1 for A/B).
@@ -1664,6 +1682,73 @@ extern "C" int inkling_runtime_reset_kv(void* handle) {
     }
     cudaStreamSynchronize(rt->stream);
     return 0;
+}
+
+namespace inkling {
+
+// 1-launch coalesced save/restore between sconv_state[48] and contiguous prefix checkpoint slot.
+// Because our SWA ring has 2048 physical slots with logical window 1024, as long as
+// (max_written_pos - ckpt_pos) <= 1024 every target SWA/global/KV12S slot in the prefix is untouched.
+__global__ void copy_sconv_all48_ckpt_kernel(
+    float* const* __restrict__ state_ptrs, // [48] -> [RT_SCONV_CH * 3]
+    float* __restrict__ ckpt_buf,          // [48 * RT_SCONV_CH * 3]
+    int save_to_ckpt                       // 1: state -> ckpt, 0: ckpt -> state
+) {
+    constexpr int elems_per_visit = RT_SCONV_CH * 3;
+    int v = blockIdx.y;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= RT_VISITS || idx >= elems_per_visit) return;
+    float* st = state_ptrs[v];
+    float* ck = ckpt_buf + (size_t)v * elems_per_visit;
+    if (save_to_ckpt) {
+        ck[idx] = st[idx];
+    } else {
+        st[idx] = ck[idx];
+    }
+}
+
+} // namespace inkling
+
+extern "C" int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot) {
+    if (!handle || ckpt_slot < 0 || ckpt_slot >= InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->d_sconv_ckpt[ckpt_slot]) return -1;
+    constexpr int elems_per_visit = RT_SCONV_CH * 3;
+    copy_sconv_all48_ckpt_kernel<<<dim3((elems_per_visit + 255) / 256, RT_VISITS), 256, 0, rt->stream>>>(
+        rt->d_sconv_state_ptrs, rt->d_sconv_ckpt[ckpt_slot], 1);
+    if (rt->use_kv12s && rt->d_kv12s_spill_ckpt[ckpt_slot]) {
+        const int32_t* live_ptrs[RT_GLOBAL_VISITS * 2];
+        int32_t* ckpt_ptrs[RT_GLOBAL_VISITS * 2];
+        for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
+            live_ptrs[2 * g + 0] = rt->global_k_kv12_spill_cnt[g];
+            ckpt_ptrs[2 * g + 0] = rt->d_kv12s_spill_ckpt[ckpt_slot] + (2 * g + 0);
+            live_ptrs[2 * g + 1] = rt->global_v_kv12_spill_cnt[g];
+            ckpt_ptrs[2 * g + 1] = rt->d_kv12s_spill_ckpt[ckpt_slot] + (2 * g + 1);
+        }
+        launch_snap_kv12s_spill_cnt_all8(live_ptrs, ckpt_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot) {
+    if (!handle || ckpt_slot < 0 || ckpt_slot >= InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->d_sconv_ckpt[ckpt_slot]) return -1;
+    constexpr int elems_per_visit = RT_SCONV_CH * 3;
+    copy_sconv_all48_ckpt_kernel<<<dim3((elems_per_visit + 255) / 256, RT_VISITS), 256, 0, rt->stream>>>(
+        rt->d_sconv_state_ptrs, rt->d_sconv_ckpt[ckpt_slot], 0);
+    if (rt->use_kv12s && rt->d_kv12s_spill_ckpt[ckpt_slot]) {
+        const int32_t* ckpt_ptrs[RT_GLOBAL_VISITS * 2];
+        int32_t* live_ptrs[RT_GLOBAL_VISITS * 2];
+        for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
+            ckpt_ptrs[2 * g + 0] = rt->d_kv12s_spill_ckpt[ckpt_slot] + (2 * g + 0);
+            live_ptrs[2 * g + 0] = rt->global_k_kv12_spill_cnt[g];
+            ckpt_ptrs[2 * g + 1] = rt->d_kv12s_spill_ckpt[ckpt_slot] + (2 * g + 1);
+            live_ptrs[2 * g + 1] = rt->global_v_kv12_spill_cnt[g];
+        }
+        launch_snap_kv12s_spill_cnt_all8(ckpt_ptrs, live_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int inkling_runtime_upload_root(
@@ -2009,6 +2094,8 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     }
     rt->tree_graph_cache.clear();
     if (rt->d_tree_meta) cudaFree(rt->d_tree_meta);
+    if (rt->d_sconv_ckpt_buf) cudaFree(rt->d_sconv_ckpt_buf);
+    if (rt->d_kv12s_spill_ckpt_buf) cudaFree(rt->d_kv12s_spill_ckpt_buf);
     for (int p = 0; p < RT_PHYS_LAYERS; ++p) {
         if (rt->layers[p].has_pal4) {
             scalepal4_destroy(&rt->layers[p].w13_pal4);

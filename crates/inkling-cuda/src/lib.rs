@@ -217,6 +217,8 @@ extern "C" {
         use_kv12s: i32,
     ) -> *mut c_void;
     fn inkling_runtime_reset_kv(handle: *mut c_void) -> i32;
+    fn inkling_runtime_save_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
+    fn inkling_runtime_restore_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
     fn inkling_runtime_upload_root(
         handle: *mut c_void,
         embed: *const u8,
@@ -406,6 +408,34 @@ impl GpuRuntime {
         }
         #[cfg(not(has_cuda_sm121))]
         Err(CudaError::NotAvailable)
+    }
+
+    pub fn save_prefix_ckpt(&mut self, ckpt_slot: i32) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_save_prefix_ckpt(self.handle, ckpt_slot) };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = ckpt_slot;
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn restore_prefix_ckpt(&mut self, ckpt_slot: i32) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_restore_prefix_ckpt(self.handle, ckpt_slot) };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = ckpt_slot;
+            Err(CudaError::NotAvailable)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

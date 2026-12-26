@@ -374,6 +374,119 @@ fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<
     Ok(Vec::new())
 }
 
+/// Maximum number of tokens that may be written past a saved prefix checkpoint
+/// without overwriting any live slot in the 2048-slot physical SWA ring (logical window = 1024).
+pub const PREFIX_CACHE_MAX_DELTA: usize = 1024;
+
+/// Metadata for a single 0-ULP exact GPU prefix-cache checkpoint slot.
+#[derive(Debug, Clone, Default)]
+pub struct PrefixCkptMeta {
+    pub valid: bool,
+    pub tokens: Vec<u32>,
+    pub adapter_slot: i32,
+    pub cache_salt: Option<String>,
+    pub max_written_pos: usize,
+}
+
+/// Two-slot `cache_salt`-isolated prefix-cache tracker matching `InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS`.
+/// - Slot 0: `n - 1` checkpoint (immediate replay / exact shared prefix).
+/// - Slot 1: `n - 128` checkpoint when `n >= 256` (shared-prefix 2-hop needle queries).
+#[derive(Debug, Clone, Default)]
+pub struct PrefixCacheState {
+    pub slots: [PrefixCkptMeta; 2],
+}
+
+impl PrefixCacheState {
+    pub fn find_best_hit(
+        &self,
+        prompt_ids: &[u32],
+        adapter_slot: i32,
+        cache_salt: Option<&str>,
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            if !s.valid || s.tokens.is_empty() {
+                continue;
+            }
+            if s.adapter_slot != adapter_slot {
+                continue;
+            }
+            if s.cache_salt.as_deref() != cache_salt {
+                continue;
+            }
+            if s.max_written_pos.saturating_sub(s.tokens.len()) > PREFIX_CACHE_MAX_DELTA {
+                continue;
+            }
+            if prompt_ids.len() <= s.tokens.len() {
+                continue;
+            }
+            if prompt_ids[..s.tokens.len()] == s.tokens[..] {
+                let len = s.tokens.len();
+                if best.is_none_or(|(_, best_len)| len > best_len) {
+                    best = Some((idx, len));
+                }
+            }
+        }
+        best
+    }
+
+    pub fn invalidate_all(&mut self) {
+        for s in &mut self.slots {
+            s.valid = false;
+            s.tokens.clear();
+            s.cache_salt = None;
+            s.max_written_pos = 0;
+        }
+    }
+
+    /// Restoring `restored_slot` will overwrite KV/spill/SWA positions starting at its length,
+    /// so invalidate any other checkpoint strictly longer than the restored position.
+    pub fn on_restore(&mut self, restored_slot: usize) {
+        let restored_len = self.slots[restored_slot].tokens.len();
+        for (idx, s) in self.slots.iter_mut().enumerate() {
+            if idx != restored_slot && s.valid && s.tokens.len() > restored_len {
+                s.valid = false;
+                s.tokens.clear();
+                s.cache_salt = None;
+                s.max_written_pos = 0;
+            }
+        }
+    }
+
+    pub fn record_save(
+        &mut self,
+        slot_idx: usize,
+        tokens: &[u32],
+        adapter_slot: i32,
+        cache_salt: Option<&str>,
+    ) {
+        let s = &mut self.slots[slot_idx];
+        s.valid = !tokens.is_empty();
+        s.tokens.clear();
+        s.tokens.extend_from_slice(tokens);
+        s.adapter_slot = adapter_slot;
+        s.cache_salt = cache_salt.map(|v| v.to_string());
+        s.max_written_pos = tokens.len();
+    }
+
+    pub fn update_max_written(&mut self, final_pos: usize) {
+        for s in &mut self.slots {
+            if !s.valid {
+                continue;
+            }
+            if final_pos > s.max_written_pos {
+                s.max_written_pos = final_pos;
+            }
+            if s.max_written_pos.saturating_sub(s.tokens.len()) > PREFIX_CACHE_MAX_DELTA {
+                s.valid = false;
+                s.tokens.clear();
+                s.cache_salt = None;
+                s.max_written_pos = 0;
+            }
+        }
+    }
+}
+
 pub struct InklingEngineRuntime {
     pub budget: MemoryBudgetPlan,
     pub gpu: GpuRuntime,
@@ -383,6 +496,7 @@ pub struct InklingEngineRuntime {
     pub dflash_loaded: bool,
     pub drafter_kind: &'static str,
     pub ddtree: bool,
+    pub prefix_cache: PrefixCacheState,
 }
 
 /// Returns true when `INKLING_DDTREE=1` is set in the environment.
@@ -437,6 +551,16 @@ pub struct SpecDecodeMetrics {
     pub sam_hits: usize,
     pub mean_draft_ms: f64,
     pub mean_verify_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamGenResult {
+    pub generated_tokens: Vec<u32>,
+    pub ttft_ms: f64,
+    pub decode_tps: f64,
+    pub mean_accept_len: Option<f64>,
+    pub cached_prompt_tokens: usize,
+    pub hit_eos: bool,
 }
 
 impl InklingEngineRuntime {
@@ -611,6 +735,7 @@ impl InklingEngineRuntime {
             dflash_loaded: false,
             drafter_kind: "none",
             ddtree: ddtree_env_enabled(),
+            prefix_cache: PrefixCacheState::default(),
         })
     }
 
@@ -852,6 +977,7 @@ impl InklingEngineRuntime {
         let t0 = Instant::now();
         self.gpu.swap_inplace_adapter(slot)?;
         self.active_inplace_slot = slot;
+        self.prefix_cache.invalidate_all();
         Ok(t0.elapsed().as_secs_f64() * 1000.0)
     }
 
@@ -862,6 +988,7 @@ impl InklingEngineRuntime {
         adapter_slot: i32,
     ) -> Result<(u32, Vec<f32>)> {
         anyhow::ensure!(!tokens.is_empty(), "tokens must be non-empty");
+        self.prefix_cache.invalidate_all();
         self.gpu.reset_kv()?;
         for (pos, &tok) in tokens[..tokens.len() - 1].iter().enumerate() {
             let _ = self.gpu.forward_token(tok, pos, adapter_slot, false, None)?;
@@ -885,6 +1012,7 @@ impl InklingEngineRuntime {
         adapter_slot: i32,
     ) -> Result<(Vec<u32>, f64, f64)> {
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.prefix_cache.invalidate_all();
         self.gpu.reset_kv()?;
 
         let t0 = Instant::now();
@@ -928,6 +1056,7 @@ impl InklingEngineRuntime {
         adapter_slot: i32,
     ) -> Result<(Vec<u32>, f64, f64)> {
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.prefix_cache.invalidate_all();
         self.gpu.reset_kv()?;
 
         let t0 = Instant::now();
@@ -1010,6 +1139,7 @@ impl InklingEngineRuntime {
     ) -> Result<SpecDecodeMetrics> {
         anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.prefix_cache.invalidate_all();
         self.gpu.reset_kv()?;
 
         // 1. Fast M=8 chunked prefill, injecting all prompt target features into DFlash2 KV cache!
@@ -1064,7 +1194,7 @@ impl InklingEngineRuntime {
         let mut accepted_ema = 5.0f64; // optimistic warm start (M=8)
 
         let sam_cap_m = RollingSuffixMatcher::max_sam_verify_m();
-        let ddtree_active = enable_ddtree && self.drafter_kind == "dflash2_v5";
+        let ddtree_active = enable_ddtree && self.drafter_kind == "dflash2-v5-fp8";
         let t_dec = Instant::now();
         while out.len() < max_new_tokens && anchor_tok != eos {
             // 2. Propose candidate tokens: O(1) hash-indexed 12->8->4-gram SAM-16 first, else DDTree/DFlash2!
@@ -1259,6 +1389,415 @@ impl InklingEngineRuntime {
             sam_hits,
             mean_draft_ms: if verify_steps > 0 { total_draft_ms / verify_steps as f64 } else { 0.0 },
             mean_verify_ms: if verify_steps > 0 { total_verify_ms / verify_steps as f64 } else { 0.0 },
+        })
+    }
+
+    fn prefill_range(
+        &mut self,
+        prompt_tokens: &[u32],
+        start_pos: usize,
+        end_pos: usize,
+        adapter_slot: i32,
+        inject_dflash_ctx: bool,
+    ) -> Result<()> {
+        let mut pos = start_pos;
+        while end_pos.saturating_sub(pos) >= 64 {
+            let chunk = (end_pos - pos).min(1024);
+            self.gpu.prefill_chunk(
+                &prompt_tokens[pos..pos + chunk],
+                pos,
+                adapter_slot,
+                inject_dflash_ctx,
+            )?;
+            pos += chunk;
+        }
+        while pos < end_pos {
+            let chunk = (end_pos - pos).min(8);
+            self.gpu.forward_batch(
+                &prompt_tokens[pos..pos + chunk],
+                pos,
+                adapter_slot,
+                false,
+                false,
+                inject_dflash_ctx,
+                None,
+            )?;
+            pos += chunk;
+        }
+        Ok(())
+    }
+
+    /// Prefill `prompt_tokens` using 0-ULP `cache_salt`-isolated prefix-cache checkpoints
+    /// (slot 1 at `n - 128` when `n >= 256`, slot 0 at `n - 1` when `n >= 2`).
+    /// Returns `(first_tok, last_f_rnn_idx, cached_prompt_tokens)`.
+    fn prefill_prompt_with_prefix_cache(
+        &mut self,
+        prompt_tokens: &[u32],
+        adapter_slot: i32,
+        cache_salt: Option<&str>,
+        inject_dflash_ctx: bool,
+    ) -> Result<(u32, usize, usize)> {
+        let n = prompt_tokens.len();
+        let mut cached_prompt_tokens = 0usize;
+        let mut pos = 0usize;
+
+        if let Some((slot_idx, hit_len)) =
+            self.prefix_cache.find_best_hit(prompt_tokens, adapter_slot, cache_salt)
+        {
+            self.gpu.restore_prefix_ckpt(slot_idx as i32)?;
+            self.prefix_cache.on_restore(slot_idx);
+            pos = hit_len;
+            cached_prompt_tokens = hit_len;
+        } else {
+            self.gpu.reset_kv()?;
+            self.prefix_cache.invalidate_all();
+        }
+
+        if n >= 256 {
+            let mid = n - 128;
+            if pos < mid {
+                self.prefill_range(prompt_tokens, pos, mid, adapter_slot, inject_dflash_ctx)?;
+                pos = mid;
+                self.gpu.save_prefix_ckpt(1)?;
+                self.prefix_cache.record_save(1, &prompt_tokens[..mid], adapter_slot, cache_salt);
+            }
+        }
+
+        if n >= 2 && pos < n - 1 {
+            self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
+            self.gpu.save_prefix_ckpt(0)?;
+            self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
+        }
+
+        let mut argmax = [0u32; 1];
+        self.gpu.forward_batch(
+            &prompt_tokens[n - 1..n],
+            n - 1,
+            adapter_slot,
+            true,
+            false,
+            inject_dflash_ctx,
+            Some(&mut argmax),
+        )?;
+        Ok((argmax[0], 0, cached_prompt_tokens))
+    }
+
+    /// True token-streaming M=1 CUDA-Graph greedy decode with 0-ULP `cache_salt`-isolated prefix caching.
+    pub fn generate_greedy_graph_stream(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        ignore_eos: bool,
+        cache_salt: Option<&str>,
+        on_tokens: &mut dyn FnMut(&[u32]),
+    ) -> Result<StreamGenResult> {
+        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        let t0 = Instant::now();
+        let (mut cur_tok, _last_f_rnn_idx, cached_prompt_tokens) =
+            self.prefill_prompt_with_prefix_cache(prompt_tokens, adapter_slot, cache_salt, false)?;
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let n = prompt_tokens.len();
+        if max_new_tokens == 0 {
+            self.prefix_cache.update_max_written(n);
+            return Ok(StreamGenResult {
+                generated_tokens: Vec::new(),
+                ttft_ms,
+                decode_tps: 0.0,
+                mean_accept_len: None,
+                cached_prompt_tokens,
+                hit_eos: false,
+            });
+        }
+
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+        let mut out = Vec::with_capacity(max_new_tokens);
+        out.push(cur_tok);
+        on_tokens(&[cur_tok]);
+        let mut hit_eos = !ignore_eos && cur_tok == eos;
+
+        let t_dec = Instant::now();
+        let mut pos = n;
+        while out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
+            let tok_arr = [cur_tok];
+            let mut pred = [0u32; 1];
+            self.gpu.forward_batch(&tok_arr, pos, adapter_slot, true, false, false, Some(&mut pred))?;
+            cur_tok = pred[0];
+            out.push(cur_tok);
+            on_tokens(&[cur_tok]);
+            pos += 1;
+            if !ignore_eos && cur_tok == eos {
+                hit_eos = true;
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let decode_tps = if out.len() > 1 {
+            (out.len() - 1) as f64 / dec_s
+        } else {
+            1000.0 / ttft_ms.max(1e-3)
+        };
+        self.prefix_cache.update_max_written(pos);
+
+        Ok(StreamGenResult {
+            generated_tokens: out,
+            ttft_ms,
+            decode_tps,
+            mean_accept_len: None,
+            cached_prompt_tokens,
+            hit_eos,
+        })
+    }
+
+    /// True token-streaming DFlash2 + SAM-16 (+ optional DDTree) speculative decode
+    /// with 0-ULP `cache_salt`-isolated prefix caching and `ignore_eos` support.
+    pub fn generate_speculative_stream(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        ignore_eos: bool,
+        cache_salt: Option<&str>,
+        on_tokens: &mut dyn FnMut(&[u32]),
+    ) -> Result<StreamGenResult> {
+        anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
+        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        let enable_sam = true;
+        let enable_ddtree = self.ddtree;
+
+        let t0 = Instant::now();
+        let (mut anchor_tok, mut last_f_rnn_idx, cached_prompt_tokens) =
+            self.prefill_prompt_with_prefix_cache(prompt_tokens, adapter_slot, cache_salt, true)?;
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let n = prompt_tokens.len();
+        if max_new_tokens == 0 {
+            self.prefix_cache.update_max_written(n);
+            return Ok(StreamGenResult {
+                generated_tokens: Vec::new(),
+                ttft_ms,
+                decode_tps: 0.0,
+                mean_accept_len: Some(1.0),
+                cached_prompt_tokens,
+                hit_eos: false,
+            });
+        }
+
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+        let mut history: Vec<u32> = Vec::with_capacity(n + max_new_tokens);
+        history.extend_from_slice(prompt_tokens);
+        history.push(anchor_tok);
+        let mut sam = RollingSuffixMatcher::new();
+        if enable_sam {
+            sam.sync_before_query(&history);
+        }
+
+        let mut out = Vec::with_capacity(max_new_tokens);
+        out.push(anchor_tok);
+        on_tokens(&[anchor_tok]);
+        let mut hit_eos = !ignore_eos && anchor_tok == eos;
+
+        let mut pos = n;
+        let mut verify_steps = 0usize;
+        let mut total_accepted = 0usize;
+        let mut accepted_ema = 5.0f64;
+        let sam_cap_m = RollingSuffixMatcher::max_sam_verify_m();
+        let ddtree_active = enable_ddtree && self.drafter_kind == "dflash2-v5-fp8";
+
+        let t_dec = Instant::now();
+        while out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
+            let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
+            let mut sam_len = 0usize;
+            let mut used_sam = false;
+            let mut mean_margin = 0.0f32;
+            let mut tree_opt = None;
+            if enable_sam {
+                sam.sync_before_query(&history);
+                if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
+                    draft_block = sam_draft;
+                    sam_len = len;
+                    used_sam = true;
+                }
+            }
+            if !used_sam {
+                if ddtree_active {
+                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, 16)?;
+                    mean_margin = tree.mean_margin;
+                    tree_opt = Some(tree);
+                } else {
+                    let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
+                    draft_block[..8].copy_from_slice(&toks);
+                    mean_margin = margin;
+                }
+            }
+
+            let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
+            let tokens_left = max_new_tokens.saturating_sub(out.len());
+
+            if let Some(tree) = tree_opt.as_ref().filter(|t| {
+                if t.is_linear() || tokens_left <= 2 {
+                    return false;
+                }
+                let max_d = t.depth[..t.node_count].iter().copied().max().unwrap_or(0) as usize;
+                let max_kv_toks = (self.budget.allocated_global_kv_pages.min(8192) as usize) * 128;
+                pos + max_d + 1 <= max_kv_toks
+            }) {
+                let verify_m = tree.node_count;
+                let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
+                self.gpu.forward_tree(
+                    tree,
+                    pos,
+                    adapter_slot,
+                    true,
+                    Some(&mut target_preds[..verify_m]),
+                )?;
+                verify_steps += 1;
+
+                let (mut win_path, bonus_tok) = walk_tree_greedy_accept(
+                    &tree.parent,
+                    &tree.tokens,
+                    &target_preds,
+                    verify_m,
+                );
+                if win_path.len() > tokens_left {
+                    win_path.truncate(tokens_left.max(1));
+                }
+                let accepted = win_path.len();
+                accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+
+                self.gpu.commit_tree_state(&win_path, pos, true)?;
+                pos += accepted;
+                last_f_rnn_idx = accepted - 1;
+                total_accepted += accepted;
+
+                let mut step_toks = [0u32; MAX_SAM_VERIFY_M];
+                let mut step_n = 0usize;
+                for &node_idx in &win_path[1..] {
+                    if out.len() >= max_new_tokens { break; }
+                    let tok = tree.tokens[node_idx as usize];
+                    out.push(tok);
+                    history.push(tok);
+                    step_toks[step_n] = tok;
+                    step_n += 1;
+                    if !ignore_eos && tok == eos {
+                        hit_eos = true;
+                        break;
+                    }
+                }
+                if (ignore_eos || !hit_eos) && out.len() < max_new_tokens {
+                    out.push(bonus_tok);
+                    history.push(bonus_tok);
+                    step_toks[step_n] = bonus_tok;
+                    step_n += 1;
+                    if !ignore_eos && bonus_tok == eos {
+                        hit_eos = true;
+                    }
+                }
+                if step_n > 0 {
+                    on_tokens(&step_toks[..step_n]);
+                }
+                anchor_tok = bonus_tok;
+                continue;
+            }
+
+            let verify_m = if let Some(tree) = tree_opt.as_ref() {
+                let tn = tree.node_count.min(MAX_SAM_VERIFY_M);
+                draft_block[..tn].copy_from_slice(&tree.tokens[..tn]);
+                let cap = remaining.min(tn);
+                GRAPH_VERIFY_WIDTHS
+                    .iter()
+                    .copied()
+                    .filter(|&w| w <= cap)
+                    .last()
+                    .unwrap_or(1)
+            } else {
+                let pos_probs = if !used_sam {
+                    self.gpu.dflash_last_draft_confidences()
+                } else {
+                    None
+                };
+                let max_step_m = if used_sam { sam_cap_m.min(sam_len) } else { 8 };
+                select_adaptive_verify_width_specdec(
+                    accepted_ema,
+                    used_sam,
+                    mean_margin,
+                    pos_probs.as_ref().map(|p| p.as_slice()),
+                    remaining.min(max_step_m),
+                )
+            };
+
+            let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
+            self.gpu.forward_batch(
+                &draft_block[..verify_m],
+                pos,
+                adapter_slot,
+                true,
+                true,
+                false,
+                Some(&mut target_preds[..verify_m]),
+            )?;
+            verify_steps += 1;
+
+            let mut accepted = 1usize;
+            while accepted < verify_m && target_preds[accepted - 1] == draft_block[accepted] {
+                accepted += 1;
+            }
+            let bonus_tok = target_preds[accepted - 1];
+            accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+
+            self.gpu.commit_spec_state(accepted, pos)?;
+            pos += accepted;
+            last_f_rnn_idx = accepted - 1;
+            total_accepted += accepted;
+
+            let mut step_toks = [0u32; MAX_SAM_VERIFY_M];
+            let mut step_n = 0usize;
+            for &tok in &draft_block[1..accepted] {
+                if out.len() >= max_new_tokens { break; }
+                out.push(tok);
+                history.push(tok);
+                step_toks[step_n] = tok;
+                step_n += 1;
+                if !ignore_eos && tok == eos {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if (ignore_eos || !hit_eos) && out.len() < max_new_tokens {
+                out.push(bonus_tok);
+                history.push(bonus_tok);
+                step_toks[step_n] = bonus_tok;
+                step_n += 1;
+                if !ignore_eos && bonus_tok == eos {
+                    hit_eos = true;
+                }
+            }
+            if step_n > 0 {
+                on_tokens(&step_toks[..step_n]);
+            }
+            anchor_tok = bonus_tok;
+        }
+
+        let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let decode_tps = if out.len() > 1 {
+            (out.len() - 1) as f64 / dec_s
+        } else {
+            1000.0 / ttft_ms.max(1e-3)
+        };
+        let mean_accept_len = if verify_steps > 0 {
+            total_accepted as f64 / verify_steps as f64
+        } else {
+            1.0
+        };
+        self.prefix_cache.update_max_written(pos);
+
+        Ok(StreamGenResult {
+            generated_tokens: out,
+            ttft_ms,
+            decode_tps,
+            mean_accept_len: Some(mean_accept_len),
+            cached_prompt_tokens,
+            hit_eos,
         })
     }
 }
@@ -1463,5 +2002,44 @@ mod tests {
         let (wp, bonus) = walk_tree_greedy_accept(&full_parent, &full_toks, &full_preds, 9);
         assert_eq!(wp, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(bonus, 18);
+    }
+
+    #[test]
+    fn prefix_cache_salt_isolation_and_swa_window_safety() {
+        use super::{PrefixCacheState, PREFIX_CACHE_MAX_DELTA};
+        let mut pc = PrefixCacheState::default();
+        let prompt_a: Vec<u32> = (0..500).collect();
+
+        // Save slot 1 at n - 128 (372) and slot 0 at n - 1 (499) under salt "run-1".
+        pc.record_save(1, &prompt_a[..372], -1, Some("run-1"));
+        pc.record_save(0, &prompt_a[..499], -1, Some("run-1"));
+
+        // Exact replay with same salt hits slot 0 (longest match = 499).
+        assert_eq!(pc.find_best_hit(&prompt_a, -1, Some("run-1")), Some((0, 499)));
+
+        // Different salt OR None MUST NEVER hit!
+        assert_eq!(pc.find_best_hit(&prompt_a, -1, Some("run-2")), None);
+        assert_eq!(pc.find_best_hit(&prompt_a, -1, None), None);
+
+        // Different adapter slot MUST NEVER hit!
+        assert_eq!(pc.find_best_hit(&prompt_a, 0, Some("run-1")), None);
+
+        // Shared-prefix 2-hop needle diverging at token 400 hits slot 1 (372).
+        let mut prompt_b = prompt_a.clone();
+        prompt_b[400] = 9999;
+        assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), Some((1, 372)));
+
+        // Restoring slot 1 invalidates longer slot 0, preserving slot 1.
+        pc.on_restore(1);
+        assert!(!pc.slots[0].valid);
+        assert!(pc.slots[1].valid);
+
+        // Generating within SWA-2048 margin (<= 1024 past ckpt) keeps slot 1 valid.
+        pc.update_max_written(372 + PREFIX_CACHE_MAX_DELTA);
+        assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), Some((1, 372)));
+
+        // Writing 1 token past PREFIX_CACHE_MAX_DELTA invalidates slot 1.
+        pc.update_max_written(372 + PREFIX_CACHE_MAX_DELTA + 1);
+        assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), None);
     }
 }

@@ -255,6 +255,8 @@ typedef struct {
 void* inkling_runtime_create(int max_global_pages, int max_lora_slots);
 void* inkling_runtime_create_ex(int max_global_pages, int max_lora_slots, int use_pico12, int use_kv12s);
 int inkling_runtime_reset_kv(void* handle);
+int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot);
+int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot);
 int inkling_runtime_upload_root(
     void* handle,
     const void* embed, size_t embed_bytes,

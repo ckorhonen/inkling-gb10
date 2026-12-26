@@ -100,7 +100,7 @@ enum Commands {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
-    /// Launch the OpenAI-compatible Multi-LoRA HTTP/SSE server on DGX Spark GB10.
+    /// Launch the SparkModelBench Protocol-5 / OpenAI-compatible Multi-LoRA HTTP/SSE server on DGX Spark GB10.
     Serve {
         #[arg(long)]
         model_dir: PathBuf,
@@ -110,14 +110,16 @@ enum Commands {
         adapters: Vec<String>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        #[arg(long, default_value_t = 8889)]
+        #[arg(long, default_value_t = 8080)]
         port: u16,
-        #[arg(long, default_value_t = 262_144)]
-        min_context: u64,
+        #[arg(long = "max-seq-len", alias = "min-context", default_value_t = 262_144)]
+        max_seq_len: u64,
         #[arg(long, default_value_t = 16)]
         resident_loras: u32,
-        #[arg(long, value_enum, default_value_t = CliKvDtype::Bf16)]
+        #[arg(long, value_enum, default_value_t = CliKvDtype::Kv12s)]
         kv_dtype: CliKvDtype,
+        #[arg(long, default_value_t = false)]
+        ddtree: bool,
         #[arg(long, default_value_t = false)]
         no_pico12: bool,
     },
@@ -485,14 +487,15 @@ fn main() -> anyhow::Result<()> {
             adapters,
             host,
             port,
-            min_context,
+            max_seq_len,
             resident_loras,
             kv_dtype,
+            ddtree,
             no_pico12,
         } => {
             let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
-            req.min_global_kv_tokens = min_context;
-            req.max_global_kv_tokens = Some(min_context);
+            req.min_global_kv_tokens = max_seq_len;
+            req.max_global_kv_tokens = Some(max_seq_len);
             req.max_resident_loras = resident_loras;
             req.kv_dtype = match kv_dtype {
                 CliKvDtype::Bf16 => KvDtype::Bf16,
@@ -500,7 +503,8 @@ fn main() -> anyhow::Result<()> {
                 CliKvDtype::Kv12s => KvDtype::Kv12S,
             };
             let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
-            let drafter_ctx_cap = (min_context.min(262_144) as i32 + 1024).max(8192);
+            rt.ddtree = ddtree || runtime::ddtree_env_enabled();
+            let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
             if let Err(e) = rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), None, drafter_ctx_cap) {
                 eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({}); falling back to M=1 CUDA Graph", e);
             }
