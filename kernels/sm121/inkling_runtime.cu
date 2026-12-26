@@ -13,6 +13,7 @@
 
 #include "inkling_sm121.h"
 #include "inkling_pico12_kv12.cuh"
+#include "inkling_scalepal4.cuh"
 #include "inkling_prefill.cuh"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -23,6 +24,7 @@
 #include <cuda_fp16.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <map>
 #include <tuple>
@@ -96,6 +98,77 @@ void dflash_inject_context(DFlashDrafterGpu* df, const float* t_feats, int count
 void dflash_draft_block8(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, cudaStream_t stream);
 void dflash_draft_block8_conf(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
 int dflash_last_draft_confidences(const DFlashDrafterGpu* df, float* out_probs, int max_n);
+
+// R16: DDTree structs & forward declarations matching dflash2_drafter.cu & inkling_batch_verify.cu verbatim
+constexpr int D5_TREE_MAX_NODES = 16;
+struct D5TreeDraftOutput {
+    int32_t tokens[D5_TREE_MAX_NODES];
+    int8_t parent[D5_TREE_MAX_NODES];
+    int8_t depth[D5_TREE_MAX_NODES];
+    uint16_t anc_mask[D5_TREE_MAX_NODES];
+    float node_prob[D5_TREE_MAX_NODES];
+    int32_t node_count;
+    float mean_margin;
+};
+int dflash_draft_tree_v5_ex(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int anchor_tok,
+    int anchor_pos,
+    int max_nodes,
+    D5TreeDraftOutput* out_host,
+    cudaStream_t stream);
+
+struct TreeVerifyMeta {
+    int8_t parent[16];
+    int8_t depth[16];
+    uint16_t anc_mask[16];
+};
+struct TreeWinPath {
+    int8_t nodes[8];
+};
+__global__ void batch_sconv4_tree_kernel(
+    const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
+    const float* state, float* state_hist, __nv_bfloat16* dst,
+    TreeVerifyMeta meta, int M, int C, int n_heads, float inv_sqrt_scale);
+__global__ void batch_head_scale_l2_clip_tree_kernel(
+    __nv_bfloat16* x, const __nv_bfloat16* scale, float threshold,
+    const int32_t* d_pos_base, int apply_log_tau,
+    TreeVerifyMeta meta, int M, int n_heads, int dim);
+__global__ void batch_compute_rel_bias_tree_kernel(
+    const __nv_bfloat16* r_cur, const __nv_bfloat16* rel_proj,
+    const __nv_bfloat16* sinks, const int32_t* d_pos_base, float* rel_bias,
+    TreeVerifyMeta meta, int M);
+void launch_batch_causal_attn_tree_split_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* k_tree, const __nv_bfloat16* v_tree,
+    const int32_t* block_table, const int32_t* d_pos_base,
+    int is_swa, int num_splits, TreeVerifyMeta meta, int M,
+    float* partial_out, float* partial_m, float* partial_l, cudaStream_t stream);
+void launch_batch_causal_attn_kv12s_tree_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
+    const __nv_bfloat16* k_tree, const __nv_bfloat16* v_tree,
+    const int32_t* block_table, const int32_t* d_pos_base,
+    int num_splits, TreeVerifyMeta meta, int M,
+    float* partial_out, float* partial_m, float* partial_l, cudaStream_t stream);
+void launch_commit_tree_win_path_kv_bf16(
+    const __nv_bfloat16* k_tree, const __nv_bfloat16* v_tree,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    const int32_t* block_table, const int32_t* d_pos_base,
+    TreeWinPath win_path, int L, int is_swa, cudaStream_t stream);
+void launch_commit_tree_win_path_kv12s(
+    const __nv_bfloat16* k_tree, const __nv_bfloat16* v_tree,
+    Kv12sHead* k_heads, Kv12sSpill* k_spill_pool, int32_t* k_spill_cnt, int32_t* k_spill_overflow,
+    Kv12sHead* v_heads, Kv12sSpill* v_spill_pool, int32_t* v_spill_cnt, int32_t* v_spill_overflow,
+    int max_spill_slots, const int32_t* block_table, const int32_t* d_pos_base,
+    TreeWinPath win_path, int L, cudaStream_t stream);
+void launch_compact_t_feats_tree(
+    const float* t_feats_src, float* t_feats_dst,
+    TreeWinPath win_path, int M, int L, cudaStream_t stream);
 
 __global__ void batch_embed_rmsnorm_f32_kernel(const __nv_bfloat16* embed_table, const __nv_bfloat16* embed_norm, const int32_t* token_ids, float* out_f32, int M);
 __global__ void batch_rms_norm_f32_to_bf16_kernel(const float* x, const __nv_bfloat16* g, __nv_bfloat16* dst, int M, int hidden);
@@ -856,6 +929,10 @@ struct LayerWeightsGpu {
     uint8_t* w2_scale;
     float* w2_amax;
     float w2_outer_denom;
+    // R16-A: Lossless 4-bit palette-compressed NVFP4 block-16 scales (0-ULP exact, ON by default)
+    ScalePal4Gpu w13_pal4;
+    ScalePal4Gpu w2_pal4;
+    bool has_pal4;
 };
 
 struct LoraSlotGpu {
@@ -1041,6 +1118,12 @@ struct InklingRuntimeHandle {
     std::map<std::tuple<int, int, int, int, int, int, int>, cudaGraphExec_t> graph_cache;
     // R15: Blackwell L2 persistence window size (<= 12 MiB for d_b_partial_out); toggled off during prefill.
     size_t l2_persist_win_bytes;
+    // R16-A: ScalePal4 toggle (ON by default; set INKLING_DISABLE_SCALEPAL4=1 for A/B).
+    int use_scalepal4;
+    // R16-B: DDTree per-visit staging KV buffers ([16, 1024] BF16 each = 3.0 MiB total across 48 visits).
+    __nv_bfloat16* d_tree_k_stage[RT_VISITS];
+    __nv_bfloat16* d_tree_v_stage[RT_VISITS];
+    int last_tree_M;
 };
 
 static void* gpu_alloc_copy(const void* host_ptr, size_t nbytes, cudaStream_t stream) {
@@ -1307,11 +1390,19 @@ static void run_visit(
             L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
             rt->d_moe_out, 1, rt->stream);
     } else {
-        inkling_cuda_nvfp4_moe_layer(
-            rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
-            L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
-            L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
-            rt->d_moe_out, 1, 2, rt->stream);
+        if (L.has_pal4) {
+            inkling_cuda_nvfp4_moe_layer_pal4(
+                rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_moe_out, 1, rt->stream);
+        } else {
+            inkling_cuda_nvfp4_moe_layer(
+                rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
+                L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
+                rt->d_moe_out, 1, 2, rt->stream);
+        }
     }
 
     sconv4_decode_step_kernel<<<(RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
@@ -1490,8 +1581,19 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     rt->d_sconv_hist_ptrs = static_cast<float**>(gpu_alloc_copy(rt->d_sconv_hist, RT_VISITS * sizeof(float*), rt->stream));
     cudaMalloc(&rt->d_t_feats, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
     cudaMalloc(&rt->d_t_feats_compact, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
+    // R16-A: Enable ScalePal4 by default (disable via INKLING_DISABLE_SCALEPAL4=1 for A/B).
+    {
+        const char* dis_pal4 = getenv("INKLING_DISABLE_SCALEPAL4");
+        rt->use_scalepal4 = (dis_pal4 && dis_pal4[0] == '1' && dis_pal4[1] == '\0') ? 0 : 1;
+    }
+    // R16-B: Allocate 3.0 MiB DDTree staging KV buffers (48 visits x 16 nodes x 1024 dim x BF16 x {K,V}).
+    for (int v = 0; v < RT_VISITS; ++v) {
+        cudaMalloc(&rt->d_tree_k_stage[v], (size_t)BM * RT_KV_DIM * sizeof(__nv_bfloat16));
+        cudaMalloc(&rt->d_tree_v_stage[v], (size_t)BM * RT_KV_DIM * sizeof(__nv_bfloat16));
+    }
     rt->dflash = nullptr;
     rt->last_batch_M = 0;
+    rt->last_tree_M = 0;
     rt->last_pos_base = 0;
 
     // R15: Optional Blackwell L2 Cache Persistence (clamped to partial_bytes <= 12 MiB) for decode/verify reuse.
@@ -1694,6 +1796,23 @@ extern "C" int inkling_runtime_upload_layer(
         L.w2_scale = static_cast<uint8_t*>(gpu_alloc_copy(up->w2_scale, 128ull * 2304 * 72, rt->stream));
         L.w2_amax = static_cast<float*>(gpu_alloc_copy(up->w2_amax, 128 * 4, rt->stream));
         L.w2_outer_denom = up->w2_outer_denom;
+        // R16-A: Pack & upload lossless ScalePal4 copies while keeping raw w13_scale/w2_scale for prefill.
+        L.has_pal4 = false;
+        if (rt->use_scalepal4) {
+            int rc1 = scalepal4_pack_and_upload(
+                static_cast<const uint8_t*>(up->w13_scale), RT_NUM_EXPERTS, 2304, 144, &L.w13_pal4, rt->stream);
+            int rc2 = (rc1 == 0)
+                ? scalepal4_pack_and_upload(
+                    static_cast<const uint8_t*>(up->w2_scale), RT_NUM_EXPERTS, 2304, 72, &L.w2_pal4, rt->stream)
+                : rc1;
+            if (rc1 == 0 && rc2 == 0) {
+                L.has_pal4 = true;
+            } else {
+                scalepal4_destroy(&L.w13_pal4);
+                scalepal4_destroy(&L.w2_pal4);
+                fprintf(stderr, "[WARN] ScalePal4 pack/upload failed for phys layer %d (rc1=%d, rc2=%d); falling back to raw scales\n", phys, rc1, rc2);
+            }
+        }
     }
     cudaStreamSynchronize(rt->stream);
     return 0;
@@ -1876,6 +1995,17 @@ extern "C" void inkling_runtime_destroy(void* handle) {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     }
     rt->graph_cache.clear();
+    for (int p = 0; p < RT_PHYS_LAYERS; ++p) {
+        if (rt->layers[p].has_pal4) {
+            scalepal4_destroy(&rt->layers[p].w13_pal4);
+            scalepal4_destroy(&rt->layers[p].w2_pal4);
+            rt->layers[p].has_pal4 = false;
+        }
+    }
+    for (int v = 0; v < RT_VISITS; ++v) {
+        if (rt->d_tree_k_stage[v]) cudaFree(rt->d_tree_k_stage[v]);
+        if (rt->d_tree_v_stage[v]) cudaFree(rt->d_tree_v_stage[v]);
+    }
     if (rt->pf_scratch) prefill_scratch_destroy(rt->pf_scratch);
     if (rt->cublas) cublasDestroy(rt->cublas);
     cudaStreamDestroy(rt->stream);
@@ -2160,11 +2290,19 @@ static void batch_run_visit(
             L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
             rt->d_b_moe_out, M, rt->stream);
     } else {
-        inkling_cuda_nvfp4_moe_layer(
-            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-            L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
-            L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
-            rt->d_b_moe_out, M, 2, rt->stream);
+        if (L.has_pal4) {
+            inkling_cuda_nvfp4_moe_layer_pal4(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, M, rt->stream);
+        } else {
+            inkling_cuda_nvfp4_moe_layer(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, M, 2, rt->stream);
+        }
     }
 
     batch_sconv4_causal_kernel<<<(RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
@@ -2496,6 +2634,456 @@ extern "C" int inkling_runtime_dflash_last_draft_confidences(
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (!rt->dflash) return 0;
     return dflash_last_draft_confidences(rt->dflash, out_probs, max_n);
+}
+
+// ===========================================================================
+// R16-B: DDTree Verify (Read-Only SConv4 + Staging KV Isolation) & Commit
+// ===========================================================================
+namespace inkling {
+
+static void batch_run_visit_tree(
+    InklingRuntimeHandle* rt,
+    int M, int visit, int phys, int pass_idx,
+    int global_splits, int swa_splits,
+    int active_slot, TreeVerifyMeta meta,
+    int& num_blocks
+) {
+    const auto& L = rt->layers[phys];
+    const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
+    bool is_global = L.is_global;
+    size_t m_hid_bytes = (size_t)M * RT_HIDDEN * sizeof(float);
+
+    if (visit == 5) {
+        cudaMemcpyAsync(rt->d_t_feats + (size_t)0 * M * RT_HIDDEN, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    } else if (visit == 23) {
+        cudaMemcpyAsync(rt->d_t_feats + (size_t)1 * M * RT_HIDDEN, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    } else if (visit == 41) {
+        cudaMemcpyAsync(rt->d_t_feats + (size_t)2 * M * RT_HIDDEN, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    }
+
+    // 1. Attention Residuals DepthMix
+    float* inp_q = rt->d_b_cur;
+    float* inp_k = rt->d_b_cur;
+    float* inp_v = rt->d_b_cur;
+    if (phys > 0) {
+        int q_cnt = is_global ? 3 : 1;
+        batch_depth_mix_kernel<<<dim3(q_cnt, M), 256, 0, rt->stream>>>(
+            rt->d_b_blocks, rt->d_b_cur, rt->attn_res_attn_q[phys - 1], rt->d_b_mixed,
+            num_blocks, q_cnt, M, RT_HIDDEN);
+        inp_q = rt->d_b_mixed;
+        inp_k = is_global ? (rt->d_b_mixed + (size_t)M * RT_HIDDEN) : rt->d_b_mixed;
+        inp_v = is_global ? (rt->d_b_mixed + (size_t)2 * M * RT_HIDDEN) : rt->d_b_mixed;
+    }
+
+    // 2. Cross-pass loop control
+    if (pass_idx > 0) {
+        float* c_q = rt->d_b_mixed;
+        float* c_k = rt->d_b_mixed + (size_t)M * RT_HIDDEN;
+        float* c_v = rt->d_b_mixed + (size_t)2 * M * RT_HIDDEN;
+        batch_run_loop_control(rt, M, phys, 1, active_slot, inp_k, rt->d_b_msgs + (size_t)M * RT_HIDDEN, c_k);
+        batch_run_loop_control(rt, M, phys, 2, active_slot, inp_v, rt->d_b_msgs + (size_t)2 * M * RT_HIDDEN, c_v);
+        batch_run_loop_control(rt, M, phys, 0, active_slot, inp_q, rt->d_b_msgs, c_q);
+        inp_q = c_q; inp_k = c_k; inp_v = c_v;
+    }
+
+    // 3. Input RMSNorm
+    const __nv_bfloat16* bx_k = rt->d_b_norm_q;
+    const __nv_bfloat16* bx_v = rt->d_b_norm_q;
+    if (!is_global) {
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_q, L.attn_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+        if (pass_idx > 0) {
+            batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_k, L.attn_norm, rt->d_b_norm_k, M, RT_HIDDEN);
+            batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_v, L.attn_norm, rt->d_b_norm_v, M, RT_HIDDEN);
+            bx_k = rt->d_b_norm_k;
+            bx_v = rt->d_b_norm_v;
+        }
+    } else {
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_q, L.q_input_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_k, L.k_input_norm, rt->d_b_norm_k, M, RT_HIDDEN);
+        batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_v, L.v_input_norm, rt->d_b_norm_v, M, RT_HIDDEN);
+        bx_k = rt->d_b_norm_k;
+        bx_v = rt->d_b_norm_v;
+    }
+
+    // 4. Fused 6-Projection Dense GEMM (PICO12 or BF16) + Multi-LoRA SGMV
+    bool use_p12 = (rt->use_pico12 && rt->inplace_merged_slot < 0);
+    if (use_p12) {
+        launch_batch_fused_attn_6proj_pico12(
+            rt->d_b_norm_q, bx_k, bx_v,
+            L.wq_p12, L.wk_p12, L.wv_p12, L.wr_p12, L.gate_attn_p12, L.attn_sink_proj,
+            rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_r, rt->d_b_gate, rt->d_b_sinks,
+            M, rt->stream);
+    } else {
+        launch_batch_fused_attn_6proj(
+            rt->d_b_norm_q, bx_k, bx_v,
+            L.wq, L.wk, L.wv, L.wr, L.gate_attn, L.attn_sink_proj,
+            rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_r, rt->d_b_gate, rt->d_b_sinks,
+            M, rt->stream);
+    }
+    if (ls && ls->loaded && active_slot >= 0 && rt->inplace_merged_slot != active_slot) {
+        inkling_cuda_lora_qkvg_fused_batch_bf16(
+            rt->d_b_norm_q, bx_k, bx_v,
+            rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_gate,
+            ls->attn_a[phys][0], ls->attn_b[phys][0],
+            ls->attn_a[phys][1], ls->attn_b[phys][1],
+            ls->attn_a[phys][2], ls->attn_b[phys][2],
+            ls->attn_a[phys][3], ls->attn_b[phys][3],
+            ls->attn_scale, active_slot, M, RT_HIDDEN, ls->attn_rank, rt->stream);
+    }
+
+    // 5. Tree-aware SConv4 on K & V (live state strictly READ-ONLY; writes state_hist[0..M-1])
+    const float* st_visit = rt->sconv_state[visit];
+    float* hist_base = rt->d_sconv_hist[visit];
+    float* hist_k = hist_base;
+    float* hist_v = hist_base + (size_t)M * RT_KV_DIM * 3;
+    float* hist_a = hist_base + (size_t)M * (2 * RT_KV_DIM) * 3;
+    float* hist_m = hist_base + (size_t)M * (2 * RT_KV_DIM + RT_HIDDEN) * 3;
+
+    if (is_global) {
+        launch_dense_gemm_bf16(bx_k, L.k_sconv_proj, rt->d_b_dyn_bf16, M, 32, RT_HIDDEN, 1, rt->stream);
+        bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(rt->d_b_dyn_bf16, rt->d_b_dyn_f32, M * 32);
+        batch_sconv4_tree_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_k, L.k_sconv, rt->d_b_dyn_f32, st_visit, hist_k, rt->d_b_k_conv, meta, M, RT_KV_DIM, RT_KV_HEADS, 1.0f / 3.0f);
+
+        launch_dense_gemm_bf16(bx_v, L.v_sconv_proj, rt->d_b_dyn_bf16, M, 32, RT_HIDDEN, 1, rt->stream);
+        bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(rt->d_b_dyn_bf16, rt->d_b_dyn_f32, M * 32);
+        batch_sconv4_tree_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_v, L.v_sconv, rt->d_b_dyn_f32, st_visit + RT_KV_DIM * 3, hist_v, rt->d_b_v_conv, meta, M, RT_KV_DIM, RT_KV_HEADS, 1.0f / 3.0f);
+    } else {
+        const float inv_s5 = 1.0f / sqrtf(5.0f);
+        batch_sconv4_tree_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_k, L.k_sconv, nullptr, st_visit, hist_k, rt->d_b_k_conv, meta, M, RT_KV_DIM, RT_KV_HEADS, inv_s5);
+        batch_sconv4_tree_kernel<<<(RT_KV_DIM + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_v, L.v_sconv, nullptr, st_visit + RT_KV_DIM * 3, hist_v, rt->d_b_v_conv, meta, M, RT_KV_DIM, RT_KV_HEADS, inv_s5);
+    }
+
+    // 6. Tree-aware QK/R L2-Clip (pos_base + depth[m]) + V RMSNorm
+    batch_head_scale_l2_clip_tree_kernel<<<dim3(RT_Q_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_q, L.q_l2_clip, RT_QK_CLIP, rt->d_b_pos_base, is_global ? 1 : 0, meta, M, RT_Q_HEADS, RT_HEAD_DIM);
+    batch_head_scale_l2_clip_tree_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_k_conv, nullptr, RT_QK_CLIP, rt->d_b_pos_base, 0, meta, M, RT_KV_HEADS, RT_HEAD_DIM);
+    batch_head_rmsnorm_no_gamma_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_v_conv, M, RT_KV_HEADS, RT_HEAD_DIM);
+    batch_head_scale_l2_clip_tree_kernel<<<dim3(RT_Q_HEADS, M), 32, 0, rt->stream>>>(
+        rt->d_b_r, L.rel_l2_clip, RT_REL_CLIP, rt->d_b_pos_base, is_global ? 1 : 0, meta, M, RT_Q_HEADS, RT_D_REL);
+
+    // 7. Tree-aware Relative Bias
+    batch_compute_rel_bias_tree_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, M), 128, 0, rt->stream>>>(
+        rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_b_pos_base, rt->d_b_rel_bias, meta, M);
+
+    // 8. Stage K/V into per-visit staging buffers (0 live KV / KV12S spill mutations!) + Tree Attention
+    size_t kv_stage_bytes = (size_t)M * RT_KV_DIM * sizeof(__nv_bfloat16);
+    cudaMemcpyAsync(rt->d_tree_k_stage[visit], rt->d_b_k_conv, kv_stage_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    cudaMemcpyAsync(rt->d_tree_v_stage[visit], rt->d_b_v_conv, kv_stage_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+
+    if (is_global) {
+        int g_slot = visit / 6;
+        if (rt->use_kv12s) {
+            launch_batch_causal_attn_kv12s_tree_stage1(
+                rt->d_b_q, rt->d_b_rel_bias,
+                rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
+                rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
+                rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
+                rt->d_block_table, rt->d_b_pos_base, global_splits, meta, M,
+                rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, rt->stream);
+        } else {
+            launch_batch_causal_attn_tree_split_stage1(
+                rt->d_b_q, rt->d_b_rel_bias,
+                rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
+                rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
+                rt->d_block_table, rt->d_b_pos_base, 0, global_splits, meta, M,
+                rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, rt->stream);
+        }
+        batch_causal_attn_split_stage2<<<dim3(24, M), 128, 0, rt->stream>>>(
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, global_splits, rt->d_b_attn_out);
+    } else {
+        int l_slot = (visit / 6) * 5 + (visit % 6);
+        launch_batch_causal_attn_tree_split_stage1(
+            rt->d_b_q, rt->d_b_rel_bias,
+            rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+            rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
+            nullptr, rt->d_b_pos_base, 1, swa_splits, meta, M,
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, rt->stream);
+        batch_causal_attn_split_stage2<<<dim3(24, M), 128, 0, rt->stream>>>(
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, swa_splits, rt->d_b_attn_out);
+    }
+
+    // 9. Sigmoid Gate + Wo + Post-Attn Tree SConv4
+    mul_sigmoid_bf16_kernel<<<(M * RT_Q_DIM + 255) / 256, 256, 0, rt->stream>>>(rt->d_b_attn_out, rt->d_b_gate, M * RT_Q_DIM);
+    if (use_p12) {
+        launch_batch_dense_gemm_pico12(rt->d_b_attn_out, L.wo_p12, rt->d_b_wo_out, M, rt->stream);
+    } else {
+        launch_dense_gemm_bf16(rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1, rt->stream);
+    }
+    if (ls && ls->loaded) {
+        batch_apply_lora_if_active(rt, M, active_slot, rt->d_b_attn_out, rt->d_b_wo_out, ls->attn_a[phys][4], ls->attn_b[phys][4], ls->attn_scale, RT_Q_DIM, RT_HIDDEN, ls->attn_rank);
+    }
+    const float inv_s5 = 1.0f / sqrtf(5.0f);
+    batch_sconv4_tree_kernel<<<(RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_wo_out, L.attn_sconv, nullptr, st_visit + (2 * RT_KV_DIM) * 3, hist_a, rt->d_b_wo_conv, meta, M, RT_HIDDEN, 1, inv_s5);
+
+    // 10. AttnRes block boundary or in-place residual add
+    if (phys % 6 == 0) {
+        batch_rms_norm_f32_to_f32_kernel<<<M, 256, 0, rt->stream>>>(
+            rt->d_b_cur, rt->d_b_blocks + (size_t)num_blocks * M * RT_HIDDEN, M, RT_HIDDEN);
+        num_blocks++;
+        residual_add_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_cur, rt->d_b_wo_conv, rt->d_b_cur, 0, M * RT_HIDDEN);
+    } else {
+        residual_add_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_b_cur, rt->d_b_wo_conv, rt->d_b_cur, 1, M * RT_HIDDEN);
+    }
+
+    // 11. Batched MoE FFN (ScalePal4 when available) + Post-MLP Tree SConv4
+    batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
+        rt->d_b_blocks, rt->d_b_cur, rt->attn_res_mlp_q[phys], rt->d_b_mixed,
+        num_blocks, 1, M, RT_HIDDEN);
+    float* ffn_in = rt->d_b_mixed;
+    if (pass_idx > 0) {
+        batch_run_loop_control(rt, M, phys, 3, active_slot, rt->d_b_mixed, rt->d_b_msgs + (size_t)3 * M * RT_HIDDEN, rt->d_b_mixed + (size_t)M * RT_HIDDEN);
+        ffn_in = rt->d_b_mixed + (size_t)M * RT_HIDDEN;
+    }
+    batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(ffn_in, L.mlp_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+
+    batch_moe_router_logits_kernel<<<dim3(32, M), 128, 0, rt->stream>>>(
+        rt->d_b_norm_q, L.mlp_gate_w, L.mlp_gate_bias, rt->d_b_router_sig, rt->d_b_router_sel, M);
+    batch_moe_router_select_top8_kernel<<<M, 32, 0, rt->stream>>>(
+        rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
+
+    if (L.is_mxfp8) {
+        inkling_cuda_mxfp8_moe_layer(
+            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+            L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+            rt->d_b_moe_out, M, rt->stream);
+    } else if (L.has_pal4) {
+        inkling_cuda_nvfp4_moe_layer_pal4(
+            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+            L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+            L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+            rt->d_b_moe_out, M, rt->stream);
+    } else {
+        inkling_cuda_nvfp4_moe_layer(
+            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+            L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
+            L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
+            rt->d_b_moe_out, M, 2, rt->stream);
+    }
+
+    batch_sconv4_tree_kernel<<<(RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_moe_out, L.mlp_sconv, nullptr, st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3, hist_m, rt->d_b_moe_conv, meta, M, RT_HIDDEN, 1, inv_s5);
+
+    residual_add_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_cur, rt->d_b_moe_conv, rt->d_b_cur, 1, M * RT_HIDDEN);
+}
+
+static void emit_batch_48visit_tree_body(
+    InklingRuntimeHandle* rt,
+    int M, int global_splits, int swa_splits,
+    int adapter_slot, int compute_logits, TreeVerifyMeta meta
+) {
+    size_t m_hid_bytes = (size_t)M * RT_HIDDEN * sizeof(float);
+    batch_embed_rmsnorm_f32_kernel<<<M, 256, 0, rt->stream>>>(rt->embed, rt->embed_norm, rt->d_b_toks, rt->d_b_cur, M);
+
+    int num_blocks = 0;
+    int visit = 0;
+
+    for (int il = 0; il < 6; ++il) {
+        batch_run_visit_tree(rt, M, visit++, il, 0, global_splits, swa_splits, adapter_slot, meta, num_blocks);
+    }
+
+    cudaMemcpyAsync(rt->d_b_prelude, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    int prelude_nblk = num_blocks;
+    cudaMemcpyAsync(rt->d_b_prelude_blk, rt->d_b_blocks, (size_t)prelude_nblk * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+
+    for (int pass = 0; pass < 3; ++pass) {
+        int bank_n = 0;
+        if (pass > 0) {
+            bank_n = num_blocks - (prelude_nblk + 1);
+            if (bank_n > 0) {
+                cudaMemcpyAsync(rt->d_b_bank, rt->d_b_blocks + (size_t)(prelude_nblk + 1) * M * RT_HIDDEN,
+                    (size_t)bank_n * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            }
+            cudaMemcpyAsync(rt->d_b_bank_out, rt->d_b_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_cur, rt->d_b_prelude, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_blocks, rt->d_b_prelude_blk, (size_t)prelude_nblk * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            num_blocks = prelude_nblk;
+        }
+        for (int ip = 6; ip < 18; ++ip) {
+            if (pass > 0) {
+                batch_depth_mix_kernel<<<dim3(4, M), 256, 0, rt->stream>>>(
+                    rt->d_b_bank, rt->d_b_bank_out, rt->loop_msg_q[ip - 6], rt->d_b_msgs,
+                    bank_n, 4, M, RT_HIDDEN);
+            }
+            batch_run_visit_tree(rt, M, visit++, ip, pass, global_splits, swa_splits, adapter_slot, meta, num_blocks);
+        }
+    }
+
+    for (int il = 18; il < 24; ++il) {
+        batch_run_visit_tree(rt, M, visit++, il, 0, global_splits, swa_splits, adapter_slot, meta, num_blocks);
+    }
+
+    batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
+        rt->d_b_blocks, rt->d_b_cur, rt->attn_res_output_q, rt->d_b_mixed,
+        num_blocks, 1, M, RT_HIDDEN);
+    batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(rt->d_b_mixed, rt->final_norm, rt->d_b_norm_q, M, RT_HIDDEN);
+    copy_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
+        rt->d_b_norm_q, rt->d_t_feats + (size_t)3 * M * RT_HIDDEN, M * RT_HIDDEN);
+
+    if (compute_logits) {
+        launch_batch_certified_lm_head_argmax(
+            rt->d_b_norm_q, rt->unembed,
+            rt->unembed_fp8, rt->unembed_fp8_scale, rt->unembed_cert_err,
+            rt->d_b_cert_xnorm, rt->d_b_logits,
+            rt->d_b_cert_blk_lb, rt->d_b_cert_max_lb,
+            rt->d_b_cert_cands, rt->d_b_cert_cnt,
+            rt->d_b_cert_part_v, rt->d_b_cert_part_id,
+            rt->d_b_argmax_out,
+            M, rt->stream);
+    }
+}
+
+} // namespace inkling
+
+extern "C" int inkling_runtime_dflash_draft_tree(
+    void* handle,
+    int32_t anchor_tok,
+    int32_t anchor_pos,
+    int max_nodes,
+    int32_t* out_tokens16,
+    int8_t* out_parent16,
+    int8_t* out_depth16,
+    uint16_t* out_anc_mask16,
+    float* out_probs16,
+    float* out_mean_margin
+) {
+    if (!handle || !out_tokens16 || !out_parent16 || !out_depth16 || !out_anc_mask16 || !out_probs16) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->dflash) return -1;
+    inkling::D5TreeDraftOutput out{};
+    int n = inkling::dflash_draft_tree_v5_ex(
+        rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, max_nodes, &out, rt->stream);
+    if (n < 1) return n;
+    memcpy(out_tokens16, out.tokens, sizeof(out.tokens));
+    memcpy(out_parent16, out.parent, sizeof(out.parent));
+    memcpy(out_depth16, out.depth, sizeof(out.depth));
+    memcpy(out_anc_mask16, out.anc_mask, sizeof(out.anc_mask));
+    memcpy(out_probs16, out.node_prob, sizeof(out.node_prob));
+    if (out_mean_margin) *out_mean_margin = out.mean_margin;
+    return n;
+}
+
+extern "C" int inkling_runtime_forward_tree(
+    void* handle,
+    const int32_t* tokens_host,
+    const int8_t* parent16_host,
+    const int8_t* depth16_host,
+    const uint16_t* anc_mask16_host,
+    int M,
+    int32_t pos_base,
+    int adapter_slot,
+    int compute_logits,
+    int32_t* out_argmax_host
+) {
+    if (!handle || !tokens_host || !parent16_host || !depth16_host || !anc_mask16_host) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (M < 1 || M > InklingRuntimeHandle::MAX_BM) return -1;
+    if (parent16_host[0] != -1 || depth16_host[0] != 0) return -1;
+    int max_depth = 0;
+    for (int m = 1; m < M; ++m) {
+        int p = (int)parent16_host[m];
+        int d = (int)depth16_host[m];
+        if (p < 0 || p >= m || d < 1 || d > 7) return -1;
+        if (d > max_depth) max_depth = d;
+    }
+    if (pos_base < 0 || pos_base + max_depth + 1 > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+
+    inkling::TreeVerifyMeta meta{};
+    memcpy(meta.parent, parent16_host, 16 * sizeof(int8_t));
+    memcpy(meta.depth, depth16_host, 16 * sizeof(int8_t));
+    memcpy(meta.anc_mask, anc_mask16_host, 16 * sizeof(uint16_t));
+
+    rt->last_tree_M = M;
+    rt->last_pos_base = pos_base;
+    int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 65536) ? 1 : 2);
+    int global_splits = (split_bucket == 0) ? 6 : ((split_bucket == 1) ? 24 : 48);
+    int swa_splits = 8;
+
+    cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaMemcpyAsync(rt->d_b_pos_base, &pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+
+    // Direct un-graphed launch for dynamic tree topology (zero graph-invalidation bugs).
+    inkling::emit_batch_48visit_tree_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, meta);
+
+    if (compute_logits && out_argmax_host) {
+        cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        cudaStreamSynchronize(rt->stream);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_runtime_commit_tree_state(
+    void* handle,
+    const int8_t* win_path_host,
+    int accepted_len,
+    int32_t pos_base,
+    int inject_dflash_ctx
+) {
+    if (!handle || !win_path_host) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    int M = rt->last_tree_M;
+    if (accepted_len < 1 || accepted_len > 8 || M < 1 || accepted_len > M) return -1;
+    if (pos_base < 0 || pos_base + accepted_len > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (win_path_host[0] != 0) return -1;
+
+    inkling::TreeWinPath wp{};
+    for (int a = 0; a < accepted_len; ++a) {
+        if (win_path_host[a] < 0 || win_path_host[a] >= M) return -1;
+        wp.nodes[a] = win_path_host[a];
+    }
+
+    cudaMemcpyAsync(rt->d_b_pos_base, &pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+
+    // 1. Restore live SConv4 across all 48 visits to exact post-win_path[accepted_len - 1] state.
+    int step_idx = (int)wp.nodes[accepted_len - 1];
+    restore_sconv_all48_from_hist_kernel<<<dim3((RT_SCONV_CH + 255) / 256, RT_VISITS), 256, 0, rt->stream>>>(
+        rt->d_sconv_state_ptrs, rt->d_sconv_hist_ptrs, M, step_idx);
+
+    // 2. Commit ONLY win_path[0..accepted_len-1] from per-visit staging buffers into live KV caches.
+    for (int visit = 0; visit < RT_VISITS; ++visit) {
+        bool is_global = (visit % 6 == 5);
+        if (is_global) {
+            int g_slot = visit / 6;
+            if (rt->use_kv12s) {
+                inkling::launch_commit_tree_win_path_kv12s(
+                    rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
+                    rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
+                    rt->global_k_kv12_spill_cnt[g_slot], rt->global_k_kv12_spill_ovf[g_slot],
+                    rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
+                    rt->global_v_kv12_spill_cnt[g_slot], rt->global_v_kv12_spill_ovf[g_slot],
+                    rt->max_kv12_spill_slots,
+                    rt->d_block_table, rt->d_b_pos_base, wp, accepted_len, rt->stream);
+            } else {
+                inkling::launch_commit_tree_win_path_kv_bf16(
+                    rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
+                    rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
+                    rt->d_block_table, rt->d_b_pos_base, wp, accepted_len, 0, rt->stream);
+            }
+        } else {
+            int l_slot = (visit / 6) * 5 + (visit % 6);
+            inkling::launch_commit_tree_win_path_kv_bf16(
+                rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
+                rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+                nullptr, rt->d_b_pos_base, wp, accepted_len, 1, rt->stream);
+        }
+    }
+
+    // 3. Compact target feature taps along win_path and inject into DFlash2 context KV cache.
+    if (inject_dflash_ctx && rt->dflash) {
+        inkling::launch_compact_t_feats_tree(
+            rt->d_t_feats, rt->d_t_feats_compact, wp, M, accepted_len, rt->stream);
+        dflash_inject_context(rt->dflash, rt->d_t_feats_compact, accepted_len, pos_base, rt->stream);
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 // ===========================================================================

@@ -10,7 +10,9 @@
 
 #include "inkling_sm121.h"
 #include "inkling_l2.cuh"
+#include "inkling_scalepal4.cuh"
 #include <cuda_runtime.h>
+#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
@@ -269,7 +271,7 @@ __device__ __forceinline__ void nvfp4_accum_half16(
     }
 }
 
-template <int MAX_G, bool ALLOW_CHUNKING = false>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false>
 __global__ __launch_bounds__(256, 4) void moe_w13_situ_r4_h2_kernel(
     const __half* __restrict__ x_h,            // [M, 2304] in FP16 (100% L1/L2 resident!)
     const int32_t* __restrict__ uniq_experts,  // [num_unique]
@@ -277,13 +279,18 @@ __global__ __launch_bounds__(256, 4) void moe_w13_situ_r4_h2_kernel(
     const int32_t* __restrict__ group_slots,   // [M * 8]
     const int32_t* __restrict__ num_unique_ptr,// [1]
     const uint8_t* __restrict__ w13_fp4,       // [128, 2304, 1152]
-    const uint8_t* __restrict__ w13_scale,     // [128, 2304, 144]
+    const uint8_t* __restrict__ w13_scale,     // [128, 2304, 144] (unused when USE_PAL4=true)
+    const uint8_t* __restrict__ w13_pal,       // [128, 16] (USE_PAL4=true)
+    const uint8_t* __restrict__ w13_nibbles,   // [128, 2304, 72] (USE_PAL4=true)
+    const uint32_t* __restrict__ w13_row_esc_off, // [128 * 2304 + 1] (USE_PAL4=true)
+    const uint16_t* __restrict__ w13_esc_pairs,// [total_escapes] (USE_PAL4=true, nullable if 0 escapes)
     const float* __restrict__ w13_amax,        // [128]
     float outer_denom,
     __half* __restrict__ hidden_act_h          // [M * 8, 1152] FP16 for 2x faster W2 L2 reads!
 ) {
     // Hill-Climb R15A: 8 threads/row + single uint4 load + staged Block-0 / Block-1 decode
     // + scoped x0p/x1p + up_row constant pointer offset -> ~53 regs, 0 B lmem spill at (256, 4)!
+    // Hill-Climb R16: optional ScalePal4 (16 B SMEM palette + lazy escape branch) -> -44.82% scale DRAM, 0 B spill!
     // ALLOW_CHUNKING=true handles M=9..16 (up to 128 slots) with zero dropped slots and zero spills.
     static_assert(INTER % 32 == 0, "INTER must be a multiple of 32");
     constexpr int ROWS_PER_BLK = 32;
@@ -300,11 +307,16 @@ __global__ __launch_bounds__(256, 4) void moe_w13_situ_r4_h2_kernel(
     __shared__ int s_g_start;
     __shared__ int s_g_total;
     __shared__ float s_global_scale;
+    __shared__ __align__(16) uint8_t s_pal[16];
     if (threadIdx.x == 0) {
         int gs = group_offsets[u];
         s_g_start = gs;
         s_g_total = group_offsets[u + 1] - gs;
         s_global_scale = (outer_denom > 0.0f) ? (w13_amax[exp_id] / outer_denom) : 1.0f;
+        if constexpr (USE_PAL4) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w13_pal + (size_t)exp_id * SCALEPAL4_PALETTE_STRIDE));
+        }
     }
     __syncthreads();
 
@@ -312,12 +324,15 @@ __global__ __launch_bounds__(256, 4) void moe_w13_situ_r4_h2_kernel(
     int step_limit = ALLOW_CHUNKING ? s_g_total : min(s_g_total, MAX_G);
     float global_scale = s_global_scale;
     size_t gate_row = (size_t)exp_id * (2 * INTER) + (2 * out_idx);
+    uint32_t gate_row_u32 = static_cast<uint32_t>(gate_row);
 
-    // 32-element pair of block-16 chunks = 16 bytes (uint4) FP4 + 2 bytes (uchar2) FP8 scales.
-    // up_row is at constant offset +(HIDDEN / 32) uint4s and +(HIDDEN / 32) uchar2s (saves 4 regs!).
-    constexpr int W4_STRIDE = HIDDEN / 32; // 72 uint4s = 1152 bytes
+    // 32-element pair of block-16 chunks = 16 bytes (uint4) FP4 + 2 bytes (uchar2) FP8 scales
+    // (or 1 byte ScalePal4 nibble pair).
+    // up_row is at constant offset +(HIDDEN / 32) units (saves 4 regs!).
+    constexpr int W4_STRIDE = HIDDEN / 32; // 72 uint4s = 1152 bytes (also 72 nibble bytes!)
     const uint4* g_w4 = reinterpret_cast<const uint4*>(w13_fp4 + gate_row * (HIDDEN / 2));
-    const uchar2* g_s2 = reinterpret_cast<const uchar2*>(w13_scale + gate_row * (HIDDEN / 16));
+    const uchar2* g_s2 = USE_PAL4 ? nullptr : reinterpret_cast<const uchar2*>(w13_scale + gate_row * (HIDDEN / 16));
+    const uint8_t* g_nib = USE_PAL4 ? (w13_nibbles + gate_row * W4_STRIDE) : nullptr;
     const uint64_t l2_pol = l2_policy_evict_first();
 
     for (int g_base = 0; g_base < step_limit; g_base += MAX_G) {
@@ -338,8 +353,15 @@ __global__ __launch_bounds__(256, 4) void moe_w13_situ_r4_h2_kernel(
         for (int c = lane; c < W4_STRIDE; c += 8) {
             uint4 gw = ld_stream_evict_first_u4(g_w4 + c, l2_pol);
             uint4 uw = ld_stream_evict_first_u4(g_w4 + W4_STRIDE + c, l2_pol);
-            uchar2 gs = __ldg(g_s2 + c);
-            uchar2 us = __ldg(g_s2 + W4_STRIDE + c);
+            uchar2 gs, us;
+            if constexpr (USE_PAL4) {
+                uint8_t col_even = static_cast<uint8_t>(c << 1);
+                gs = scalepal4_decode_pair(__ldg(g_nib + c), s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                us = scalepal4_decode_pair(__ldg(g_nib + W4_STRIDE + c), s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+            } else {
+                gs = __ldg(g_s2 + c);
+                us = __ldg(g_s2 + W4_STRIDE + c);
+            }
             int k0 = c * 32;
 
             nvfp4_accum_half16<MAX_G>(make_uint2(gw.x, gw.y), decode_fp8_e4m3(gs.x), x_h, HIDDEN, k0, s_m, g_cnt, acc_g);
@@ -435,7 +457,7 @@ __global__ void moe_w2_reduce_v01_kernel(
 //   - 32 output rows per 256-thread block + HALF register footprint!
 //   - Deterministic per-slot write (ZERO atomicAdd + BITWISE M=1==M=8!)
 // ---------------------------------------------------------------------------
-template <int MAX_G, bool ALLOW_CHUNKING = false>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false>
 __global__ __launch_bounds__(256, 4) void moe_w2_r4_h2_kernel(
     const __half* __restrict__ hidden_act_h,   // [M * 8, 1152] FP16 (only 147 KB for M=8 -> 100% L2!)
     const float* __restrict__ expert_weights,  // [M * 8]
@@ -444,13 +466,18 @@ __global__ __launch_bounds__(256, 4) void moe_w2_r4_h2_kernel(
     const int32_t* __restrict__ group_slots,   // [M * 8]
     const int32_t* __restrict__ num_unique_ptr,// [1]
     const uint8_t* __restrict__ w2_fp4,        // [128, 2304, 576]
-    const uint8_t* __restrict__ w2_scale,      // [128, 2304, 72]
+    const uint8_t* __restrict__ w2_scale,      // [128, 2304, 72] (unused when USE_PAL4=true)
+    const uint8_t* __restrict__ w2_pal,        // [128, 16] (USE_PAL4=true)
+    const uint8_t* __restrict__ w2_nibbles,    // [128, 2304, 36] (USE_PAL4=true)
+    const uint32_t* __restrict__ w2_row_esc_off, // [128 * 2304 + 1] (USE_PAL4=true)
+    const uint16_t* __restrict__ w2_esc_pairs, // [total_escapes] (USE_PAL4=true, nullable if 0 escapes)
     const float* __restrict__ w2_amax,         // [128]
     float outer_denom,
     float* __restrict__ w2_slots               // [M * 8, 2304] deterministic per-slot buffer!
 ) {
     // Hill-Climb R15A: 4 threads/row + single uint4 load + staged Block-0 / Block-1 decode
     // + scoped a0p/a1p -> ~41 regs, 0 B lmem spill at __launch_bounds__(256, 4)!
+    // Hill-Climb R16: optional ScalePal4 (16 B SMEM palette + lazy escape branch) -> -44.82% scale DRAM, 0 B spill!
     static_assert(HIDDEN % 64 == 0, "HIDDEN must be a multiple of 64");
     constexpr int ROWS_PER_BLK = 64;
     int u = blockIdx.y;
@@ -466,20 +493,28 @@ __global__ __launch_bounds__(256, 4) void moe_w2_r4_h2_kernel(
     __shared__ int s_g_start;
     __shared__ int s_g_total;
     __shared__ float s_exp_gscale;
+    __shared__ __align__(16) uint8_t s_pal[16];
     if (threadIdx.x == 0) {
         int gs = group_offsets[u];
         s_g_start = gs;
         s_g_total = group_offsets[u + 1] - gs;
         s_exp_gscale = (outer_denom > 0.0f) ? (w2_amax[exp_id] / outer_denom) : 1.0f;
+        if constexpr (USE_PAL4) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w2_pal + (size_t)exp_id * SCALEPAL4_PALETTE_STRIDE));
+        }
     }
     __syncthreads();
 
     int g_start = s_g_start;
     int step_limit = ALLOW_CHUNKING ? s_g_total : min(s_g_total, MAX_G);
     float exp_gscale = s_exp_gscale;
+    constexpr int NIB_STRIDE = INTER / 32; // 36 nibble bytes/row
     size_t row = (size_t)exp_id * HIDDEN + out_idx;
+    uint32_t row_u32 = static_cast<uint32_t>(row);
     const uint4* w4 = reinterpret_cast<const uint4*>(w2_fp4 + row * (INTER / 2));
-    const uchar2* sc2 = reinterpret_cast<const uchar2*>(w2_scale + row * (INTER / 16));
+    const uchar2* sc2 = USE_PAL4 ? nullptr : reinterpret_cast<const uchar2*>(w2_scale + row * (INTER / 16));
+    const uint8_t* nib_row = USE_PAL4 ? (w2_nibbles + row * NIB_STRIDE) : nullptr;
     const uint64_t l2_pol = l2_policy_evict_first();
 
     for (int g_base = 0; g_base < step_limit; g_base += MAX_G) {
@@ -498,7 +533,12 @@ __global__ __launch_bounds__(256, 4) void moe_w2_r4_h2_kernel(
         #pragma unroll 1
         for (int c = lane; c < (INTER / 32); c += 4) {
             uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
-            uchar2 ps = __ldg(sc2 + c);
+            uchar2 ps;
+            if constexpr (USE_PAL4) {
+                ps = scalepal4_decode_pair(__ldg(nib_row + c), s_pal, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+            } else {
+                ps = __ldg(sc2 + c);
+            }
             int k0 = c * 32;
 
             nvfp4_accum_half16<MAX_G>(make_uint2(pw.x, pw.y), decode_fp8_e4m3(ps.x), hidden_act_h, INTER, k0, s_slots, g_cnt, acc);
@@ -652,6 +692,104 @@ __global__ void build_expert_groups_kernel(
     }
 }
 
+struct Nvfp4MoeScratch {
+    float* d_hidden_act = nullptr;
+    __half* d_hidden_act_h = nullptr;
+    __half* d_x_h = nullptr;
+    float* d_w2_slots = nullptr;
+    int32_t* d_uniq = nullptr;
+    int32_t* d_goff = nullptr;
+    int32_t* d_gslots = nullptr;
+    int32_t* d_nuniq = nullptr;
+    int cap_m = 0;
+};
+
+inline Nvfp4MoeScratch& ensure_nvfp4_moe_scratch(int M) {
+    static Nvfp4MoeScratch s;
+    if (M > s.cap_m) {
+        if (s.d_hidden_act) cudaFree(s.d_hidden_act);
+        if (s.d_hidden_act_h) cudaFree(s.d_hidden_act_h);
+        if (s.d_x_h) cudaFree(s.d_x_h);
+        if (s.d_w2_slots) cudaFree(s.d_w2_slots);
+        if (s.d_gslots) cudaFree(s.d_gslots);
+        s.cap_m = (M < 16) ? 16 : M;
+        cudaMalloc(&s.d_hidden_act, (size_t)s.cap_m * TOP_K * INTER * sizeof(float));
+        cudaMalloc(&s.d_hidden_act_h, (size_t)s.cap_m * TOP_K * INTER * sizeof(__half));
+        cudaMalloc(&s.d_x_h, (size_t)s.cap_m * HIDDEN * sizeof(__half));
+        cudaMalloc(&s.d_w2_slots, (size_t)s.cap_m * TOP_K * HIDDEN * sizeof(float));
+        cudaMalloc(&s.d_gslots, (size_t)s.cap_m * TOP_K * sizeof(int32_t));
+        if (!s.d_uniq) {
+            cudaMalloc(&s.d_uniq, NUM_EXPERTS * sizeof(int32_t));
+            cudaMalloc(&s.d_goff, (NUM_EXPERTS + 1) * sizeof(int32_t));
+            cudaMalloc(&s.d_nuniq, sizeof(int32_t));
+        }
+    }
+    return s;
+}
+
+template <bool USE_PAL4>
+inline void launch_nvfp4_moe_r4_h2(
+    Nvfp4MoeScratch& s,
+    const __nv_bfloat16* x,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_scale_fp8,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_scale_fp8,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* out,
+    int M,
+    cudaStream_t stream
+) {
+    int n_x = M * HIDDEN;
+    bf16_to_fp16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(x, s.d_x_h, n_x);
+    build_expert_groups_kernel<<<1, 128, 0, stream>>>(
+        expert_ids, M * TOP_K, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq);
+
+    int max_uniq = (M * TOP_K < NUM_EXPERTS) ? (M * TOP_K) : NUM_EXPERTS;
+    dim3 g1((INTER + 31) / 32, max_uniq);
+    dim3 g2((HIDDEN + 63) / 64, max_uniq);
+
+    auto launch_pair = [&](auto max_g_tag, auto chunk_tag) {
+        constexpr int MAX_G = decltype(max_g_tag)::value;
+        constexpr bool CHUNK = decltype(chunk_tag)::value;
+        moe_w13_situ_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4><<<g1, 256, 0, stream>>>(
+            s.d_x_h, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+            w13_fp4, w13_scale_fp8, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
+            w13_amax, w13_outer_denom, s.d_hidden_act_h);
+        moe_w2_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4><<<g2, 256, 0, stream>>>(
+            s.d_hidden_act_h, expert_weights, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+            w2_fp4, w2_scale_fp8, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
+            w2_amax, w2_outer_denom, s.d_w2_slots);
+    };
+
+    if (M == 1) {
+        launch_pair(std::integral_constant<int, 1>{}, std::false_type{});
+    } else if (M <= 4) {
+        launch_pair(std::integral_constant<int, 4>{}, std::false_type{});
+    } else if (M <= 6) {
+        launch_pair(std::integral_constant<int, 6>{}, std::false_type{});
+    } else if (M <= 8) {
+        launch_pair(std::integral_constant<int, 8>{}, std::false_type{});
+    } else {
+        // M = 9..16 (and arbitrary M): chunked-by-8 inside the kernel -> 0 B spill, 0 dropped slots!
+        launch_pair(std::integral_constant<int, 8>{}, std::true_type{});
+    }
+    sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(s.d_w2_slots, out, M);
+}
+
 } // namespace inkling
 
 extern "C" int inkling_cuda_nvfp4_moe_layer(
@@ -672,34 +810,7 @@ extern "C" int inkling_cuda_nvfp4_moe_layer(
     void* cuda_stream
 ) {
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    static float* d_hidden_act = nullptr;
-    static __half* d_hidden_act_h = nullptr;
-    static __half* d_x_h = nullptr;
-    static float* d_w2_slots = nullptr;
-    static int32_t* d_uniq = nullptr;
-    static int32_t* d_goff = nullptr;
-    static int32_t* d_gslots = nullptr;
-    static int32_t* d_nuniq = nullptr;
-    static int cap_m = 0;
-
-    if (M > cap_m) {
-        if (d_hidden_act) cudaFree(d_hidden_act);
-        if (d_hidden_act_h) cudaFree(d_hidden_act_h);
-        if (d_x_h) cudaFree(d_x_h);
-        if (d_w2_slots) cudaFree(d_w2_slots);
-        if (d_gslots) cudaFree(d_gslots);
-        cap_m = (M < 16) ? 16 : M;
-        cudaMalloc(&d_hidden_act, (size_t)cap_m * inkling::TOP_K * inkling::INTER * sizeof(float));
-        cudaMalloc(&d_hidden_act_h, (size_t)cap_m * inkling::TOP_K * inkling::INTER * sizeof(__half));
-        cudaMalloc(&d_x_h, (size_t)cap_m * inkling::HIDDEN * sizeof(__half));
-        cudaMalloc(&d_w2_slots, (size_t)cap_m * inkling::TOP_K * inkling::HIDDEN * sizeof(float));
-        cudaMalloc(&d_gslots, (size_t)cap_m * inkling::TOP_K * sizeof(int32_t));
-        if (!d_uniq) {
-            cudaMalloc(&d_uniq, inkling::NUM_EXPERTS * sizeof(int32_t));
-            cudaMalloc(&d_goff, (inkling::NUM_EXPERTS + 1) * sizeof(int32_t));
-            cudaMalloc(&d_nuniq, sizeof(int32_t));
-        }
-    }
+    inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(M);
 
     const __nv_bfloat16* x = static_cast<const __nv_bfloat16*>(x_bf16);
     __nv_bfloat16* out = static_cast<__nv_bfloat16*>(out_bf16);
@@ -707,62 +818,64 @@ extern "C" int inkling_cuda_nvfp4_moe_layer(
     if (kernel_variant == 0) {
         dim3 g1(inkling::INTER, M * inkling::TOP_K);
         inkling::moe_w13_situ_v0_kernel<<<g1, 32, 0, stream>>>(
-            x, expert_ids, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act, M);
+            x, expert_ids, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, s.d_hidden_act, M);
         dim3 g2((inkling::HIDDEN + 3) / 4, M);
         inkling::moe_w2_reduce_v01_kernel<false><<<g2, 128, 0, stream>>>(
-            d_hidden_act, expert_ids, expert_weights, w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, out, M);
+            s.d_hidden_act, expert_ids, expert_weights, w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, out, M);
     } else if (kernel_variant == 1) {
         dim3 g1((inkling::INTER + 3) / 4, M * inkling::TOP_K);
         inkling::moe_w13_situ_v1_kernel<<<g1, 128, 0, stream>>>(
-            x, expert_ids, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act, M);
+            x, expert_ids, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, s.d_hidden_act, M);
         dim3 g2((inkling::HIDDEN + 3) / 4, M);
         inkling::moe_w2_reduce_v01_kernel<true><<<g2, 128, 0, stream>>>(
-            d_hidden_act, expert_ids, expert_weights, w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, out, M);
+            s.d_hidden_act, expert_ids, expert_weights, w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, out, M);
     } else {
         // Hill-Climb R8.5: ZERO-SMEM L2-Cached Expert-Grouped W13/W2 + Blackwell PTX FP4 + __hfma2 + Deterministic Reduce!
-        int n_x = M * inkling::HIDDEN;
-        inkling::bf16_to_fp16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(x, d_x_h, n_x);
-        inkling::build_expert_groups_kernel<<<1, 128, 0, stream>>>(
-            expert_ids, M * inkling::TOP_K, d_uniq, d_goff, d_gslots, d_nuniq);
-
-        int max_uniq = (M * inkling::TOP_K < inkling::NUM_EXPERTS) ? (M * inkling::TOP_K) : inkling::NUM_EXPERTS;
-        dim3 g1((inkling::INTER + 31) / 32, max_uniq);
-        dim3 g2((inkling::HIDDEN + 63) / 64, max_uniq);
-
-        if (M == 1) {
-            inkling::moe_w13_situ_r4_h2_kernel<1, false><<<g1, 256, 0, stream>>>(
-                d_x_h, d_uniq, d_goff, d_gslots, d_nuniq, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act_h);
-            inkling::moe_w2_r4_h2_kernel<1, false><<<g2, 256, 0, stream>>>(
-                d_hidden_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
-                w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, d_w2_slots);
-        } else if (M <= 4) {
-            inkling::moe_w13_situ_r4_h2_kernel<4, false><<<g1, 256, 0, stream>>>(
-                d_x_h, d_uniq, d_goff, d_gslots, d_nuniq, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act_h);
-            inkling::moe_w2_r4_h2_kernel<4, false><<<g2, 256, 0, stream>>>(
-                d_hidden_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
-                w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, d_w2_slots);
-        } else if (M <= 6) {
-            inkling::moe_w13_situ_r4_h2_kernel<6, false><<<g1, 256, 0, stream>>>(
-                d_x_h, d_uniq, d_goff, d_gslots, d_nuniq, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act_h);
-            inkling::moe_w2_r4_h2_kernel<6, false><<<g2, 256, 0, stream>>>(
-                d_hidden_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
-                w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, d_w2_slots);
-        } else if (M <= 8) {
-            inkling::moe_w13_situ_r4_h2_kernel<8, false><<<g1, 256, 0, stream>>>(
-                d_x_h, d_uniq, d_goff, d_gslots, d_nuniq, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act_h);
-            inkling::moe_w2_r4_h2_kernel<8, false><<<g2, 256, 0, stream>>>(
-                d_hidden_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
-                w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, d_w2_slots);
-        } else {
-            // M = 9..16 (and arbitrary M): chunked-by-8 inside the kernel -> 0 B spill, 0 dropped slots!
-            inkling::moe_w13_situ_r4_h2_kernel<8, true><<<g1, 256, 0, stream>>>(
-                d_x_h, d_uniq, d_goff, d_gslots, d_nuniq, w13_fp4, w13_scale_fp8, w13_amax, w13_outer_denom, d_hidden_act_h);
-            inkling::moe_w2_r4_h2_kernel<8, true><<<g2, 256, 0, stream>>>(
-                d_hidden_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
-                w2_fp4, w2_scale_fp8, w2_amax, w2_outer_denom, d_w2_slots);
-        }
-        inkling::sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(d_w2_slots, out, M);
+        inkling::launch_nvfp4_moe_r4_h2<false>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, w13_scale_fp8, nullptr, nullptr, nullptr, nullptr, w13_amax, w13_outer_denom,
+            w2_fp4, w2_scale_fp8, nullptr, nullptr, nullptr, nullptr, w2_amax, w2_outer_denom,
+            out, M, stream);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_cuda_nvfp4_moe_layer_pal4(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    void* cuda_stream
+) {
+    if (M <= 0 || !x_bf16 || !expert_ids || !expert_weights || !out_bf16 ||
+        !w13_fp4 || !w13_pal || !w13_nibbles || !w13_row_esc_off || !w13_amax ||
+        !w2_fp4 || !w2_pal || !w2_nibbles || !w2_row_esc_off || !w2_amax) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(M);
+    inkling::launch_nvfp4_moe_r4_h2<true>(
+        s,
+        static_cast<const __nv_bfloat16*>(x_bf16),
+        expert_ids, expert_weights,
+        w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+        w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+        static_cast<__nv_bfloat16*>(out_bf16), M, stream);
     return static_cast<int>(cudaGetLastError());
 }
 

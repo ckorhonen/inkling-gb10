@@ -93,6 +93,29 @@ int inkling_cuda_nvfp4_moe_layer(
     void* cuda_stream
 );
 
+int inkling_cuda_nvfp4_moe_layer_pal4(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    void* cuda_stream
+);
+
 int inkling_cuda_mxfp8_moe_layer(
     const void* x_bf16,            // [M, 2304]
     const int32_t* expert_ids,     // [M, 8]
@@ -367,6 +390,37 @@ int inkling_runtime_dflash_last_draft_confidences(
     void* handle,
     float* out_probs,           // [max_n], 7 for v5
     int max_n
+);
+int inkling_runtime_dflash_draft_tree(
+    void* handle,
+    int32_t anchor_tok,
+    int32_t anchor_pos,
+    int max_nodes,
+    int32_t* out_tokens16,      // [16]
+    int8_t* out_parent16,       // [16]
+    int8_t* out_depth16,        // [16]
+    uint16_t* out_anc_mask16,   // [16]
+    float* out_probs16,         // [16]
+    float* out_mean_margin      // optional [1]
+);
+int inkling_runtime_forward_tree(
+    void* handle,
+    const int32_t* tokens_host,   // [M], M in 1..=16
+    const int8_t* parent16_host,  // [16]
+    const int8_t* depth16_host,   // [16]
+    const uint16_t* anc_mask16_host, // [16]
+    int M,
+    int32_t pos_base,
+    int adapter_slot,
+    int compute_logits,
+    int32_t* out_argmax_host      // [M] if compute_logits != 0
+);
+int inkling_runtime_commit_tree_state(
+    void* handle,
+    const int8_t* win_path_host,  // [accepted_len], 1 <= accepted_len <= 8
+    int accepted_len,
+    int32_t pos_base,
+    int inject_dflash_ctx
 );
 void inkling_runtime_destroy(void* handle);
 

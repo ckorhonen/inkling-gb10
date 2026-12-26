@@ -141,6 +141,9 @@ enum Commands {
         /// Disable lossless 12-bit PICO12 dense attention weight packing (for A/B parity & timing).
         #[arg(long, default_value_t = false)]
         no_pico12: bool,
+        /// Enable R16 DDTree dynamic best-first draft tree verification (for A/B benchmarking).
+        #[arg(long, default_value_t = false)]
+        ddtree: bool,
         /// Optional comma-separated context lengths (e.g. "8192,32768,131072,262144") for
         /// long-context needle-in-haystack prefill/TTFT/decode/parity ladder benchmarking.
         #[arg(long)]
@@ -518,6 +521,7 @@ fn main() -> anyhow::Result<()> {
             max_new_tokens,
             kv_dtype,
             no_pico12,
+            ddtree,
             context_ladder,
             json_out,
         } => {
@@ -547,6 +551,7 @@ fn main() -> anyhow::Result<()> {
                 CliKvDtype::Kv12s => KvDtype::Kv12S,
             };
             let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
+            rt.ddtree = ddtree || runtime::ddtree_env_enabled();
             rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), hot_vocab.as_deref(), drafter_ctx_cap)?;
             for spec in &adapters {
                 let (alias, path) = spec
@@ -606,8 +611,8 @@ fn main() -> anyhow::Result<()> {
 
             let mut wl_results = serde_json::Map::new();
             println!(
-                "=== APPLES-TO-APPLES BENCHMARK VS CFKYDEV SGLANG 1x SPARK (BASE, drafter={}) ===",
-                rt.drafter_kind
+                "=== APPLES-TO-APPLES BENCHMARK VS CFKYDEV SGLANG 1x SPARK (BASE, drafter={}, ddtree={}) ===",
+                rt.drafter_kind, rt.ddtree
             );
             for (name, prompt) in workloads {
                 let pids = encode_prompt(&rt, prompt)?;
@@ -765,6 +770,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(p) = json_out {
                 let payload = serde_json::json!({
                     "drafter_kind": rt.drafter_kind,
+                    "ddtree": rt.ddtree,
                     "workloads": wl_results,
                     "context_ladder": ladder_results,
                     "multi_lora": lora_results,

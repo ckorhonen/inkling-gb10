@@ -382,6 +382,48 @@ pub struct InklingEngineRuntime {
     pub active_inplace_slot: i32,
     pub dflash_loaded: bool,
     pub drafter_kind: &'static str,
+    pub ddtree: bool,
+}
+
+/// Returns true when `INKLING_DDTREE=1` is set in the environment.
+pub fn ddtree_env_enabled() -> bool {
+    std::env::var("INKLING_DDTREE").as_deref() == Ok("1")
+}
+
+/// Greedy tree-walk acceptance for DDTree speculative decoding (`B <= 16`, max depth `<= 7`).
+///
+/// Starts at anchor root `u = 0` (`win_path = [0]`). While `win_path.len() < 8`, checks if
+/// `pred = target_preds[u]` matches any child `c` in `1..node_count` with `parent[c] == u` and
+/// `tokens[c] == pred`. Returns `(win_path, bonus_tok)` where `bonus_tok = target_preds[*win_path.last()]`.
+pub fn walk_tree_greedy_accept(
+    parent: &[i8],
+    tokens: &[u32],
+    target_preds: &[u32],
+    node_count: usize,
+) -> (Vec<i8>, u32) {
+    let n = node_count.min(16).min(parent.len()).min(tokens.len()).min(target_preds.len());
+    debug_assert!(n >= 1);
+    let mut win_path = Vec::with_capacity(8);
+    win_path.push(0i8);
+    let mut u = 0usize;
+    while win_path.len() < 8 {
+        let pred = target_preds[u];
+        let mut next_child = None;
+        for c in (u + 1)..n {
+            if parent[c] == u as i8 && tokens[c] == pred {
+                next_child = Some(c);
+                break;
+            }
+        }
+        if let Some(c) = next_child {
+            win_path.push(c as i8);
+            u = c;
+        } else {
+            break;
+        }
+    }
+    let bonus_tok = target_preds[u];
+    (win_path, bonus_tok)
 }
 
 #[derive(Debug, Clone)]
@@ -568,6 +610,7 @@ impl InklingEngineRuntime {
             active_inplace_slot: -1,
             dflash_loaded: false,
             drafter_kind: "none",
+            ddtree: ddtree_env_enabled(),
         })
     }
 
@@ -937,8 +980,8 @@ impl InklingEngineRuntime {
         Ok((out, ttft_ms, decode_tps))
     }
 
-    /// R8: Lossless Speculative Decoding (Native 3-Layer DFlash2 + SAM 4-gram Suffix Hybrid +
-    /// CUDA-Graph `M=8` Target Verification + Exact SConv4 Rollback).
+    /// R8/R16: Lossless Speculative Decoding (Native DFlash2 + SAM 12->8->4-gram Hybrid +
+    /// optional DDTree branching verify + CUDA-Graph Target Verification + Exact SConv4 Rollback).
     /// Mathematically guaranteed to match `generate_greedy_graph` token-for-token!
     pub fn generate_speculative_dflash2(
         &mut self,
@@ -946,6 +989,24 @@ impl InklingEngineRuntime {
         max_new_tokens: usize,
         adapter_slot: i32,
         enable_sam: bool,
+    ) -> Result<SpecDecodeMetrics> {
+        let use_ddtree = self.ddtree;
+        self.generate_speculative_dflash2_ex(
+            prompt_tokens,
+            max_new_tokens,
+            adapter_slot,
+            enable_sam,
+            use_ddtree,
+        )
+    }
+
+    pub fn generate_speculative_dflash2_ex(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        enable_sam: bool,
+        enable_ddtree: bool,
     ) -> Result<SpecDecodeMetrics> {
         anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
@@ -1003,14 +1064,16 @@ impl InklingEngineRuntime {
         let mut accepted_ema = 5.0f64; // optimistic warm start (M=8)
 
         let sam_cap_m = RollingSuffixMatcher::max_sam_verify_m();
+        let ddtree_active = enable_ddtree && self.drafter_kind == "dflash2_v5";
         let t_dec = Instant::now();
         while out.len() < max_new_tokens && anchor_tok != eos {
-            // 2. Propose candidate tokens: O(1) hash-indexed 12->8->4-gram SAM-16 first, else DFlash2!
+            // 2. Propose candidate tokens: O(1) hash-indexed 12->8->4-gram SAM-16 first, else DDTree/DFlash2!
             let td = Instant::now();
             let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
             let mut sam_len = 0usize;
             let mut used_sam = false;
             let mut mean_margin = 0.0f32;
+            let mut tree_opt = None;
             if enable_sam {
                 sam.sync_before_query(&history);
                 if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
@@ -1021,27 +1084,106 @@ impl InklingEngineRuntime {
                 }
             }
             if !used_sam {
-                let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
-                draft_block[..8].copy_from_slice(&toks);
-                mean_margin = margin;
+                if ddtree_active {
+                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, 16)?;
+                    mean_margin = tree.mean_margin;
+                    tree_opt = Some(tree);
+                } else {
+                    let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
+                    draft_block[..8].copy_from_slice(&toks);
+                    mean_margin = margin;
+                }
             }
             total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
 
-            // SpecDec++ cost-calibrated adaptive verify-width M in {1,2,3,4,5,6,8,12,16}.
-            let pos_probs = if !used_sam {
-                self.gpu.dflash_last_draft_confidences()
-            } else {
-                None
-            };
-            let max_step_m = if used_sam { sam_cap_m.min(sam_len) } else { 8 };
             let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
-            let verify_m = select_adaptive_verify_width_specdec(
-                accepted_ema,
-                used_sam,
-                mean_margin,
-                pos_probs.as_ref().map(|p| p.as_slice()),
-                remaining.min(max_step_m),
-            );
+            let tokens_left = max_new_tokens.saturating_sub(out.len());
+
+            // R16-B: Branching DDTree path (only when drafted tree actually branches, enough tokens remain, and tree fits KV budget!).
+            if let Some(tree) = tree_opt.as_ref().filter(|t| {
+                if t.is_linear() || tokens_left <= 2 {
+                    return false;
+                }
+                let max_d = t.depth[..t.node_count].iter().copied().max().unwrap_or(0) as usize;
+                let max_kv_toks = (self.budget.allocated_global_kv_pages.min(8192) as usize) * 128;
+                pos + max_d + 1 <= max_kv_toks
+            }) {
+                let verify_m = tree.node_count;
+                let tv = Instant::now();
+                let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
+                self.gpu.forward_tree(
+                    tree,
+                    pos,
+                    adapter_slot,
+                    true,
+                    Some(&mut target_preds[..verify_m]),
+                )?;
+                total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+                verify_steps += 1;
+                total_verify_m += verify_m;
+
+                let (mut win_path, bonus_tok) = walk_tree_greedy_accept(
+                    &tree.parent,
+                    &tree.tokens,
+                    &target_preds,
+                    verify_m,
+                );
+                if win_path.len() > tokens_left {
+                    win_path.truncate(tokens_left.max(1));
+                }
+                let accepted = win_path.len();
+                accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+
+                self.gpu.commit_tree_state(&win_path, pos, true)?;
+                pos += accepted;
+                last_f_rnn_idx = accepted - 1;
+                total_accepted += accepted;
+
+                let mut hit_eos = false;
+                for &node_idx in &win_path[1..] {
+                    if out.len() >= max_new_tokens { break; }
+                    let tok = tree.tokens[node_idx as usize];
+                    out.push(tok);
+                    history.push(tok);
+                    if tok == eos { hit_eos = true; break; }
+                }
+                if !hit_eos && out.len() < max_new_tokens {
+                    out.push(bonus_tok);
+                    history.push(bonus_tok);
+                    if bonus_tok == eos { hit_eos = true; }
+                }
+                anchor_tok = bonus_tok;
+                if hit_eos { break; }
+                continue;
+            }
+
+            // Linear fast-path: SAM-16, linear DFlash2, OR degenerate-linear DDTree -> CUDA-graphed forward_batch!
+            let verify_m = if let Some(tree) = tree_opt.as_ref() {
+                let n = tree.node_count.min(MAX_SAM_VERIFY_M);
+                draft_block[..n].copy_from_slice(&tree.tokens[..n]);
+                let cap = remaining.min(n);
+                GRAPH_VERIFY_WIDTHS
+                    .iter()
+                    .copied()
+                    .filter(|&w| w <= cap)
+                    .last()
+                    .unwrap_or(1)
+            } else {
+                // SpecDec++ cost-calibrated adaptive verify-width M in {1,2,3,4,5,6,8,12,16}.
+                let pos_probs = if !used_sam {
+                    self.gpu.dflash_last_draft_confidences()
+                } else {
+                    None
+                };
+                let max_step_m = if used_sam { sam_cap_m.min(sam_len) } else { 8 };
+                select_adaptive_verify_width_specdec(
+                    accepted_ema,
+                    used_sam,
+                    mean_margin,
+                    pos_probs.as_ref().map(|p| p.as_slice()),
+                    remaining.min(max_step_m),
+                )
+            };
 
             // 3. Run ONE CUDA-Graph-captured M-token target verification step (with exact SConv4 history!)
             let tv = Instant::now();
@@ -1125,7 +1267,7 @@ impl InklingEngineRuntime {
 mod tests {
     use super::{
         gb10_verify_latency_ms, select_adaptive_verify_width, select_adaptive_verify_width_specdec,
-        RollingSuffixMatcher, MAX_VERIFY_M,
+        walk_tree_greedy_accept, RollingSuffixMatcher, MAX_VERIFY_M,
     };
 
     #[test]
@@ -1280,5 +1422,46 @@ mod tests {
         assert!(
             select_adaptive_verify_width_specdec(5.0, false, 3.0, Some(&collapse_probs), 8) <= 2
         );
+    }
+
+    #[test]
+    fn ddtree_walk_accepts_linear_early_deep_fork_and_root_mismatch() {
+        // 1. Linear chain of length 6, mismatch at depth 3 -> win_path = [0,1,2,3], bonus = 999
+        let lin_parent = [-1i8, 0, 1, 2, 3, 4];
+        let lin_toks = [10u32, 20, 30, 40, 50, 60];
+        let lin_preds = [20u32, 30, 40, 999, 60, 70];
+        let (wp, bonus) = walk_tree_greedy_accept(&lin_parent, &lin_toks, &lin_preds, 6);
+        assert_eq!(wp, vec![0, 1, 2, 3]);
+        assert_eq!(bonus, 999);
+
+        // 2. Early fork onto alt branch (root -> node 2 -> node 4)
+        let early_parent = [-1i8, 0, 0, 1, 2, 2];
+        let early_toks = [10u32, 20, 21, 30, 31, 32];
+        let early_preds = [21u32, 30, 31, 90, 777, 91];
+        let (wp, bonus) = walk_tree_greedy_accept(&early_parent, &early_toks, &early_preds, 6);
+        assert_eq!(wp, vec![0, 2, 4]);
+        assert_eq!(bonus, 777);
+
+        // 3. Deep fork onto 2nd alt branch (0 -> 1 -> 2 -> 5 -> 7)
+        let deep_parent = [-1i8, 0, 1, 2, 2, 2, 3, 5];
+        let deep_toks = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let deep_preds = [2u32, 3, 6, 7, 90, 8, 91, 888];
+        let (wp, bonus) = walk_tree_greedy_accept(&deep_parent, &deep_toks, &deep_preds, 8);
+        assert_eq!(wp, vec![0, 1, 2, 5, 7]);
+        assert_eq!(bonus, 888);
+
+        // 4. Immediate mismatch at root -> win_path = [0], accepted = 1
+        let root_preds = [555u32, 3, 4, 5, 6, 7];
+        let (wp, bonus) = walk_tree_greedy_accept(&lin_parent, &lin_toks, &root_preds, 6);
+        assert_eq!(wp, vec![0]);
+        assert_eq!(bonus, 555);
+
+        // 5. Full depth-7 linear chain caps cleanly at accepted = 8
+        let full_parent = [-1i8, 0, 1, 2, 3, 4, 5, 6, 7];
+        let full_toks = [10u32, 11, 12, 13, 14, 15, 16, 17, 18];
+        let full_preds = [11u32, 12, 13, 14, 15, 16, 17, 18, 19];
+        let (wp, bonus) = walk_tree_greedy_accept(&full_parent, &full_toks, &full_preds, 9);
+        assert_eq!(wp, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(bonus, 18);
     }
 }

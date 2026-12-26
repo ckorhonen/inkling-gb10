@@ -2302,4 +2302,795 @@ void launch_snap_kv12s_spill_cnt_all8(
     snap_kv12s_spill_cnt_all8_kernel<<<1, 32, 0, stream>>>(args, n);
 }
 
+// ---------------------------------------------------------------------------
+// R16: DDTree + SConv4 Ancestor Recurrence + Staging-Buffer Tree Verification
+//      (100% 0-ULP bitwise-identical to M=1 sequential along any root-to-m path!)
+//
+// Invariants formally proved in verification/smt/08_ddtree_sconv4_ancestor_soundness.smt2:
+//   1. parent[0] = -1, 0 <= parent[m] < m (topological DAG acyclicity)
+//   2. depth[0] = 0, depth[m] = depth[parent[m]] + 1 <= 7 (block_size=8 horizon)
+//   3. anc_mask[0] = 1, anc_mask[m] = anc_mask[parent[m]] | (1u << m) (zero cross-branch leak)
+//   4. SConv4 reads state_hist[parent[m]] (never mutates live state during verify)
+//   5. Live KV & KV12S spill pools are strictly read-only during verify; tree K/V live in
+//      per-visit staging buffers k_tree/v_tree [M, 8, 128] (3.0 MiB across 48 visits) and are
+//      evaluated inside their true logical page split ((pos_base + depth[j]) >> 7) % num_splits.
+// ---------------------------------------------------------------------------
+struct TreeVerifyMeta {
+    int8_t parent[16];     // parent[0] = -1, 0 <= parent[m] < m
+    int8_t depth[16];      // depth[0] = 0, depth[m] = depth[parent[m]] + 1 <= 7
+    uint16_t anc_mask[16]; // anc_mask[0] = 1, anc_mask[m] = anc_mask[parent[m]] | (1u << m)
+};
+
+struct TreeWinPath {
+    int8_t nodes[8];       // win_path[0..L-1] (L <= 8, depth[win_path[a]] == a)
+};
+
+// 1. Tree-aware SConv4: reads h0,h1,h2 from state_hist[parent[m]] (or live state when parent[m] < 0),
+//    exact same FP32 operation order as batch_sconv4_causal_kernel, writes post-m state to state_hist[m],
+//    NEVER mutates live `state` during verify!
+__global__ void batch_sconv4_tree_kernel(
+    const __nv_bfloat16* __restrict__ cur,       // [M, C]
+    const __nv_bfloat16* __restrict__ w_stat,    // [C, 4]
+    const float* __restrict__ dyn_taps,          // [M, n_heads, 4] or nullptr
+    const float* __restrict__ state,             // [C, 3] (READ-ONLY during tree verify!)
+    float* __restrict__ state_hist,              // [M, 3, C] SoA (required)
+    __nv_bfloat16* __restrict__ dst,             // [M, C]
+    TreeVerifyMeta meta,
+    int M, int C, int n_heads, float inv_sqrt_scale
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C || state_hist == nullptr) return;
+
+    float w0 = __bfloat162float(w_stat[c * 4 + 0]);
+    float w1 = __bfloat162float(w_stat[c * 4 + 1]);
+    float w2 = __bfloat162float(w_stat[c * 4 + 2]);
+    float w3 = __bfloat162float(w_stat[c * 4 + 3]);
+
+    float init_h0 = state[c * 3 + 0];
+    float init_h1 = state[c * 3 + 1];
+    float init_h2 = state[c * 3 + 2];
+    int h = (n_heads > 1) ? (c / (C / n_heads)) : 0;
+
+    int m_lim = (M < 16) ? M : 16;
+    for (int m = 0; m < m_lim; ++m) {
+        int par = (int)meta.parent[m];
+        float h0, h1, h2;
+        if (par < 0) {
+            h0 = init_h0;
+            h1 = init_h1;
+            h2 = init_h2;
+        } else {
+            const float* psh = state_hist + (size_t)par * 3 * C;
+            h0 = psh[0 * C + c];
+            h1 = psh[1 * C + c];
+            h2 = psh[2 * C + c];
+        }
+        float x3 = __bfloat162float(cur[(size_t)m * C + c]);
+        float y = h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3;
+        if (dyn_taps != nullptr) {
+            const float* d = dyn_taps + ((size_t)m * n_heads + h) * 4;
+            y += x3 * d[0] + h2 * d[1] + h1 * d[2] + h0 * d[3];
+        }
+        dst[(size_t)m * C + c] = __float2bfloat16((x3 + y) * inv_sqrt_scale);
+        h0 = h1;
+        h1 = h2;
+        h2 = x3;
+        float* sh = state_hist + (size_t)m * 3 * C;
+        sh[0 * C + c] = h0;
+        sh[1 * C + c] = h1;
+        sh[2 * C + c] = h2;
+    }
+}
+
+// 2. Tree-aware QK/R L2-Clip: uses pos_base + meta.depth[m] instead of pos_base + m
+__global__ void batch_head_scale_l2_clip_tree_kernel(
+    __nv_bfloat16* __restrict__ x,           // [M, n_heads, dim]
+    const __nv_bfloat16* __restrict__ scale, // [n_heads, dim] or nullptr
+    float threshold,
+    const int32_t* __restrict__ d_pos_base,  // [1] device pos
+    int apply_log_tau,
+    TreeVerifyMeta meta,
+    int M, int n_heads, int dim
+) {
+    int h = blockIdx.x;
+    int m = blockIdx.y;
+    int tid = threadIdx.x;
+    if (h >= n_heads || m >= M || m >= 16) return;
+
+    __nv_bfloat16* row = x + ((size_t)m * n_heads + h) * dim;
+    const __nv_bfloat16* srow = scale ? (scale + h * dim) : nullptr;
+
+    __shared__ float s_sq[4];
+    float sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        if (srow) v *= __bfloat162float(srow[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = b_warp_sum(sq);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+
+    __shared__ float s_mult;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_sq[w];
+        float norm = sqrtf(tot);
+        float clip_s = (norm > threshold) ? (threshold / norm) : 1.0f;
+        float tau = 1.0f;
+        if (apply_log_tau) {
+            int pos = (*d_pos_base) + (int)meta.depth[m];
+            float ratio = ((float)(pos + 1)) / B_LOG_FLOOR;
+            if (ratio > 1.0f) tau = 1.0f + B_LOG_ALPHA * logf(ratio);
+        }
+        s_mult = clip_s * tau;
+    }
+    __syncthreads();
+
+    float mult = s_mult;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        if (srow) v *= __bfloat162float(srow[i]);
+        row[i] = __float2bfloat16(v * mult);
+    }
+}
+
+// 3. Tree-aware Relative Bias: clamps active dist window to pos_base + meta.depth[m] + 1
+__global__ void batch_compute_rel_bias_tree_kernel(
+    const __nv_bfloat16* __restrict__ r_cur,    // [M, 24, 16]
+    const __nv_bfloat16* __restrict__ rel_proj, // [16, 1024]
+    const __nv_bfloat16* __restrict__ sinks,    // [M, 24]
+    const int32_t* __restrict__ d_pos_base,     // [1] device pos_base (nullable -> full 1025)
+    float* __restrict__ rel_bias,               // [M, 24, 1025]
+    TreeVerifyMeta meta,
+    int M
+) {
+    int h = blockIdx.y;
+    int m = blockIdx.z;
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= B_Q_HEADS || m >= M || m >= 16 || d >= 1025) return;
+
+    int max_dist = d_pos_base ? min((*d_pos_base) + (int)meta.depth[m] + 1, 1025) : 1025;
+    if (d >= max_dist && d != 1024) return;
+
+    float sink_val = __bfloat162float(sinks[m * B_Q_HEADS + h]);
+    size_t out_off = ((size_t)m * B_Q_HEADS + h) * 1025 + d;
+    if (d == 1024) {
+        rel_bias[out_off] = -sink_val;
+        return;
+    }
+    float acc = 0.0f;
+    const __nv_bfloat16* rh = r_cur + ((size_t)m * B_Q_HEADS + h) * B_D_REL;
+    #pragma unroll
+    for (int k = 0; k < B_D_REL; ++k) {
+        acc = fmaf(__bfloat162float(rh[k]), __bfloat162float(rel_proj[k * B_REL_EXT + d]), acc);
+    }
+    rel_bias[out_off] = acc - sink_val;
+}
+
+// 4. Tree-aware Shared-KV BF16 Attention (SWA & Global) with Per-Visit Staging Buffer!
+//    - Phase 1 reads prefix pos < pos_base strictly from live k_cache / v_cache (READ-ONLY).
+//    - Phase 2 reads tree nodes j in [0, M) from staging k_tree / v_tree [M, 8, 128] strictly
+//      inside their true logical page split ((pos_base + depth[j]) >> 7) % num_splits == split
+//      when (anc_mask[m] >> j) & 1u, with dist = depth[m] - depth[j].
+//    - Same MR_SUB=4 structure -> 0 B register spills & 0-ULP parity with M=1 sequential!
+template <int MR_SUB>
+__global__ void batch_causal_attn_tree_shared_kv_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,          // [M, 24, 128]
+    const float* __restrict__ rel_bias,           // [M, 24, 1025]
+    const __nv_bfloat16* __restrict__ k_cache,    // live prefix KV (READ-ONLY)
+    const __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ k_tree,     // staging [M, 8, 128]
+    const __nv_bfloat16* __restrict__ v_tree,     // staging [M, 8, 128]
+    const int32_t* __restrict__ block_table,      // [max_pages] or nullptr
+    const int32_t* __restrict__ d_pos_base,       // [1]
+    int is_swa,
+    int num_splits,
+    TreeVerifyMeta meta,
+    int M,
+    float* __restrict__ partial_out,              // [M, 24, num_splits, 128]
+    float* __restrict__ partial_m,                // [M, 24, num_splits]
+    float* __restrict__ partial_l                 // [M, 24, num_splits]
+) {
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id % 3;
+    int m_base = (warp_id / 3) * MR_SUB;
+    int qh = kvh * 3 + g;
+
+    int m_lim = (M < 16) ? M : 16;
+    float inv_sqrt_d = 1.0f / sqrtf((float)B_HEAD_DIM);
+    int pos_base = *d_pos_base;
+    int win_start = is_swa ? max(0, pos_base + 1 - 1024) : 0;
+    int win_end = pos_base;
+    int num_pages = (win_end + 127) >> 7;
+
+    float q0[MR_SUB], q1[MR_SUB], q2[MR_SUB], q3[MR_SUB];
+    float m_run[MR_SUB], l_run[MR_SUB];
+    float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
+    int cur_pos[MR_SUB];
+    int cur_depth[MR_SUB];
+    uint16_t cur_anc[MR_SUB];
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int m = m_base + t;
+        m_run[t] = -INFINITY;
+        l_run[t] = 0.0f;
+        o0[t] = o1[t] = o2[t] = o3[t] = 0.0f;
+        if (m < m_lim) {
+            cur_depth[t] = (int)meta.depth[m];
+            cur_pos[t] = pos_base + cur_depth[t];
+            cur_anc[t] = meta.anc_mask[m];
+            uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)m * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
+            const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
+            float2 qa = __bfloat1622float2(qb[0]);
+            float2 qc = __bfloat1622float2(qb[1]);
+            q0[t] = qa.x * inv_sqrt_d; q1[t] = qa.y * inv_sqrt_d;
+            q2[t] = qc.x * inv_sqrt_d; q3[t] = qc.y * inv_sqrt_d;
+        } else {
+            cur_depth[t] = 0;
+            cur_pos[t] = pos_base;
+            cur_anc[t] = 0u;
+            q0[t] = q1[t] = q2[t] = q3[t] = 0.0f;
+        }
+    }
+
+    __shared__ uint4 s_k[16][16];
+    __shared__ uint4 s_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    // Phase 1: Live prefix pages (pos < pos_base) in exact ascending page/pos order
+    for (int page = split; page < num_pages; page += num_splits) {
+        int p_start = max(win_start, page << 7);
+        int p_end = min(win_end, (page + 1) << 7);
+        if (p_start >= p_end) continue;
+        for (int t_base = p_start; t_base < p_end; t_base += 16) {
+            int tile_len = min(16, p_end - t_base);
+            int total_vec = tile_len * 16;
+            for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+                bool is_v = idx >= total_vec;
+                int idx2 = is_v ? (idx - total_vec) : idx;
+                int ti = idx2 >> 4;
+                int vi = idx2 & 15;
+                int pos = t_base + ti;
+                size_t slot;
+                if (is_swa) {
+                    slot = (size_t)(pos & B_SWA_MASK);
+                } else if (block_table != nullptr) {
+                    int phys_blk = block_table[pos >> 7];
+                    slot = ((size_t)phys_blk << 7) | (size_t)(pos & 127);
+                } else {
+                    slot = (size_t)pos;
+                }
+                const __nv_bfloat16* base_ptr = (is_v ? v_cache : k_cache) + (slot * B_KV_HEADS + kvh) * B_HEAD_DIM;
+                const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
+                uint4 val = is_swa ? __ldg(src) : ld_stream_evict_first_u4(src, l2_pol);
+                if (is_v) s_v[ti][vi] = val;
+                else s_k[ti][vi] = val;
+            }
+            __syncthreads();
+
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                #pragma unroll
+                for (int t = 0; t < MR_SUB; ++t) {
+                    int m = m_base + t;
+                    if (m < m_lim) {
+                        int dist = cur_pos[t] - pos;
+                        if (!is_swa || dist < 1024) {
+                            int r_idx = (dist < 1024) ? dist : 1024;
+                            float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                            float score = b_warp_allreduce(dot) + rel_bias[((size_t)m * B_Q_HEADS + qh) * 1025 + r_idx];
+
+                            float new_m = fmaxf(m_run[t], score);
+                            float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                            float exp_cur = __expf(score - new_m);
+                            o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                            o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                            o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                            o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                            l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                            m_run[t] = new_m;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 2: Staging tree nodes j in [0, m_lim) inside their true logical page split
+    if (m_lim > 0) {
+        int total_vec = m_lim * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_v = idx >= total_vec;
+            int idx2 = is_v ? (idx - total_vec) : idx;
+            int ti = idx2 >> 4;
+            int vi = idx2 & 15;
+            const __nv_bfloat16* base_ptr = (is_v ? v_tree : k_tree) + ((size_t)ti * B_KV_HEADS + kvh) * B_HEAD_DIM;
+            uint4 val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            if (is_v) s_v[ti][vi] = val;
+            else s_k[ti][vi] = val;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < m_lim; ++j) {
+            int dj = (int)meta.depth[j];
+            int pos_j = pos_base + dj;
+            if (((pos_j >> 7) % num_splits) != split) continue;
+
+            uint2 kp = reinterpret_cast<const uint2*>(s_k[j])[lane];
+            uint2 vp = reinterpret_cast<const uint2*>(s_v[j])[lane];
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+            float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+            float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+            #pragma unroll
+            for (int t = 0; t < MR_SUB; ++t) {
+                int m = m_base + t;
+                if (m < m_lim && (((cur_anc[t] >> j) & 1u) != 0u)) {
+                    int dist = cur_depth[t] - dj;
+                    if (!is_swa || dist < 1024) {
+                        int r_idx = (dist < 1024) ? dist : 1024;
+                        float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                        float score = b_warp_allreduce(dot) + rel_bias[((size_t)m * B_Q_HEADS + qh) * 1025 + r_idx];
+
+                        float new_m = fmaxf(m_run[t], score);
+                        float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                        float exp_cur = __expf(score - new_m);
+                        o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                        o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                        o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                        o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                        l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                        m_run[t] = new_m;
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int m = m_base + t;
+        if (m < m_lim) {
+            size_t base = ((size_t)m * B_Q_HEADS + qh) * num_splits + split;
+            float* dst = partial_out + base * B_HEAD_DIM + lane * 4;
+            dst[0] = o0[t]; dst[1] = o1[t]; dst[2] = o2[t]; dst[3] = o3[t];
+            if (lane == 0) {
+                partial_m[base] = m_run[t];
+                partial_l[base] = l_run[t];
+            }
+        }
+    }
+}
+
+void launch_batch_causal_attn_tree_split_stage1(
+    const __nv_bfloat16* q,
+    const float* rel_bias,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* k_tree,
+    const __nv_bfloat16* v_tree,
+    const int32_t* block_table,
+    const int32_t* d_pos_base,
+    int is_swa,
+    int num_splits,
+    TreeVerifyMeta meta,
+    int M,
+    float* partial_out,
+    float* partial_m,
+    float* partial_l,
+    cudaStream_t stream
+) {
+    if (M <= 0 || num_splits <= 0) return;
+    if (M <= 1) {
+        batch_causal_attn_tree_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
+            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else if (M <= 4) {
+        batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 96, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
+            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else if (M <= 8) {
+        batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 192, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
+            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else if (M <= 12) {
+        batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 288, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
+            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else {
+        batch_causal_attn_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 384, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, k_tree, v_tree, block_table, d_pos_base,
+            is_swa, num_splits, meta, M, partial_out, partial_m, partial_l);
+    }
+}
+
+// 5. Tree-aware Shared-KV KV12S Global Attention with Per-Visit BF16 Staging Buffer!
+//    - Phase 1 decodes live prefix pos < pos_base via kv12s_decode_head_warp_smem (0 spill mutation!).
+//    - Phase 2 reads staging k_tree / v_tree [M, 8, 128] strictly inside their true logical page split.
+template <int MR_SUB>
+__global__ void batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,          // [M, 24, 128]
+    const float* __restrict__ rel_bias,           // [M, 24, 1025]
+    const Kv12sHead* __restrict__ k_heads,
+    const Kv12sSpill* __restrict__ k_spills,
+    const Kv12sHead* __restrict__ v_heads,
+    const Kv12sSpill* __restrict__ v_spills,
+    const __nv_bfloat16* __restrict__ k_tree,     // staging [M, 8, 128]
+    const __nv_bfloat16* __restrict__ v_tree,     // staging [M, 8, 128]
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ d_pos_base,
+    int num_splits,
+    TreeVerifyMeta meta,
+    int M,
+    float* __restrict__ partial_out,              // [M, 24, num_splits, 128]
+    float* __restrict__ partial_m,                // [M, 24, num_splits]
+    float* __restrict__ partial_l                 // [M, 24, num_splits]
+) {
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id % 3;
+    int m_base = (warp_id / 3) * MR_SUB;
+    int qh = kvh * 3 + g;
+
+    int m_lim = (M < 16) ? M : 16;
+    float inv_sqrt_d = rsqrtf((float)B_HEAD_DIM);
+    int pos_base = *d_pos_base;
+    int win_end = pos_base;
+    int num_pages = (win_end + 127) >> 7;
+
+    float q0[MR_SUB], q1[MR_SUB], q2[MR_SUB], q3[MR_SUB];
+    float m_run[MR_SUB], l_run[MR_SUB];
+    float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
+    int cur_pos[MR_SUB];
+    int cur_depth[MR_SUB];
+    uint16_t cur_anc[MR_SUB];
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int m = m_base + t;
+        m_run[t] = -INFINITY;
+        l_run[t] = 0.0f;
+        o0[t] = o1[t] = o2[t] = o3[t] = 0.0f;
+        if (m < m_lim) {
+            cur_depth[t] = (int)meta.depth[m];
+            cur_pos[t] = pos_base + cur_depth[t];
+            cur_anc[t] = meta.anc_mask[m];
+            uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)m * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
+            const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
+            float2 qa = __bfloat1622float2(qb[0]), qc = __bfloat1622float2(qb[1]);
+            q0[t] = qa.x * inv_sqrt_d; q1[t] = qa.y * inv_sqrt_d;
+            q2[t] = qc.x * inv_sqrt_d; q3[t] = qc.y * inv_sqrt_d;
+        } else {
+            cur_depth[t] = 0;
+            cur_pos[t] = pos_base;
+            cur_anc[t] = 0u;
+            q0[t] = q1[t] = q2[t] = q3[t] = 0.0f;
+        }
+    }
+
+    __shared__ uint4 s_k[16][16];
+    __shared__ uint4 s_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    // Phase 1: Live KV12S prefix pages (pos < pos_base)
+    for (int page = split; page < num_pages; page += num_splits) {
+        int p_start = page << 7;
+        int p_end = min(win_end, (page + 1) << 7);
+        for (int t_base = p_start; t_base < p_end; t_base += 16) {
+            int tile_len = min(16, p_end - t_base);
+            int num_warps = blockDim.x >> 5;
+            int total_heads = 2 * tile_len;
+            for (int h_idx = warp_id; h_idx < total_heads; h_idx += num_warps) {
+                bool is_v = h_idx >= tile_len;
+                int ti = is_v ? (h_idx - tile_len) : h_idx;
+                int pos = t_base + ti;
+                size_t slot = block_table ? (((size_t)block_table[pos >> 7] << 7) | (size_t)(pos & 127)) : (size_t)pos;
+                size_t head_idx = slot * B_KV_HEADS + kvh;
+                if (is_v) {
+                    kv12s_decode_head_warp_smem(v_heads, v_spills, head_idx, s_v[ti], l2_pol);
+                } else {
+                    kv12s_decode_head_warp_smem(k_heads, k_spills, head_idx, s_k[ti], l2_pol);
+                }
+            }
+            __syncthreads();
+
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                #pragma unroll
+                for (int t = 0; t < MR_SUB; ++t) {
+                    int m = m_base + t;
+                    if (m < m_lim) {
+                        int dist = cur_pos[t] - pos;
+                        int r_idx = (dist < 1024) ? dist : 1024;
+                        float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                        float score = b_warp_allreduce(dot) + rel_bias[((size_t)m * B_Q_HEADS + qh) * 1025 + r_idx];
+
+                        float new_m = fmaxf(m_run[t], score);
+                        float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                        float exp_cur = __expf(score - new_m);
+                        o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                        o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                        o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                        o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                        l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                        m_run[t] = new_m;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 2: Staging BF16 tree nodes j in [0, m_lim) inside their true logical page split
+    if (m_lim > 0) {
+        int total_vec = m_lim * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_v = idx >= total_vec;
+            int idx2 = is_v ? (idx - total_vec) : idx;
+            int ti = idx2 >> 4;
+            int vi = idx2 & 15;
+            const __nv_bfloat16* base_ptr = (is_v ? v_tree : k_tree) + ((size_t)ti * B_KV_HEADS + kvh) * B_HEAD_DIM;
+            uint4 val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            if (is_v) s_v[ti][vi] = val;
+            else s_k[ti][vi] = val;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < m_lim; ++j) {
+            int dj = (int)meta.depth[j];
+            int pos_j = pos_base + dj;
+            if (((pos_j >> 7) % num_splits) != split) continue;
+
+            uint2 kp = reinterpret_cast<const uint2*>(s_k[j])[lane];
+            uint2 vp = reinterpret_cast<const uint2*>(s_v[j])[lane];
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+            float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+            float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+            #pragma unroll
+            for (int t = 0; t < MR_SUB; ++t) {
+                int m = m_base + t;
+                if (m < m_lim && (((cur_anc[t] >> j) & 1u) != 0u)) {
+                    int dist = cur_depth[t] - dj;
+                    int r_idx = (dist < 1024) ? dist : 1024;
+                    float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)m * B_Q_HEADS + qh) * 1025 + r_idx];
+
+                    float new_m = fmaxf(m_run[t], score);
+                    float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                    float exp_cur = __expf(score - new_m);
+                    o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                    o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                    o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                    o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                    l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                    m_run[t] = new_m;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int m = m_base + t;
+        if (m < m_lim) {
+            size_t base = ((size_t)m * B_Q_HEADS + qh) * num_splits + split;
+            float* dst = partial_out + base * B_HEAD_DIM + lane * 4;
+            dst[0] = o0[t]; dst[1] = o1[t]; dst[2] = o2[t]; dst[3] = o3[t];
+            if (lane == 0) {
+                partial_m[base] = m_run[t];
+                partial_l[base] = l_run[t];
+            }
+        }
+    }
+}
+
+void launch_batch_causal_attn_kv12s_tree_stage1(
+    const __nv_bfloat16* q,
+    const float* rel_bias,
+    const Kv12sHead* k_heads,
+    const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads,
+    const Kv12sSpill* v_spills,
+    const __nv_bfloat16* k_tree,
+    const __nv_bfloat16* v_tree,
+    const int32_t* block_table,
+    const int32_t* d_pos_base,
+    int num_splits,
+    TreeVerifyMeta meta,
+    int M,
+    float* partial_out,
+    float* partial_m,
+    float* partial_l,
+    cudaStream_t stream
+) {
+    if (M <= 0 || num_splits <= 0) return;
+    if (M <= 1) {
+        batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
+            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else if (M <= 4) {
+        batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 96, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
+            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else if (M <= 8) {
+        batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 192, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
+            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else if (M <= 12) {
+        batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 288, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
+            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+    } else {
+        batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel<4><<<dim3(8, num_splits), 384, 0, stream>>>(
+            q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_tree, v_tree,
+            block_table, d_pos_base, num_splits, meta, M, partial_out, partial_m, partial_l);
+    }
+}
+
+// 6. Commit ONLY winning path win_path[0..L-1] (L <= 8) from staging buffer into live BF16 KV cache
+__global__ void commit_tree_win_path_kv_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_tree, // [M, 1024]
+    const __nv_bfloat16* __restrict__ v_tree, // [M, 1024]
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ block_table,  // [max_pages] or nullptr for linear global
+    const int32_t* __restrict__ d_pos_base,
+    TreeWinPath win_path,
+    int L,
+    int is_swa
+) {
+    int a = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= L || a >= 8 || i >= B_KV_DIM) return;
+    int src_node = (int)win_path.nodes[a];
+    if (src_node < 0 || src_node >= 16) return;
+    int pos = (*d_pos_base) + a;
+    size_t dst_slot;
+    if (is_swa) {
+        dst_slot = (size_t)(pos & B_SWA_MASK);
+    } else if (block_table != nullptr) {
+        int phys_blk = block_table[pos >> 7];
+        dst_slot = ((size_t)phys_blk << 7) | (size_t)(pos & 127);
+    } else {
+        dst_slot = (size_t)pos;
+    }
+    k_cache[dst_slot * B_KV_DIM + i] = k_tree[(size_t)src_node * B_KV_DIM + i];
+    v_cache[dst_slot * B_KV_DIM + i] = v_tree[(size_t)src_node * B_KV_DIM + i];
+}
+
+void launch_commit_tree_win_path_kv_bf16(
+    const __nv_bfloat16* k_tree,
+    const __nv_bfloat16* v_tree,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    const int32_t* block_table,
+    const int32_t* d_pos_base,
+    TreeWinPath win_path,
+    int L,
+    int is_swa,
+    cudaStream_t stream
+) {
+    if (L <= 0) return;
+    int l_eff = (L < 8) ? L : 8;
+    commit_tree_win_path_kv_bf16_kernel<<<dim3((B_KV_DIM + 255) / 256, l_eff), 256, 0, stream>>>(
+        k_tree, v_tree, k_cache, v_cache, block_table, d_pos_base, win_path, l_eff, is_swa);
+}
+
+// 7. Commit ONLY winning path win_path[0..L-1] (L <= 8) from BF16 staging into live KV12S global cache
+//    Grid: (8 KV heads, L), Block: 64 (warp 0 packs K, warp 1 packs V via kv12s_pack4_warp)
+__global__ void commit_tree_win_path_kv12s_kernel(
+    const __nv_bfloat16* __restrict__ k_tree, // [M, 8, 128]
+    const __nv_bfloat16* __restrict__ v_tree, // [M, 8, 128]
+    Kv12sHead* __restrict__ k_heads,
+    Kv12sSpill* __restrict__ k_spill_pool,
+    int32_t* __restrict__ k_spill_cnt,
+    int32_t* __restrict__ k_spill_overflow,
+    Kv12sHead* __restrict__ v_heads,
+    Kv12sSpill* __restrict__ v_spill_pool,
+    int32_t* __restrict__ v_spill_cnt,
+    int32_t* __restrict__ v_spill_overflow,
+    int max_spill_slots,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ d_pos_base,
+    TreeWinPath win_path,
+    int L
+) {
+    int kvh = blockIdx.x;
+    int a = blockIdx.y;
+    if (a >= L || a >= 8) return;
+    int src_node = (int)win_path.nodes[a];
+    if (src_node < 0 || src_node >= 16) return;
+    int is_v = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int pos = (*d_pos_base) + a;
+    size_t slot = block_table ? (((size_t)block_table[pos >> 7] << 7) | (size_t)(pos & 127)) : (size_t)pos;
+    size_t head_idx = slot * B_KV_HEADS + kvh;
+
+    const __nv_bfloat16* src = (is_v ? v_tree : k_tree) + ((size_t)src_node * B_KV_HEADS + kvh) * B_HEAD_DIM;
+    uint2 bits = *reinterpret_cast<const uint2*>(src + lane * 4);
+    if (is_v) kv12s_pack4_warp(bits, v_heads[head_idx], v_spill_pool, v_spill_cnt, v_spill_overflow, max_spill_slots);
+    else kv12s_pack4_warp(bits, k_heads[head_idx], k_spill_pool, k_spill_cnt, k_spill_overflow, max_spill_slots);
+}
+
+void launch_commit_tree_win_path_kv12s(
+    const __nv_bfloat16* k_tree,
+    const __nv_bfloat16* v_tree,
+    Kv12sHead* k_heads,
+    Kv12sSpill* k_spill_pool,
+    int32_t* k_spill_cnt,
+    int32_t* k_spill_overflow,
+    Kv12sHead* v_heads,
+    Kv12sSpill* v_spill_pool,
+    int32_t* v_spill_cnt,
+    int32_t* v_spill_overflow,
+    int max_spill_slots,
+    const int32_t* block_table,
+    const int32_t* d_pos_base,
+    TreeWinPath win_path,
+    int L,
+    cudaStream_t stream
+) {
+    if (L <= 0) return;
+    int l_eff = (L < 8) ? L : 8;
+    commit_tree_win_path_kv12s_kernel<<<dim3(8, l_eff), 64, 0, stream>>>(
+        k_tree, v_tree, k_heads, k_spill_pool, k_spill_cnt, k_spill_overflow,
+        v_heads, v_spill_pool, v_spill_cnt, v_spill_overflow,
+        max_spill_slots, block_table, d_pos_base, win_path, l_eff);
+}
+
+// 8. Compact target feature taps d_t_feats[4, win_path[a], 2304] -> d_t_feats_compact[4, L, 2304]
+__global__ void compact_t_feats_tree_kernel(
+    const float* __restrict__ t_feats_src, // [4, M, 2304]
+    float* __restrict__ t_feats_dst,       // [4, L, 2304]
+    TreeWinPath win_path,
+    int M,
+    int L
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int a = blockIdx.y;
+    int tap = blockIdx.z;
+    if (i >= B_HIDDEN || a >= L || a >= 8 || tap >= 4) return;
+    int src_node = (int)win_path.nodes[a];
+    if (src_node < 0 || src_node >= M) return;
+    t_feats_dst[((size_t)tap * L + a) * B_HIDDEN + i] =
+        t_feats_src[((size_t)tap * M + src_node) * B_HIDDEN + i];
+}
+
+void launch_compact_t_feats_tree(
+    const float* t_feats_src,
+    float* t_feats_dst,
+    TreeWinPath win_path,
+    int M,
+    int L,
+    cudaStream_t stream
+) {
+    if (L <= 0 || M <= 0) return;
+    int l_eff = (L < 8) ? L : 8;
+    compact_t_feats_tree_kernel<<<dim3((B_HIDDEN + 255) / 256, l_eff, 4), 256, 0, stream>>>(
+        t_feats_src, t_feats_dst, win_path, M, l_eff);
+}
+
 } // namespace inkling

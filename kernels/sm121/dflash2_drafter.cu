@@ -562,6 +562,20 @@ struct D5DraftOutput {
     float pos_margins[D5_DRAFT_POS]; // [7]: (top1 - top2) margin per position
 };
 
+// R16: Dynamic Best-First Markov Draft Tree (B <= 16, max depth 7 <= block_size - 1)
+constexpr int D5_TREE_MAX_NODES = 16;
+constexpr int D5_TREE_PQ_CAP = 64;
+
+struct D5TreeDraftOutput {
+    int32_t tokens[D5_TREE_MAX_NODES];    // [16]: tokens[0] = anchor_tok, tokens[m] = draft token at node m
+    int8_t parent[D5_TREE_MAX_NODES];     // [16]: parent[0] = -1, 0 <= parent[m] < m
+    int8_t depth[D5_TREE_MAX_NODES];      // [16]: depth[0] = 0, depth[m] = depth[parent[m]] + 1 <= 7
+    uint16_t anc_mask[D5_TREE_MAX_NODES]; // [16]: anc_mask[0] = 1, anc_mask[m] = anc_mask[parent[m]] | (1u << m)
+    float node_prob[D5_TREE_MAX_NODES];   // [16]: cumulative path probability (node_prob[0] = 1.0f)
+    int32_t node_count;                   // optimal SpecDec++ prefix B in [1..max_nodes] (<= 16)
+    float mean_margin;                    // mean (top1 - top2) margin across expanded evaluations
+};
+
 struct D5GraphEntry {
     bool valid;
     cudaGraphExec_t exec;
@@ -681,6 +695,10 @@ struct DFlashDrafterGpu {
     D5DraftDynState* h_v5_state; // pinned host
     D5DraftOutput* d_v5_out;
     D5DraftOutput* h_v5_out;     // pinned host
+    D5TreeDraftOutput* d_v5_tree_out;
+    D5TreeDraftOutput* h_v5_tree_out; // pinned host
+    const __nv_bfloat16* last_target_embed;
+    const __nv_bfloat16* last_target_embed_norm;
     D5GraphEntry v5_graphs[D5_GRAPH_BUCKETS];
     float last_pos_probs[D5_DRAFT_POS];
     float last_pos_margins[D5_DRAFT_POS];
@@ -1653,6 +1671,310 @@ __global__ void d5_select_step_f32_dyn_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// R16: Best-First DDTree Builder (<<<1, 256>>>, ~0.02 ms right after v5 Top-16!)
+// Reuses parent-independent (v5_topk_ids[7,16], v5_topk_vals[7,16], v5_h_proj[7,256])
+// with the exact Rank-256 Markov selector (softcap = 30.0) and SpecDec++ cost-aware
+// prefix sizing over B in {1,2,3,4,5,6,8,12,16}.
+// ---------------------------------------------------------------------------
+__global__ void d5_build_ddtree_dyn_kernel(
+    D5TreeDraftOutput* __restrict__ out,
+    const int32_t* __restrict__ top_ids,       // [7, 16]
+    const float* __restrict__ top_vals,        // [7, 16]
+    const __nv_bfloat16* __restrict__ h_proj,  // [7, 256] BF16
+    const __nv_bfloat16* __restrict__ pred_cb, // [201024, 256] BF16
+    const __nv_bfloat16* __restrict__ succ_cb, // [201024, 256] BF16
+    float softcap,
+    const D5DraftDynState* __restrict__ d_state,
+    int max_nodes,
+    int vocab_valid
+) {
+    int tid = threadIdx.x; // 256
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_q[D5_SEL_RANK];
+    __shared__ float cand_scores[D5_SEL_TOPK];
+    __shared__ float cand_probs[D5_SEL_TOPK];
+
+    __shared__ int32_t s_tokens[D5_TREE_MAX_NODES];
+    __shared__ int8_t s_parent[D5_TREE_MAX_NODES];
+    __shared__ int8_t s_depth[D5_TREE_MAX_NODES];
+    __shared__ uint16_t s_anc_mask[D5_TREE_MAX_NODES];
+    __shared__ float s_node_prob[D5_TREE_MAX_NODES];
+
+    __shared__ int32_t pq_parent[D5_TREE_PQ_CAP];
+    __shared__ int8_t pq_p[D5_TREE_PQ_CAP];
+    __shared__ int32_t pq_tok[D5_TREE_PQ_CAP];
+    __shared__ float pq_prob[D5_TREE_PQ_CAP];
+
+    __shared__ int pq_len;
+    __shared__ int admitted;
+    __shared__ int cap_nodes;
+    __shared__ int cur_par;
+    __shared__ int cur_p;
+    __shared__ int32_t cur_prev;
+    __shared__ float cur_prob;
+    __shared__ int cur_is_root;
+    __shared__ int loop_done;
+    __shared__ float margin_sum;
+    __shared__ int margin_cnt;
+
+    if (tid == 0) {
+        int cap = max_nodes;
+        if (cap < 1) cap = 1;
+        if (cap > D5_TREE_MAX_NODES) cap = D5_TREE_MAX_NODES;
+        cap_nodes = cap;
+
+        int32_t anchor_tok = d_state->anchor_tok;
+        s_tokens[0] = anchor_tok;
+        s_parent[0] = -1;
+        s_depth[0] = 0;
+        s_anc_mask[0] = 1u;
+        s_node_prob[0] = 1.0f;
+        for (int i = 1; i < D5_TREE_MAX_NODES; ++i) {
+            s_tokens[i] = 0;
+            s_parent[i] = -1;
+            s_depth[i] = 0;
+            s_anc_mask[i] = 0u;
+            s_node_prob[i] = 0.0f;
+        }
+        admitted = 1;
+        pq_len = 0;
+        margin_sum = 0.0f;
+        margin_cnt = 0;
+
+        if (cap > 1) {
+            cur_par = 0;
+            cur_p = 0;
+            cur_prev = anchor_tok;
+            cur_prob = 1.0f;
+            cur_is_root = 1;
+            loop_done = 0;
+        } else {
+            loop_done = 1;
+        }
+    }
+    __syncthreads();
+
+    while (!loop_done) {
+        int p = cur_p;
+        int32_t prev = cur_prev;
+        bool valid_prev = (prev >= 0 && prev < D5_CODEBOOK_VOCAB);
+        smem_q[tid] = valid_prev
+            ? (__bfloat162float(pred_cb[(size_t)prev * D5_SEL_RANK + tid]) *
+               __bfloat162float(h_proj[(size_t)p * D5_SEL_RANK + tid]))
+            : 0.0f;
+        __syncthreads();
+
+        // 8 warps x 2 passes evaluate all 16 candidates at position p in parallel
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int j = warp + pass * 8;
+            int32_t cand = top_ids[p * D5_SEL_TOPK + j];
+            if (cand < 0 || cand >= vocab_valid || cand >= D5_CODEBOOK_VOCAB) {
+                if (lane == 0) cand_scores[j] = -INFINITY;
+                continue;
+            }
+            float dot = 0.0f;
+            const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int r = lane + k * 32;
+                dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+            }
+            dot = d_warp_sum(dot);
+            if (lane == 0) {
+                float score = top_vals[p * D5_SEL_TOPK + j] + dot;
+                if (softcap > 0.0f && isfinite(score)) {
+                    score = softcap * tanhf(score / softcap);
+                }
+                cand_scores[j] = score;
+            }
+        }
+        __syncthreads();
+
+        // Warp 0 computes exact Top-16 softmax probabilities + (top1 - top2) margin
+        if (warp == 0) {
+            float v = (lane < D5_SEL_TOPK) ? cand_scores[lane] : -INFINITY;
+            int32_t id = (lane < D5_SEL_TOPK) ? top_ids[p * D5_SEL_TOPK + lane] : INT32_MAX;
+            float bv = v;
+            int32_t bi = id;
+            d5_warp_reduce_argmax(bv, bi);
+            bv = __shfl_sync(0xFFFFFFFFu, bv, 0);
+            bi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+
+            float v2 = (lane < D5_SEL_TOPK && id != bi) ? v : -INFINITY;
+            int32_t i2 = (lane < D5_SEL_TOPK && id != bi) ? id : INT32_MAX;
+            d5_warp_reduce_argmax(v2, i2);
+
+            float e = (lane < D5_SEL_TOPK && isfinite(v) && isfinite(bv)) ? expf(v - bv) : 0.0f;
+            float denom = d_warp_sum(e);
+            denom = __shfl_sync(0xFFFFFFFFu, denom, 0);
+            if (lane < D5_SEL_TOPK) {
+                cand_probs[lane] = (denom > 0.0f) ? (e / denom) : 0.0f;
+            }
+            if (lane == 0) {
+                if (isfinite(bv) && isfinite(v2)) {
+                    margin_sum += (bv - v2);
+                    margin_cnt += 1;
+                } else if (isfinite(bv)) {
+                    margin_cnt += 1;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Thread 0 pushes top-4 (root / shallow) or top-3 (deeper) children & pops best-first edge
+        if (tid == 0) {
+            int k_branch = (cur_is_root || p <= 2) ? 4 : 3;
+            uint16_t picked_mask = 0u;
+            for (int r = 0; r < k_branch; ++r) {
+                float best_s = -INFINITY;
+                int32_t best_id = INT32_MAX;
+                int best_j = -1;
+                for (int j = 0; j < D5_SEL_TOPK; ++j) {
+                    if ((picked_mask >> j) & 1u) continue;
+                    float sc = cand_scores[j];
+                    int32_t id = top_ids[p * D5_SEL_TOPK + j];
+                    if (id < 0 || id >= vocab_valid || id >= D5_CODEBOOK_VOCAB || !isfinite(sc)) continue;
+                    if (best_j < 0 || sc > best_s || (sc == best_s && id < best_id)) {
+                        best_s = sc;
+                        best_id = id;
+                        best_j = j;
+                    }
+                }
+                if (best_j < 0) break;
+                picked_mask |= (uint16_t)(1u << best_j);
+                float p_child = cur_prob * cand_probs[best_j];
+                if (!((cur_is_root && r == 0) || p_child >= 0.03f)) continue;
+
+                // Push into bounded 64-entry PQ (replace minimum if full and strictly better)
+                if (pq_len < D5_TREE_PQ_CAP) {
+                    int idx = pq_len++;
+                    pq_parent[idx] = cur_par;
+                    pq_p[idx] = (int8_t)p;
+                    pq_tok[idx] = best_id;
+                    pq_prob[idx] = p_child;
+                } else {
+                    int min_i = 0;
+                    float min_p = pq_prob[0];
+                    for (int i = 1; i < D5_TREE_PQ_CAP; ++i) {
+                        if (pq_prob[i] < min_p) {
+                            min_p = pq_prob[i];
+                            min_i = i;
+                        }
+                    }
+                    if (p_child > min_p) {
+                        pq_parent[min_i] = cur_par;
+                        pq_p[min_i] = (int8_t)p;
+                        pq_tok[min_i] = best_id;
+                        pq_prob[min_i] = p_child;
+                    }
+                }
+            }
+
+            // Pop highest-probability edges until we find one to expand or reach cap_nodes / empty PQ
+            bool expanded = false;
+            while (admitted < cap_nodes && pq_len > 0) {
+                int best_i = 0;
+                float best_p = pq_prob[0];
+                int8_t best_pos = pq_p[0];
+                int32_t best_par = pq_parent[0];
+                int32_t best_tok = pq_tok[0];
+                for (int i = 1; i < pq_len; ++i) {
+                    float cp = pq_prob[i];
+                    int8_t cpos = pq_p[i];
+                    int32_t cpar = pq_parent[i];
+                    int32_t ctok = pq_tok[i];
+                    bool better = (cp > best_p) ||
+                        (cp == best_p && (cpos < best_pos ||
+                        (cpos == best_pos && (cpar < best_par ||
+                        (cpar == best_par && ctok < best_tok)))));
+                    if (better) {
+                        best_i = i;
+                        best_p = cp;
+                        best_pos = cpos;
+                        best_par = cpar;
+                        best_tok = ctok;
+                    }
+                }
+                int last = --pq_len;
+                if (best_i != last) {
+                    pq_parent[best_i] = pq_parent[last];
+                    pq_p[best_i] = pq_p[last];
+                    pq_tok[best_i] = pq_tok[last];
+                    pq_prob[best_i] = pq_prob[last];
+                }
+
+                int m = admitted++;
+                s_tokens[m] = best_tok;
+                s_parent[m] = (int8_t)best_par;
+                s_depth[m] = (int8_t)(best_pos + 1);
+                s_anc_mask[m] = (uint16_t)(s_anc_mask[best_par] | (uint16_t)(1u << m));
+                s_node_prob[m] = best_p;
+
+                int p_next = (int)best_pos + 1;
+                if (p_next < D5_DRAFT_POS && admitted < cap_nodes) {
+                    cur_par = m;
+                    cur_p = p_next;
+                    cur_prev = best_tok;
+                    cur_prob = best_p;
+                    cur_is_root = 0;
+                    expanded = true;
+                    break;
+                }
+            }
+            if (!expanded) {
+                loop_done = 1;
+            }
+        }
+        __syncthreads();
+    }
+
+    // SpecDec++ cost-aware prefix sizing: maximize sum_{m < B} P(m) / (2.5f + tree_verify_ms(B))
+    if (tid == 0) {
+        constexpr int N_CANDS = 9;
+        const int b_cands[N_CANDS] = {1, 2, 3, 4, 5, 6, 8, 12, 16};
+        const float verify_ms[N_CANDS] = {26.0f, 32.0f, 36.0f, 40.0f, 43.0f, 46.0f, 50.0f, 55.0f, 64.0f};
+
+        int best_b = 1;
+        float best_rate = -1.0f;
+        float pref = 0.0f;
+        int acc_idx = 0;
+        for (int k = 0; k < N_CANDS; ++k) {
+            int b = b_cands[k];
+            if (b > admitted) break;
+            while (acc_idx < b) {
+                pref += s_node_prob[acc_idx++];
+            }
+            float rate = pref / (2.5f + verify_ms[k]);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_b = b;
+            }
+        }
+
+        for (int i = 0; i < D5_TREE_MAX_NODES; ++i) {
+            if (i < best_b) {
+                out->tokens[i] = s_tokens[i];
+                out->parent[i] = s_parent[i];
+                out->depth[i] = s_depth[i];
+                out->anc_mask[i] = s_anc_mask[i];
+                out->node_prob[i] = s_node_prob[i];
+            } else {
+                out->tokens[i] = 0;
+                out->parent[i] = -1;
+                out->depth[i] = 0;
+                out->anc_mask[i] = 0u;
+                out->node_prob[i] = 0.0f;
+            }
+        }
+        out->node_count = best_b;
+        out->mean_margin = (margin_cnt > 0) ? (margin_sum / (float)margin_cnt) : 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unified v3 / v5 Lifecycle & Inference Entrypoints
 // ---------------------------------------------------------------------------
 void dflash_init(
@@ -1864,8 +2186,11 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     cudaMallocHost(&df->h_v5_state, sizeof(D5DraftDynState));
     cudaMalloc(&df->d_v5_out, sizeof(D5DraftOutput));
     cudaMallocHost(&df->h_v5_out, sizeof(D5DraftOutput));
+    cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput));
+    cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
     memset(df->h_v5_state, 0, sizeof(D5DraftDynState));
     memset(df->h_v5_out, 0, sizeof(D5DraftOutput));
+    memset(df->h_v5_tree_out, 0, sizeof(D5TreeDraftOutput));
 
     df->loaded = true;
     cudaStreamSynchronize(stream);
@@ -2114,6 +2439,9 @@ void dflash_draft_block8_conf(
     cudaStream_t stream
 ) {
     if (df->is_v5) {
+        // Cache latest target embedding pointers so dflash_draft_tree_v5 can reuse the exact graph.
+        df->last_target_embed = target_embed;
+        df->last_target_embed_norm = target_embed_norm;
         // Update dynamic state (anchor_tok, anchor_pos) before graph launch (zero re-capture!).
         df->h_v5_state->anchor_tok = anchor_tok;
         df->h_v5_state->anchor_pos = anchor_pos;
@@ -2257,6 +2585,128 @@ void dflash_draft_block8(
     cudaStream_t stream
 ) {
     dflash_draft_block8_conf(df, target_embed, target_embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft_host, nullptr, stream);
+}
+
+// R16: Draft a dynamic best-first Markov tree (B <= max_nodes <= 16) reusing the exact same
+// CUDA-graphed 5-layer transformer + fused Top-16 + v5_h_proj body!
+// Returns chosen SpecDec++ prefix node_count in [1..max_nodes], or negative on error.
+int dflash_draft_tree_v5(
+    DFlashDrafterGpu* df,
+    int anchor_tok,
+    int anchor_pos,
+    int max_nodes,
+    D5TreeDraftOutput* out_host,
+    cudaStream_t stream
+) {
+    if (!df || !df->loaded || !df->is_v5 || !out_host) return -1;
+    int cap = max_nodes;
+    if (cap < 1) cap = 1;
+    if (cap > D5_TREE_MAX_NODES) cap = D5_TREE_MAX_NODES;
+
+    // Update dynamic state (anchor_tok, anchor_pos) before graph launch (zero re-capture!).
+    df->h_v5_state->anchor_tok = anchor_tok;
+    df->h_v5_state->anchor_pos = anchor_pos;
+    cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
+
+    int g_splits = (anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16);
+    int s_splits = (anchor_pos <= 256) ? 2 : 4;
+    int bucket = (anchor_pos <= 256) ? 0 : ((anchor_pos <= 1024) ? 1 : ((anchor_pos <= 8192) ? 2 : 3));
+
+    const __nv_bfloat16* t_emb = df->last_target_embed;
+    const __nv_bfloat16* t_emb_norm = df->last_target_embed_norm;
+    if (!t_emb || !t_emb_norm) {
+        for (int b = 0; b < D5_GRAPH_BUCKETS; ++b) {
+            if (df->v5_graphs[b].valid && df->v5_graphs[b].target_embed && df->v5_graphs[b].target_embed_norm) {
+                t_emb = df->v5_graphs[b].target_embed;
+                t_emb_norm = df->v5_graphs[b].target_embed_norm;
+                break;
+            }
+        }
+    }
+
+    D5GraphEntry& ge = df->v5_graphs[bucket];
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap_st);
+
+    if (cap_st == cudaStreamCaptureStatusNone &&
+        ge.valid &&
+        ge.g_splits == g_splits &&
+        ge.s_splits == s_splits &&
+        (!t_emb || (ge.target_embed == t_emb && ge.target_embed_norm == t_emb_norm))) {
+        cudaGraphLaunch(ge.exec, stream);
+    } else {
+        if (!t_emb || !t_emb_norm) return -2;
+        if (cap_st == cudaStreamCaptureStatusNone) {
+            if (ge.valid && ge.exec) {
+                cudaGraphExecDestroy(ge.exec);
+                ge.exec = nullptr;
+                ge.valid = false;
+            }
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            if (begin_err == cudaSuccess) {
+                d5_emit_draft_graph_body(df, t_emb, t_emb_norm, g_splits, s_splits, stream);
+                cudaError_t cap_err = cudaStreamEndCapture(stream, &graph);
+                if (cap_err == cudaSuccess && graph != nullptr) {
+                    cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(graph);
+                    if (inst_err == cudaSuccess && exec != nullptr) {
+                        ge.valid = true;
+                        ge.exec = exec;
+                        ge.target_embed = t_emb;
+                        ge.target_embed_norm = t_emb_norm;
+                        ge.g_splits = g_splits;
+                        ge.s_splits = s_splits;
+                        cudaGraphLaunch(ge.exec, stream);
+                    } else {
+                        cudaGetLastError();
+                        d5_emit_draft_graph_body(df, t_emb, t_emb_norm, g_splits, s_splits, stream);
+                    }
+                } else {
+                    if (graph) cudaGraphDestroy(graph);
+                    cudaGetLastError();
+                    d5_emit_draft_graph_body(df, t_emb, t_emb_norm, g_splits, s_splits, stream);
+                }
+            } else {
+                cudaGetLastError();
+                d5_emit_draft_graph_body(df, t_emb, t_emb_norm, g_splits, s_splits, stream);
+            }
+        } else {
+            d5_emit_draft_graph_body(df, t_emb, t_emb_norm, g_splits, s_splits, stream);
+        }
+    }
+
+    if (!df->d_v5_tree_out) cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput));
+    if (!df->h_v5_tree_out) cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
+
+    // Build best-first DDTree immediately in the same stream using (v5_topk_ids, v5_topk_vals, v5_h_proj)
+    d5_build_ddtree_dyn_kernel<<<1, 256, 0, stream>>>(
+        df->d_v5_tree_out,
+        df->v5_topk_ids, df->v5_topk_vals,
+        df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
+        df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB);
+
+    cudaMemcpyAsync(df->h_v5_tree_out, df->d_v5_tree_out, sizeof(D5TreeDraftOutput), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    memcpy(out_host, df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
+    return out_host->node_count;
+}
+
+int dflash_draft_tree_v5_ex(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int anchor_tok,
+    int anchor_pos,
+    int max_nodes,
+    D5TreeDraftOutput* out_host,
+    cudaStream_t stream
+) {
+    if (!df || !df->loaded || !df->is_v5 || !target_embed || !target_embed_norm || !out_host) return -1;
+    df->last_target_embed = target_embed;
+    df->last_target_embed_norm = target_embed_norm;
+    return dflash_draft_tree_v5(df, anchor_tok, anchor_pos, max_nodes, out_host, stream);
 }
 
 // R15A: Copy cached per-position Top-16 softmax probabilities from the last v5 draft step (zero sync!).

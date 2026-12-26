@@ -13,6 +13,7 @@ pub mod config;
 pub mod kv_cache;
 pub mod lora_pool;
 pub mod pico12;
+pub mod scalepal4;
 pub mod smt_export;
 pub mod template;
 

@@ -172,6 +172,33 @@ pub struct InklingDFlash2V5Upload {
     pub hot_vocab_n: i32,
 }
 
+/// R16: Dynamic best-first Markov draft tree (B <= 16, max depth <= 7).
+#[derive(Debug, Clone)]
+pub struct DFlashTreeDraft {
+    pub tokens: [u32; 16],
+    pub parent: [i8; 16],
+    pub depth: [i8; 16],
+    pub anc_mask: [u16; 16],
+    pub probs: [f32; 16],
+    pub node_count: usize,
+    pub mean_margin: f32,
+}
+
+impl DFlashTreeDraft {
+    /// Returns true when the drafted tree degenerates to a pure linear chain
+    /// (`parent[m] == m - 1` for all `m` in `1..node_count`), enabling zero-overhead
+    /// dispatch to the CUDA-graphed `forward_batch` path.
+    pub fn is_linear(&self) -> bool {
+        let n = self.node_count.min(16);
+        for m in 1..n {
+            if self.parent[m] != (m as i8 - 1) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(has_cuda_sm121)]
 extern "C" {
     fn inkling_cuda_get_gpu_info(out_info: *mut InklingGpuInfo) -> i32;
@@ -284,6 +311,37 @@ extern "C" {
         handle: *mut c_void,
         out_probs: *mut f32,
         max_n: i32,
+    ) -> i32;
+    fn inkling_runtime_dflash_draft_tree(
+        handle: *mut c_void,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        max_nodes: i32,
+        out_tokens16: *mut i32,
+        out_parent16: *mut i8,
+        out_depth16: *mut i8,
+        out_anc_mask16: *mut u16,
+        out_probs16: *mut f32,
+        out_mean_margin: *mut f32,
+    ) -> i32;
+    fn inkling_runtime_forward_tree(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        parent16_host: *const i8,
+        depth16_host: *const i8,
+        anc_mask16_host: *const u16,
+        m: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+        compute_logits: i32,
+        out_argmax_host: *mut i32,
+    ) -> i32;
+    fn inkling_runtime_commit_tree_state(
+        handle: *mut c_void,
+        win_path_host: *const i8,
+        accepted_len: i32,
+        pos_base: i32,
+        inject_dflash_ctx: i32,
     ) -> i32;
     fn inkling_runtime_prefill_chunk(
         handle: *mut c_void,
@@ -708,6 +766,146 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             None
+        }
+    }
+
+    /// R16: Draft a dynamic best-first Markov tree (B <= 16, max depth <= 7) using DFlash2 v5.
+    pub fn dflash_draft_tree(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        max_nodes: usize,
+    ) -> Result<DFlashTreeDraft, CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let mut toks_i32 = [0i32; 16];
+            let mut parent = [-1i8; 16];
+            let mut depth = [0i8; 16];
+            let mut anc_mask = [0u16; 16];
+            let mut probs = [0.0f32; 16];
+            let mut mean_margin = 0.0f32;
+            let n = unsafe {
+                inkling_runtime_dflash_draft_tree(
+                    self.handle,
+                    anchor_tok as i32,
+                    anchor_pos as i32,
+                    max_nodes.clamp(1, 16) as i32,
+                    toks_i32.as_mut_ptr(),
+                    parent.as_mut_ptr(),
+                    depth.as_mut_ptr(),
+                    anc_mask.as_mut_ptr(),
+                    probs.as_mut_ptr(),
+                    &mut mean_margin,
+                )
+            };
+            if n < 1 {
+                return Err(CudaError::Runtime(n));
+            }
+            let mut tokens = [0u32; 16];
+            for i in 0..16 {
+                tokens[i] = toks_i32[i] as u32;
+            }
+            Ok(DFlashTreeDraft {
+                tokens,
+                parent,
+                depth,
+                anc_mask,
+                probs,
+                node_count: (n as usize).min(16),
+                mean_margin,
+            })
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (anchor_tok, anchor_pos, max_nodes);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// R16: Verify a branching draft tree (M <= 16) with staging KV isolation and read-only SConv4 state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tree(
+        &mut self,
+        tree: &DFlashTreeDraft,
+        pos_base: usize,
+        adapter_slot: i32,
+        compute_logits: bool,
+        out_argmax: Option<&mut [u32]>,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let m = tree.node_count;
+            assert!((1..=16).contains(&m));
+            let mut toks_i32 = [0i32; 16];
+            for i in 0..m {
+                toks_i32[i] = tree.tokens[i] as i32;
+            }
+            let mut arg_i32 = [0i32; 16];
+            let arg_ptr = if compute_logits && out_argmax.is_some() {
+                arg_i32.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            let rc = unsafe {
+                inkling_runtime_forward_tree(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    tree.parent.as_ptr(),
+                    tree.depth.as_ptr(),
+                    tree.anc_mask.as_ptr(),
+                    m as i32,
+                    pos_base as i32,
+                    adapter_slot,
+                    if compute_logits { 1 } else { 0 },
+                    arg_ptr,
+                )
+            };
+            if rc != 0 {
+                return Err(CudaError::Runtime(rc));
+            }
+            if let Some(dst) = out_argmax {
+                for i in 0..m {
+                    dst[i] = arg_i32[i] as u32;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tree, pos_base, adapter_slot, compute_logits, out_argmax);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// R16: Commit ONLY the winning root-to-node path `win_path[0..accepted_len-1]`
+    /// (SConv4 state restore, staged KV -> live SWA/Global BF16 or KV12S commit, optional DFlash2 ctx inject).
+    pub fn commit_tree_state(
+        &mut self,
+        win_path: &[i8],
+        pos_base: usize,
+        inject_dflash_ctx: bool,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            assert!((1..=8).contains(&win_path.len()));
+            let rc = unsafe {
+                inkling_runtime_commit_tree_state(
+                    self.handle,
+                    win_path.as_ptr(),
+                    win_path.len() as i32,
+                    pos_base as i32,
+                    if inject_dflash_ctx { 1 } else { 0 },
+                )
+            };
+            if rc != 0 {
+                return Err(CudaError::Runtime(rc));
+            }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (win_path, pos_base, inject_dflash_ctx);
+            Err(CudaError::NotAvailable)
         }
     }
 }
