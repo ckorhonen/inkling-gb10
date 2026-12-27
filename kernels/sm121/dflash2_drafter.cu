@@ -2839,7 +2839,11 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
 
     // Temporary BF16 staging buffer for on-load FP8/NVFP4 quantization (largest matrix: gate/up [6912, 2304] = 31.8 MB)
     __nv_bfloat16* d_stage = nullptr;
-    cudaMalloc(&d_stage, (size_t)D5_INTER * D5_HIDDEN * sizeof(__nv_bfloat16));
+    if (cudaMalloc(&d_stage, (size_t)D5_INTER * D5_HIDDEN * sizeof(__nv_bfloat16)) != cudaSuccess || !d_stage) {
+        fprintf(stderr, "[DFLASH2-V5] ERROR: failed to allocate quantization staging buffer\n");
+        delete df;
+        return nullptr;
+    }
 
     df->v5_fc_bf16 = static_cast<__nv_bfloat16*>(df_alloc_copy(up->fc_weight, (size_t)D5_HIDDEN * 9216 * sizeof(__nv_bfloat16), stream));
     df->v5_hidden_norm = static_cast<__nv_bfloat16*>(df_alloc_copy(up->hidden_norm, D5_HIDDEN * 2, stream));
@@ -2887,8 +2891,13 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
             L.up_proj   = d5_upload_quant_fp8(S.up_proj, D5_INTER, D5_HIDDEN, d_stage, stream);
             L.down_proj = d5_upload_quant_fp8(S.down_proj, D5_HIDDEN, D5_INTER, d_stage, stream);
         }
-        cudaMalloc(&L.ctx_k, (size_t)L.kv_cap * D5_KV_DIM * 2);
-        cudaMalloc(&L.ctx_v, (size_t)L.kv_cap * D5_KV_DIM * 2);
+        if (cudaMalloc(&L.ctx_k, (size_t)L.kv_cap * D5_KV_DIM * 2) != cudaSuccess || !L.ctx_k ||
+            cudaMalloc(&L.ctx_v, (size_t)L.kv_cap * D5_KV_DIM * 2) != cudaSuccess || !L.ctx_v) {
+            fprintf(stderr, "[DFLASH2-V5] ERROR: failed to allocate drafter context KV cache for layer %d\n", l);
+            cudaFree(d_stage);
+            delete df;
+            return nullptr;
+        }
     }
     cudaStreamSynchronize(stream);
     cudaFree(d_stage);
@@ -3298,7 +3307,12 @@ void dflash_draft_block8_conf(
         // Update dynamic state (anchor_tok, anchor_pos) before graph launch (zero re-capture!).
         df->h_v5_state->anchor_tok = anchor_tok;
         df->h_v5_state->anchor_pos = anchor_pos;
-        cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
+        if (cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            df->last_conf_valid = false;
+            for (int i = 0; i < D_BLOCK; ++i) out_draft_host[i] = anchor_tok;
+            if (out_mean_margin_host) *out_mean_margin_host = 0.0f;
+            return;
+        }
 
         int g_splits = (anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16);
         int s_splits = (anchor_pos <= 256) ? 2 : 4;
@@ -3472,7 +3486,8 @@ int dflash_draft_tree_v5(
     // Update dynamic state (anchor_tok, anchor_pos) before graph launch (zero re-capture!).
     df->h_v5_state->anchor_tok = anchor_tok;
     df->h_v5_state->anchor_pos = anchor_pos;
-    cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
+    cudaError_t st_err = cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
+    if (st_err != cudaSuccess) return static_cast<int>(st_err);
 
     int g_splits = (anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16);
     int s_splits = (anchor_pos <= 256) ? 2 : 4;

@@ -1332,11 +1332,14 @@ struct InklingRuntimeHandle {
 
 static void* gpu_alloc_copy(const void* host_ptr, size_t nbytes, cudaStream_t stream) {
     void* p = nullptr;
-    if (cudaMalloc(&p, nbytes) != cudaSuccess) return nullptr;
-    if (host_ptr) {
-        cudaMemcpyAsync(p, host_ptr, nbytes, cudaMemcpyHostToDevice, stream);
-    } else {
-        cudaMemsetAsync(p, 0, nbytes, stream);
+    if (nbytes == 0) return nullptr;
+    if (cudaMalloc(&p, nbytes) != cudaSuccess || !p) return nullptr;
+    cudaError_t err = host_ptr
+        ? cudaMemcpyAsync(p, host_ptr, nbytes, cudaMemcpyHostToDevice, stream)
+        : cudaMemsetAsync(p, 0, nbytes, stream);
+    if (err != cudaSuccess) {
+        cudaFree(p);
+        return nullptr;
     }
     return p;
 }
@@ -1663,6 +1666,15 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     size_t total_heads = (size_t)max_global_pages * RT_PAGE_SIZE * RT_KV_HEADS;
     size_t spill_slots = total_heads / 32;
     if (spill_slots < 256) spill_slots = 256;
+    if (rt->use_kv12s) {
+        if (const char* cap_env = getenv("INKLING_TEST_KV12S_SPILL_CAP")) {
+            long parsed = strtol(cap_env, nullptr, 10);
+            if (parsed >= 1 && static_cast<size_t>(parsed) < spill_slots) {
+                spill_slots = static_cast<size_t>(parsed);
+                fprintf(stderr, "[KV12S] TEST OVERRIDE: clamping spill pool to %zu slots (INKLING_TEST_KV12S_SPILL_CAP)\n", spill_slots);
+            }
+        }
+    }
     rt->max_kv12_spill_slots = static_cast<int>(spill_slots);
     size_t kv_visit_bytes = (size_t)max_global_pages * RT_PAGE_SIZE * RT_KV_DIM * sizeof(__nv_bfloat16);
     for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
@@ -1686,6 +1698,12 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     rt->h_kv12_any_ovf = nullptr;
     if (cudaMallocHost(&rt->h_kv12_any_ovf, sizeof(int32_t)) == cudaSuccess && rt->h_kv12_any_ovf) {
         *rt->h_kv12_any_ovf = 0;
+    }
+    if (rt->use_kv12s && (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf)) {
+        fprintf(stderr, "[KV12S] FATAL: failed to allocate sticky overflow flag/mirror\n");
+        cudaStreamSynchronize(rt->stream);
+        inkling_runtime_destroy(rt);
+        return nullptr;
     }
     std::vector<int32_t> h_bt(max_global_pages);
     for (int i = 0; i < max_global_pages; ++i) h_bt[i] = i;
@@ -1949,7 +1967,8 @@ extern "C" int inkling_runtime_set_seq_block_table(void* handle, int seq_slot, c
 extern "C" int inkling_runtime_check_kv12s_overflow(void* handle) {
     if (!handle) return -1;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
-    if (!rt->use_kv12s || !rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return 0;
+    if (!rt->use_kv12s) return 0;
+    if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
     cudaError_t cpy_err = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
     if (cpy_err != cudaSuccess) return static_cast<int>(cpy_err);
     cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
@@ -2271,6 +2290,45 @@ extern "C" int inkling_runtime_upload_layer(
     return 0;
 }
 
+extern "C" int inkling_runtime_clear_lora_slot(void* handle, int slot) {
+    if (!handle) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (slot < 0 || slot >= rt->max_lora_slots) return -1;
+    auto& ls = rt->lora_slots[slot];
+    cudaStreamSynchronize(rt->stream);
+    void* zptr = nullptr;
+    float zf = 0.0f;
+    int32_t zi = 0;
+    for (int l = 0; l < 24; ++l) {
+        for (int p = 0; p < 5; ++p) {
+            if (ls.attn_a[l][p]) { cudaFree(ls.attn_a[l][p]); ls.attn_a[l][p] = nullptr; }
+            if (ls.attn_b[l][p]) { cudaFree(ls.attn_b[l][p]); ls.attn_b[l][p] = nullptr; }
+            if (rt->d_attn_a_tbl[l][p]) cudaMemcpy(rt->d_attn_a_tbl[l][p] + slot, &zptr, sizeof(void*), cudaMemcpyHostToDevice);
+            if (rt->d_attn_b_tbl[l][p]) cudaMemcpy(rt->d_attn_b_tbl[l][p] + slot, &zptr, sizeof(void*), cudaMemcpyHostToDevice);
+        }
+    }
+    for (int i = 0; i < 12; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            for (int p = 0; p < 3; ++p) {
+                if (ls.ctrl_a[i][c][p]) { cudaFree(ls.ctrl_a[i][c][p]); ls.ctrl_a[i][c][p] = nullptr; }
+                if (ls.ctrl_b[i][c][p]) { cudaFree(ls.ctrl_b[i][c][p]); ls.ctrl_b[i][c][p] = nullptr; }
+                if (rt->d_ctrl_a_tbl[i][c][p]) cudaMemcpy(rt->d_ctrl_a_tbl[i][c][p] + slot, &zptr, sizeof(void*), cudaMemcpyHostToDevice);
+                if (rt->d_ctrl_b_tbl[i][c][p]) cudaMemcpy(rt->d_ctrl_b_tbl[i][c][p] + slot, &zptr, sizeof(void*), cudaMemcpyHostToDevice);
+            }
+        }
+    }
+    if (rt->d_lora_attn_scales) cudaMemcpy(rt->d_lora_attn_scales + slot, &zf, sizeof(float), cudaMemcpyHostToDevice);
+    if (rt->d_lora_ctrl_scales) cudaMemcpy(rt->d_lora_ctrl_scales + slot, &zf, sizeof(float), cudaMemcpyHostToDevice);
+    if (rt->d_lora_attn_ranks) cudaMemcpy(rt->d_lora_attn_ranks + slot, &zi, sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (rt->d_lora_ctrl_ranks) cudaMemcpy(rt->d_lora_ctrl_ranks + slot, &zi, sizeof(int32_t), cudaMemcpyHostToDevice);
+    ls.attn_rank = 0;
+    ls.ctrl_rank = 0;
+    ls.attn_scale = 0.0f;
+    ls.ctrl_scale = 0.0f;
+    ls.loaded = false;
+    return 0;
+}
+
 extern "C" int inkling_runtime_upload_lora_module(
     void* handle,
     int slot,
@@ -2282,87 +2340,84 @@ extern "C" int inkling_runtime_upload_lora_module(
     const void* a_bf16, size_t a_bytes,
     const void* b_bf16, size_t b_bytes
 ) {
+    if (!handle || !a_bf16 || !b_bf16 || a_bytes == 0 || b_bytes == 0) return -1;
+    if (!std::isfinite(scale)) return -1;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (slot < 0 || slot >= rt->max_lora_slots) return -1;
+    if (!is_ctrl) {
+        if (phys_layer < 0 || phys_layer >= 24 || sub_idx < 0 || sub_idx >= 5) return -1;
+        if (rank <= 0 || rank > 64 || (rank & 7) != 0) return -1;
+    } else {
+        if (phys_layer < 6 || phys_layer >= 18 || sub_idx < 0 || sub_idx >= 12) return -1;
+        if (rank <= 0 || rank > 16 || (rank & 7) != 0) return -1;
+    }
     auto& ls = rt->lora_slots[slot];
-    ls.loaded = true;
+    if (!is_ctrl && ls.loaded && ls.attn_rank != 0 && (ls.attn_rank != rank || ls.attn_scale != scale)) return -2;
+    if (is_ctrl && ls.loaded && ls.ctrl_rank != 0 && (ls.ctrl_rank != rank || ls.ctrl_scale != scale)) return -2;
+
     __nv_bfloat16* da = static_cast<__nv_bfloat16*>(gpu_alloc_copy(a_bf16, a_bytes, rt->stream));
     __nv_bfloat16* db = static_cast<__nv_bfloat16*>(gpu_alloc_copy(b_bf16, b_bytes, rt->stream));
+    if (!da || !db) {
+        if (da) cudaFree(da);
+        if (db) cudaFree(db);
+        return -3;
+    }
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    if (sync_err != cudaSuccess) {
+        cudaFree(da);
+        cudaFree(db);
+        return static_cast<int>(sync_err);
+    }
+    void* pa = da;
+    void* pb = db;
+    cudaError_t e1, e2, e3, e4;
     if (!is_ctrl) {
+        e1 = cudaMemcpy(rt->d_attn_a_tbl[phys_layer][sub_idx] + slot, &pa, sizeof(void*), cudaMemcpyHostToDevice);
+        e2 = cudaMemcpy(rt->d_attn_b_tbl[phys_layer][sub_idx] + slot, &pb, sizeof(void*), cudaMemcpyHostToDevice);
+        e3 = cudaMemcpy(rt->d_lora_attn_scales + slot, &scale, sizeof(float), cudaMemcpyHostToDevice);
+        e4 = cudaMemcpy(rt->d_lora_attn_ranks + slot, &rank, sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess || e4 != cudaSuccess) {
+            void* z = nullptr;
+            cudaMemcpy(rt->d_attn_a_tbl[phys_layer][sub_idx] + slot, &z, sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(rt->d_attn_b_tbl[phys_layer][sub_idx] + slot, &z, sizeof(void*), cudaMemcpyHostToDevice);
+            cudaFree(da);
+            cudaFree(db);
+            return -4;
+        }
         ls.attn_rank = rank;
         ls.attn_scale = scale;
         ls.attn_a[phys_layer][sub_idx] = da;
         ls.attn_b[phys_layer][sub_idx] = db;
-        void* pa = da;
-        void* pb = db;
-        cudaMemcpy(rt->d_attn_a_tbl[phys_layer][sub_idx] + slot, &pa, sizeof(void*), cudaMemcpyHostToDevice);
-        cudaMemcpy(rt->d_attn_b_tbl[phys_layer][sub_idx] + slot, &pb, sizeof(void*), cudaMemcpyHostToDevice);
-        cudaMemcpy(rt->d_lora_attn_scales + slot, &scale, sizeof(float), cudaMemcpyHostToDevice);
-        cudaMemcpy(rt->d_lora_attn_ranks + slot, &rank, sizeof(int32_t), cudaMemcpyHostToDevice);
     } else {
-        ls.ctrl_rank = rank;
-        ls.ctrl_scale = scale;
         int core_i = phys_layer - 6;
         int c = sub_idx / 3;
         int p = sub_idx % 3;
+        e1 = cudaMemcpy(rt->d_ctrl_a_tbl[core_i][c][p] + slot, &pa, sizeof(void*), cudaMemcpyHostToDevice);
+        e2 = cudaMemcpy(rt->d_ctrl_b_tbl[core_i][c][p] + slot, &pb, sizeof(void*), cudaMemcpyHostToDevice);
+        e3 = cudaMemcpy(rt->d_lora_ctrl_scales + slot, &scale, sizeof(float), cudaMemcpyHostToDevice);
+        e4 = cudaMemcpy(rt->d_lora_ctrl_ranks + slot, &rank, sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess || e4 != cudaSuccess) {
+            void* z = nullptr;
+            cudaMemcpy(rt->d_ctrl_a_tbl[core_i][c][p] + slot, &z, sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(rt->d_ctrl_b_tbl[core_i][c][p] + slot, &z, sizeof(void*), cudaMemcpyHostToDevice);
+            cudaFree(da);
+            cudaFree(db);
+            return -4;
+        }
+        ls.ctrl_rank = rank;
+        ls.ctrl_scale = scale;
         ls.ctrl_a[core_i][c][p] = da;
         ls.ctrl_b[core_i][c][p] = db;
-        void* pa = da;
-        void* pb = db;
-        cudaMemcpy(rt->d_ctrl_a_tbl[core_i][c][p] + slot, &pa, sizeof(void*), cudaMemcpyHostToDevice);
-        cudaMemcpy(rt->d_ctrl_b_tbl[core_i][c][p] + slot, &pb, sizeof(void*), cudaMemcpyHostToDevice);
-        cudaMemcpy(rt->d_lora_ctrl_scales + slot, &scale, sizeof(float), cudaMemcpyHostToDevice);
-        cudaMemcpy(rt->d_lora_ctrl_ranks + slot, &rank, sizeof(int32_t), cudaMemcpyHostToDevice);
     }
+    ls.loaded = true;
     return 0;
 }
 
+// Permanently disabled: BF16 in-place delta merge/unmerge is irreversible and breaks base immutability.
 extern "C" int inkling_runtime_swap_inplace_adapter(void* handle, int target_slot) {
-    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
-    auto apply_slot = [&](int slot, float sign) {
-        const auto& ls = rt->lora_slots[slot];
-        if (!ls.loaded) return;
-        const int attn_out[5] = {3072, 1024, 1024, 3072, 2304};
-        const int attn_in[5]  = {2304, 2304, 2304, 2304, 3072};
-        for (int l = 0; l < 24; ++l) {
-            __nv_bfloat16* wptrs[5] = {rt->layers[l].wq, rt->layers[l].wk, rt->layers[l].wv, rt->layers[l].gate_attn, rt->layers[l].wo};
-            for (int p = 0; p < 5; ++p) {
-                if (ls.attn_a[l][p] && ls.attn_b[l][p]) {
-                    inkling_cuda_inplace_delta_apply_bf16(
-                        wptrs[p], ls.attn_a[l][p], ls.attn_b[l][p], sign * ls.attn_scale,
-                        attn_out[p], attn_in[p], ls.attn_rank, rt->stream);
-                }
-            }
-        }
-        const int c_out[3] = {64, 2304, 2304};
-        const int c_in[3]  = {4608, 64, 64};
-        for (int i = 0; i < 12; ++i) {
-            auto& L = rt->layers[6 + i];
-            for (int c = 0; c < 4; ++c) {
-                __nv_bfloat16* cw[3] = {L.ctrl_down[c], L.ctrl_forget[c], L.ctrl_gain[c]};
-                for (int p = 0; p < 3; ++p) {
-                    if (ls.ctrl_a[i][c][p] && ls.ctrl_b[i][c][p]) {
-                        inkling_cuda_inplace_delta_apply_bf16(
-                            cw[p], ls.ctrl_a[i][c][p], ls.ctrl_b[i][c][p], sign * ls.ctrl_scale,
-                            c_out[p], c_in[p], ls.ctrl_rank, rt->stream);
-                    }
-                }
-            }
-        }
-    };
-
-    if (rt->inplace_merged_slot == target_slot) return 0;
-    if (rt->inplace_merged_slot >= 0) {
-        apply_slot(rt->inplace_merged_slot, -1.0f);
-        rt->inplace_merged_slot = -1;
-    }
-    if (target_slot >= 0) {
-        apply_slot(target_slot, +1.0f);
-        rt->inplace_merged_slot = target_slot;
-    }
-    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
-    if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
-    return static_cast<int>(cudaGetLastError());
+    (void)handle;
+    (void)target_slot;
+    return -1;
 }
 
 extern "C" int inkling_runtime_forward_token(
@@ -3103,24 +3158,31 @@ extern "C" int inkling_runtime_forward_batch(
         auto it = rt->graph_cache.find(key);
         if (it == rt->graph_cache.end()) {
             emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
-            cudaStreamSynchronize(rt->stream);
+            cudaError_t sync_w = cudaStreamSynchronize(rt->stream);
+            if (sync_w != cudaSuccess) return static_cast<int>(sync_w);
             rt->graph_cache[key] = nullptr;
         } else if (it->second == nullptr) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
-            cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+            cudaError_t beg_err = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+            if (beg_err != cudaSuccess) return static_cast<int>(beg_err);
             emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
             cudaError_t cap_err = cudaStreamEndCapture(rt->stream, &graph);
-            if (cap_err == cudaSuccess && graph != nullptr) {
-                cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-                cudaGraphDestroy(graph);
-                it->second = exec;
-                cudaGraphLaunch(exec, rt->stream);
-            } else {
-                emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
+            if (cap_err != cudaSuccess || graph == nullptr) {
+                if (graph) cudaGraphDestroy(graph);
+                return (cap_err != cudaSuccess) ? static_cast<int>(cap_err) : -5;
             }
+            cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            cudaGraphDestroy(graph);
+            if (inst_err != cudaSuccess || exec == nullptr) {
+                return (inst_err != cudaSuccess) ? static_cast<int>(inst_err) : -6;
+            }
+            it->second = exec;
+            cudaError_t launch_err = cudaGraphLaunch(exec, rt->stream);
+            if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
         } else {
-            cudaGraphLaunch(it->second, rt->stream);
+            cudaError_t launch_err = cudaGraphLaunch(it->second, rt->stream);
+            if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
         }
     } else {
         emit_batch_48visit_graph_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, capture_sconv_hist);
@@ -3648,24 +3710,31 @@ extern "C" int inkling_runtime_forward_tree(
     auto it = rt->tree_graph_cache.find(key);
     if (it == rt->tree_graph_cache.end()) {
         inkling::emit_batch_48visit_tree_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, rt->d_tree_meta);
-        cudaStreamSynchronize(rt->stream);
+        cudaError_t sync_w = cudaStreamSynchronize(rt->stream);
+        if (sync_w != cudaSuccess) return static_cast<int>(sync_w);
         rt->tree_graph_cache[key] = nullptr;
     } else if (it->second == nullptr) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
-        cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+        cudaError_t beg_err = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+        if (beg_err != cudaSuccess) return static_cast<int>(beg_err);
         inkling::emit_batch_48visit_tree_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, rt->d_tree_meta);
         cudaError_t cap_err = cudaStreamEndCapture(rt->stream, &graph);
-        if (cap_err == cudaSuccess && graph != nullptr) {
-            cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            cudaGraphDestroy(graph);
-            it->second = exec;
-            cudaGraphLaunch(exec, rt->stream);
-        } else {
-            inkling::emit_batch_48visit_tree_body(rt, M, global_splits, swa_splits, adapter_slot, compute_logits, rt->d_tree_meta);
+        if (cap_err != cudaSuccess || graph == nullptr) {
+            if (graph) cudaGraphDestroy(graph);
+            return (cap_err != cudaSuccess) ? static_cast<int>(cap_err) : -5;
         }
+        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (inst_err != cudaSuccess || exec == nullptr) {
+            return (inst_err != cudaSuccess) ? static_cast<int>(inst_err) : -6;
+        }
+        it->second = exec;
+        cudaError_t launch_err = cudaGraphLaunch(exec, rt->stream);
+        if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
     } else {
-        cudaGraphLaunch(it->second, rt->stream);
+        cudaError_t launch_err = cudaGraphLaunch(it->second, rt->stream);
+        if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
     }
 
     if (compute_logits && out_argmax_host) {
@@ -3741,6 +3810,14 @@ extern "C" int inkling_runtime_commit_tree_state(
         inkling::launch_compact_t_feats_tree(
             rt->d_t_feats, rt->d_t_feats_compact, wp, M, accepted_len, rt->stream);
         dflash_inject_context(rt->dflash, rt->d_t_feats_compact, accepted_len, pos_base, rt->stream);
+    }
+    if (rt->use_kv12s) {
+        if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
+        cudaError_t cpy_err = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (cpy_err != cudaSuccess) return static_cast<int>(cpy_err);
+        cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+        if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+        if (*rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -4005,9 +4082,11 @@ static int prefill_chunk_impl(
     int use_seq_bt = 0
 ) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
-    if (count < 1 || count > PF_MAX) return -1;
+    if (!rt || !tokens_host || count < 1 || count > PF_MAX) return -1;
     if (seq_slot < 0 || seq_slot >= rt->max_seqs) return -1;
-    if (pos_base + count > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (adapter_slot < -1 || adapter_slot >= rt->max_lora_slots) return -1;
+    if (adapter_slot >= 0 && !rt->lora_slots[adapter_slot].loaded) return -1;
+    if (pos_base < 0 || pos_base + count > rt->max_global_pages * RT_PAGE_SIZE) return -2;
 
     if (!rt->pf_scratch) {
         rt->pf_scratch = prefill_scratch_create();
@@ -4548,11 +4627,19 @@ extern "C" int inkling_runtime_forward_multi_seq(
     int max_tok_pos = rt->max_global_pages * RT_PAGE_SIZE;
     bool has_any_lora = false;
     int max_global_splits = 6;
+    uint32_t seen_seq_slots = 0u;
     for (int b = 0; b < B; ++b) {
-        if (seq_slots_host[b] < 0 || seq_slots_host[b] >= rt->max_seqs) return -1;
+        int s = seq_slots_host[b];
+        if (s < 0 || s >= rt->max_seqs) return -1;
+        if ((seen_seq_slots & (1u << s)) != 0u) return -1;
+        seen_seq_slots |= (1u << s);
         if (positions_host[b] < 0 || positions_host[b] >= max_tok_pos) return -2;
-        if (adapter_slots_host[b] < -1 || adapter_slots_host[b] >= rt->max_lora_slots) return -1;
-        if (adapter_slots_host[b] >= 0) has_any_lora = true;
+        int as = adapter_slots_host[b];
+        if (as < -1 || as >= rt->max_lora_slots) return -1;
+        if (as >= 0) {
+            if (!rt->lora_slots[as].loaded) return -1;
+            has_any_lora = true;
+        }
         int sp = (positions_host[b] < 1024) ? 6 : ((positions_host[b] < 16384) ? 24 : 48);
         if (sp > max_global_splits) max_global_splits = sp;
     }
@@ -4560,10 +4647,11 @@ extern "C" int inkling_runtime_forward_multi_seq(
     int split_bucket = (max_global_splits <= 6) ? 0 : ((max_global_splits <= 24) ? 1 : 2);
     bool do_logits = (compute_logits && out_argmax_host);
 
-    cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    cudaMemcpyAsync(rt->d_ms_seq_slots, seq_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    cudaMemcpyAsync(rt->d_ms_seq_pos, positions_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    cudaMemcpyAsync(rt->d_ms_token_slots, adapter_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaError_t h2d_err = cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    if (h2d_err == cudaSuccess) h2d_err = cudaMemcpyAsync(rt->d_ms_seq_slots, seq_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    if (h2d_err == cudaSuccess) h2d_err = cudaMemcpyAsync(rt->d_ms_seq_pos, positions_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    if (h2d_err == cudaSuccess) h2d_err = cudaMemcpyAsync(rt->d_ms_token_slots, adapter_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    if (h2d_err != cudaSuccess) return static_cast<int>(h2d_err);
 
     // Phase B.1: 100% CUDA-Graphed 48-visit heterogeneous multi-seq decode!
     // All dynamic per-token inputs reside in device memory (d_b_toks, d_ms_seq_slots,
@@ -4573,36 +4661,44 @@ extern "C" int inkling_runtime_forward_multi_seq(
     auto it = rt->multiseq_graph_cache.find(key);
     if (it == rt->multiseq_graph_cache.end()) {
         inkling::emit_multiseq_48visit_body(rt, B, max_global_splits, has_any_lora, do_logits);
-        cudaStreamSynchronize(rt->stream);
+        cudaError_t sync_w = cudaStreamSynchronize(rt->stream);
+        if (sync_w != cudaSuccess) return static_cast<int>(sync_w);
         rt->multiseq_graph_cache[key] = nullptr;
     } else if (it->second == nullptr) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
-        cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+        cudaError_t beg_err = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+        if (beg_err != cudaSuccess) return static_cast<int>(beg_err);
         inkling::emit_multiseq_48visit_body(rt, B, max_global_splits, has_any_lora, do_logits);
         cudaError_t cap_err = cudaStreamEndCapture(rt->stream, &graph);
-        if (cap_err == cudaSuccess && graph != nullptr) {
-            cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            cudaGraphDestroy(graph);
-            it->second = exec;
-            cudaGraphLaunch(exec, rt->stream);
-        } else {
-            fprintf(stderr, "[MULTISEQ] Warning: CUDA Graph capture failed (err=%d) for B=%d bucket=%d lora=%d logits=%d; running eager\n",
-                static_cast<int>(cap_err), B, split_bucket, has_any_lora ? 1 : 0, do_logits ? 1 : 0);
-            inkling::emit_multiseq_48visit_body(rt, B, max_global_splits, has_any_lora, do_logits);
+        if (cap_err != cudaSuccess || graph == nullptr) {
+            if (graph) cudaGraphDestroy(graph);
+            return (cap_err != cudaSuccess) ? static_cast<int>(cap_err) : -5;
         }
+        cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (inst_err != cudaSuccess || exec == nullptr) {
+            return (inst_err != cudaSuccess) ? static_cast<int>(inst_err) : -6;
+        }
+        it->second = exec;
+        cudaError_t launch_err = cudaGraphLaunch(exec, rt->stream);
+        if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
     } else {
-        cudaGraphLaunch(it->second, rt->stream);
+        cudaError_t launch_err = cudaGraphLaunch(it->second, rt->stream);
+        if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
     }
 
     if (do_logits) {
-        cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
-            cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        cudaError_t d2h_err = cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (d2h_err != cudaSuccess) return static_cast<int>(d2h_err);
+        if (rt->use_kv12s) {
+            if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
+            d2h_err = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+            if (d2h_err != cudaSuccess) return static_cast<int>(d2h_err);
         }
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
         if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
-        if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
+        if (rt->use_kv12s && *rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }

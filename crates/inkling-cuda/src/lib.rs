@@ -309,7 +309,7 @@ extern "C" {
         b_bf16: *const u8,
         b_bytes: usize,
     ) -> i32;
-    fn inkling_runtime_swap_inplace_adapter(handle: *mut c_void, target_slot: i32) -> i32;
+    fn inkling_runtime_clear_lora_slot(handle: *mut c_void, slot: i32) -> i32;
     fn inkling_runtime_forward_token(
         handle: *mut c_void,
         token_id: i32,
@@ -783,16 +783,16 @@ impl GpuRuntime {
         }
     }
 
-    pub fn swap_inplace_adapter(&mut self, target_slot: i32) -> Result<(), CudaError> {
+    pub fn clear_lora_slot(&mut self, slot: i32) -> Result<(), CudaError> {
         #[cfg(has_cuda_sm121)]
         {
-            let rc = unsafe { inkling_runtime_swap_inplace_adapter(self.handle, target_slot) };
+            let rc = unsafe { inkling_runtime_clear_lora_slot(self.handle, slot) };
             if rc != 0 { return Err(CudaError::Runtime(rc)); }
             Ok(())
         }
         #[cfg(not(has_cuda_sm121))]
         {
-            let _ = target_slot;
+            let _ = slot;
             Err(CudaError::NotAvailable)
         }
     }

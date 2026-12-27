@@ -1751,6 +1751,8 @@ pub struct ParallelLoraRequest {
     pub ignore_eos: bool,
 }
 
+const MAX_OUTPUT_VEC_PREALLOC: usize = 65_536;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ParallelLoraResult {
@@ -1759,7 +1761,127 @@ pub struct ParallelLoraResult {
     pub generated_tokens: Vec<u32>,
     pub hit_eos: bool,
     pub per_seq_tps: f64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
     pub wall_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IloraModuleSpec {
+    is_ctrl: bool,
+    phys_layer: i32,
+    sub_idx: i32,
+    in_features: usize,
+    out_features: usize,
+    max_rank: usize,
+}
+
+fn expected_ilora_module_spec(key: &str) -> Option<IloraModuleSpec> {
+    let rest = key.strip_prefix("model.llm.layers.")?;
+    let (layer_str, suf) = rest.split_once('.')?;
+    let phys_layer: i32 = layer_str.parse().ok()?;
+    match suf {
+        "attn.wq_du.weight" if (0..24).contains(&phys_layer) => Some(IloraModuleSpec {
+            is_ctrl: false, phys_layer, sub_idx: 0, in_features: 2304, out_features: 3072, max_rank: 64,
+        }),
+        "attn.wk_dv.weight" if (0..24).contains(&phys_layer) => Some(IloraModuleSpec {
+            is_ctrl: false, phys_layer, sub_idx: 1, in_features: 2304, out_features: 1024, max_rank: 64,
+        }),
+        "attn.wv_dv.weight" if (0..24).contains(&phys_layer) => Some(IloraModuleSpec {
+            is_ctrl: false, phys_layer, sub_idx: 2, in_features: 2304, out_features: 1024, max_rank: 64,
+        }),
+        "attn.gate_attn.weight" if (0..24).contains(&phys_layer) => Some(IloraModuleSpec {
+            is_ctrl: false, phys_layer, sub_idx: 3, in_features: 2304, out_features: 3072, max_rank: 64,
+        }),
+        "attn.wo_ud.weight" if (0..24).contains(&phys_layer) => Some(IloraModuleSpec {
+            is_ctrl: false, phys_layer, sub_idx: 4, in_features: 3072, out_features: 2304, max_rank: 64,
+        }),
+        _ if (6..18).contains(&phys_layer) => {
+            let ctrl_table = [
+                ("controllers.attn.down_weight", 0, 4608, 64),
+                ("controllers.attn.forget_weight", 1, 64, 2304),
+                ("controllers.attn.gain_weight", 2, 64, 2304),
+                ("controllers.k.down_weight", 3, 4608, 64),
+                ("controllers.k.forget_weight", 4, 64, 2304),
+                ("controllers.k.gain_weight", 5, 64, 2304),
+                ("controllers.v.down_weight", 6, 4608, 64),
+                ("controllers.v.forget_weight", 7, 64, 2304),
+                ("controllers.v.gain_weight", 8, 64, 2304),
+                ("controllers.mlp.down_weight", 9, 4608, 64),
+                ("controllers.mlp.forget_weight", 10, 64, 2304),
+                ("controllers.mlp.gain_weight", 11, 64, 2304),
+            ];
+            for (csuf, sub_idx, in_f, out_f) in ctrl_table {
+                if suf == csuf {
+                    return Some(IloraModuleSpec {
+                        is_ctrl: true, phys_layer, sub_idx, in_features: in_f, out_features: out_f, max_rank: 16,
+                    });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Strictly validate a single module's ABI & enforce uniform `(rank, scale)` within each family.
+#[allow(clippy::too_many_arguments)]
+fn validate_ilora_abi_entry(
+    alias: &str,
+    key: &str,
+    rank: usize,
+    in_features: usize,
+    out_features: usize,
+    scale: f32,
+    a_bytes: usize,
+    b_bytes: usize,
+    attn_family: &mut Option<(usize, u32)>,
+    ctrl_family: &mut Option<(usize, u32)>,
+) -> Result<IloraModuleSpec> {
+    let spec = expected_ilora_module_spec(key)
+        .ok_or_else(|| anyhow::anyhow!("adapter '{}' contains unrecognized or misplaced module '{}'", alias, key))?;
+    anyhow::ensure!(
+        scale.is_finite(),
+        "adapter '{}' module {} has non-finite scale {}",
+        alias, key, scale
+    );
+    anyhow::ensure!(
+        rank > 0 && rank <= spec.max_rank && rank % 8 == 0,
+        "adapter '{}' module {} has invalid rank {} (must be multiple of 8 in 8..={})",
+        alias, key, rank, spec.max_rank
+    );
+    anyhow::ensure!(
+        in_features == spec.in_features && out_features == spec.out_features,
+        "adapter '{}' module {} has shape mismatch (in={}, out={}; expected in={}, out={})",
+        alias, key, in_features, out_features, spec.in_features, spec.out_features
+    );
+    let exp_a = rank
+        .checked_mul(spec.in_features)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| anyhow::anyhow!("adapter '{}' module {} A-matrix byte size overflow", alias, key))?;
+    let exp_b = spec
+        .out_features
+        .checked_mul(rank)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| anyhow::anyhow!("adapter '{}' module {} B-matrix byte size overflow", alias, key))?;
+    anyhow::ensure!(
+        a_bytes == exp_a && b_bytes == exp_b,
+        "adapter '{}' module {} has wrong BF16 byte count (got A={}, B={}; expected A={}, B={})",
+        alias, key, a_bytes, b_bytes, exp_a, exp_b
+    );
+    let fam = if spec.is_ctrl { ctrl_family } else { attn_family };
+    let scale_bits = scale.to_bits();
+    match fam {
+        None => *fam = Some((rank, scale_bits)),
+        Some((er, es)) => {
+            anyhow::ensure!(
+                *er == rank && *es == scale_bits,
+                "adapter '{}' module {} has non-uniform family (rank={}, scale={}; expected rank={}, scale={})",
+                alias, key, rank, scale, *er, f32::from_bits(*es)
+            );
+        }
+    }
+    Ok(spec)
 }
 
 /// Validate a proposed adapter alias against existing registrations and capacity.
@@ -2236,9 +2358,9 @@ impl InklingEngineRuntime {
         Ok(())
     }
 
-    /// Load a 264-module `.ilora` fine-tune into a resident GB10 GPU slot.
-    /// Rejects duplicate/reserved aliases, pool overflow, non-finite scales, invalid ranks, and missing tensors
-    /// BEFORE uploading any bytes to GPU, publishing the alias atomically only after full upload succeeds.
+    /// Load a `.ilora` fine-tune into a resident GB10 GPU slot with strict ABI validation & rollback.
+    /// Enforces exact per-projection dimensions, BF16 byte lengths, 8-aligned ranks, uniform family
+    /// `(rank, scale)`, rejects unrecognized modules, and clears the GPU slot on any mid-upload failure.
     pub fn load_ilora(&mut self, alias: &str, ilora_path: &Path) -> Result<i32> {
         let slot = validate_new_adapter_alias(alias, &self.adapter_slots, self.max_lora_slots)?;
         let t0 = Instant::now();
@@ -2249,80 +2371,43 @@ impl InklingEngineRuntime {
             alias
         );
 
-        let attn_suffixes = [
-            "attn.wq_du.weight",
-            "attn.wk_dv.weight",
-            "attn.wv_dv.weight",
-            "attn.gate_attn.weight",
-            "attn.wo_ud.weight",
-        ];
-        let ctrl_suffixes = [
-            "controllers.attn.down_weight",
-            "controllers.attn.forget_weight",
-            "controllers.attn.gain_weight",
-            "controllers.k.down_weight",
-            "controllers.k.forget_weight",
-            "controllers.k.gain_weight",
-            "controllers.v.down_weight",
-            "controllers.v.forget_weight",
-            "controllers.v.gain_weight",
-            "controllers.mlp.down_weight",
-            "controllers.mlp.forget_weight",
-            "controllers.mlp.gain_weight",
-        ];
-
-        // Phase 1: Validate every module descriptor and tensor payload BEFORE mutating GPU state.
-        let mut uploads: Vec<(bool, i32, i32, i32, f32, &[u8], &[u8])> = Vec::new();
-        for phys in 0..24 {
-            for (si, suf) in attn_suffixes.iter().enumerate() {
-                let key = format!("model.llm.layers.{}.{}", phys, suf);
-                if let Some(m) = bundle.modules.get(&key) {
-                    anyhow::ensure!(
-                        m.scale.is_finite(),
-                        "adapter '{}' module {} has non-finite scale {}",
-                        alias, key, m.scale
-                    );
-                    anyhow::ensure!(
-                        m.rank > 0 && m.rank <= 64,
-                        "adapter '{}' module {} has invalid attention rank {} (must be 1..=64)",
-                        alias, key, m.rank
-                    );
-                    let a = bundle.tensor_bytes(&m.a_key)?;
-                    let b = bundle.tensor_bytes(&m.b_key)?;
-                    uploads.push((false, phys as i32, si as i32, m.rank as i32, m.scale, a, b));
-                }
-            }
-            if (6..18).contains(&phys) {
-                for (si, suf) in ctrl_suffixes.iter().enumerate() {
-                    let key = format!("model.llm.layers.{}.{}", phys, suf);
-                    if let Some(m) = bundle.modules.get(&key) {
-                        anyhow::ensure!(
-                            m.scale.is_finite(),
-                            "adapter '{}' module {} has non-finite scale {}",
-                            alias, key, m.scale
-                        );
-                        anyhow::ensure!(
-                            m.rank > 0 && m.rank <= 16,
-                            "adapter '{}' module {} has invalid controller rank {} (must be 1..=16)",
-                            alias, key, m.rank
-                        );
-                        let a = bundle.tensor_bytes(&m.a_key)?;
-                        let b = bundle.tensor_bytes(&m.b_key)?;
-                        uploads.push((true, phys as i32, si as i32, m.rank as i32, m.scale, a, b));
-                    }
-                }
-            }
+        // Phase 1: Validate every module descriptor, exact ABI dims, aligned rank, family uniformity, and payload size.
+        let mut attn_family: Option<(usize, u32)> = None;
+        let mut ctrl_family: Option<(usize, u32)> = None;
+        let mut uploads: Vec<(bool, i32, i32, i32, f32, &[u8], &[u8])> = Vec::with_capacity(bundle.modules.len());
+        for (key, m) in &bundle.modules {
+            let a = bundle.tensor_bytes(&m.a_key)?;
+            let b = bundle.tensor_bytes(&m.b_key)?;
+            let spec = validate_ilora_abi_entry(
+                alias,
+                key,
+                m.rank,
+                m.in_features,
+                m.out_features,
+                m.scale,
+                a.len(),
+                b.len(),
+                &mut attn_family,
+                &mut ctrl_family,
+            )?;
+            uploads.push((
+                spec.is_ctrl,
+                spec.phys_layer,
+                spec.sub_idx,
+                m.rank as i32,
+                m.scale,
+                a,
+                b,
+            ));
         }
-        anyhow::ensure!(
-            !uploads.is_empty(),
-            "adapter '{}' matched zero Inkling-2-Mini ToggleLoRALinear modules",
-            alias
-        );
 
-        // Phase 2: Upload validated tensors into the fresh GPU slot, then publish mapping atomically.
+        // Phase 2: Upload validated tensors transactionally; clear GPU slot on any error.
         let uploaded = uploads.len();
         for (is_ctrl, phys, si, rank, scale, a, b) in uploads {
-            self.gpu.upload_lora_module(slot, is_ctrl, phys, si, rank, scale, a, b)?;
+            if let Err(e) = self.gpu.upload_lora_module(slot, is_ctrl, phys, si, rank, scale, a, b) {
+                let _ = self.gpu.clear_lora_slot(slot);
+                return Err(e.into());
+            }
         }
 
         self.adapter_slots.insert(alias.to_string(), slot);
@@ -2693,7 +2778,7 @@ impl InklingEngineRuntime {
         }
 
         let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
-        let mut out = Vec::with_capacity(max_new_tokens);
+        let mut out = Vec::with_capacity(max_new_tokens.min(MAX_OUTPUT_VEC_PREALLOC));
         out.push(cur_tok);
         let mut client_ok = on_tokens(&[cur_tok]);
         let mut hit_eos = !ignore_eos && cur_tok == eos;
@@ -2847,7 +2932,8 @@ impl InklingEngineRuntime {
         }
 
         let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
-        let mut history: Vec<u32> = Vec::with_capacity(n + max_new_tokens);
+        let cap_new = max_new_tokens.min(MAX_OUTPUT_VEC_PREALLOC);
+        let mut history: Vec<u32> = Vec::with_capacity(n.saturating_add(cap_new));
         history.extend_from_slice(prompt_tokens);
         history.push(anchor_tok);
         let mut sam = RollingSuffixMatcher::new();
@@ -2855,7 +2941,7 @@ impl InklingEngineRuntime {
             sam.sync_before_query_with_digits(&history, &self.digit_codec);
         }
 
-        let mut out = Vec::with_capacity(max_new_tokens);
+        let mut out = Vec::with_capacity(cap_new);
         out.push(anchor_tok);
         let mut client_ok = on_tokens(&[anchor_tok]);
         let mut hit_eos = !ignore_eos && anchor_tok == eos;
@@ -3434,7 +3520,7 @@ impl InklingEngineRuntime {
                 true,
                 Some(&mut first),
             )?;
-            let mut out = Vec::with_capacity(r.max_new_tokens);
+            let mut out = Vec::with_capacity(r.max_new_tokens.min(MAX_OUTPUT_VEC_PREALLOC));
             let mut hit_eos = false;
             if r.max_new_tokens > 0 {
                 out.push(first[0]);
@@ -3446,6 +3532,8 @@ impl InklingEngineRuntime {
                     label: r.label.clone(),
                     adapter_slot: r.adapter_slot,
                     per_seq_tps: if out.len() > 1 { (out.len() - 1) as f64 / (wall_ms / 1000.0).max(1e-6) } else { 0.0 },
+                    prefill_ms: wall_ms,
+                    decode_ms: 0.0,
                     generated_tokens: out,
                     hit_eos,
                     wall_ms,
@@ -3469,6 +3557,11 @@ impl InklingEngineRuntime {
             }
         }
 
+        let t_decode_all = Instant::now();
+        let mut prefill_ms_map = vec![0.0f64; requests.len()];
+        for item in &active {
+            prefill_ms_map[item.idx] = item.t_start.elapsed().as_secs_f64() * 1000.0;
+        }
         let mut toks = Vec::with_capacity(active.len());
         let mut sslots = Vec::with_capacity(active.len());
         let mut positions = Vec::with_capacity(active.len());
@@ -3506,14 +3599,17 @@ impl InklingEngineRuntime {
                 }
                 if item.out.len() >= item.max_new_tokens || item.hit_eos {
                     let wall_ms = item.t_start.elapsed().as_secs_f64() * 1000.0;
+                    let decode_ms = t_decode_all.elapsed().as_secs_f64() * 1000.0;
                     results[item.idx] = Some(ParallelLoraResult {
                         label: requests[item.idx].label.clone(),
                         adapter_slot: item.adapter_slot,
                         per_seq_tps: if item.out.len() > 1 {
-                            (item.out.len() - 1) as f64 / (wall_ms / 1000.0).max(1e-6)
+                            (item.out.len() - 1) as f64 / (decode_ms / 1000.0).max(1e-6)
                         } else {
                             0.0
                         },
+                        prefill_ms: prefill_ms_map[item.idx],
+                        decode_ms,
                         generated_tokens: item.out,
                         hit_eos: item.hit_eos,
                         wall_ms,
@@ -4399,5 +4495,59 @@ mod tests {
         let mut s3 = RollingSuffixMatcher::new();
         s3.sync_before_query_with_digits(&p, &dc);
         assert!(s3.match_repeating_record_16(&p, 102, &dc, 64).is_none());
+    }
+
+    use super::validate_ilora_abi_entry;
+
+    #[test]
+    fn ilora_abi_validation_enforces_dims_alignment_and_uniform_family() {
+        let mut af = None;
+        let mut cf = None;
+        // Valid attention rank 64 + controller rank 16.
+        assert!(validate_ilora_abi_entry(
+            "ok", "model.llm.layers.0.attn.wq_du.weight",
+            64, 2304, 3072, 2.0, 64 * 2304 * 2, 3072 * 64 * 2, &mut af, &mut cf,
+        ).is_ok());
+        assert!(validate_ilora_abi_entry(
+            "ok", "model.llm.layers.6.controllers.attn.down_weight",
+            16, 4608, 64, 2.0, 16 * 4608 * 2, 64 * 16 * 2, &mut af, &mut cf,
+        ).is_ok());
+
+        // Reject mixed rank inside same family (rank 8 after rank 64).
+        assert!(validate_ilora_abi_entry(
+            "mix-r", "model.llm.layers.1.attn.wk_dv.weight",
+            8, 2304, 1024, 2.0, 8 * 2304 * 2, 1024 * 8 * 2, &mut af, &mut cf,
+        ).is_err());
+
+        // Reject mixed scale inside same family.
+        assert!(validate_ilora_abi_entry(
+            "mix-s", "model.llm.layers.1.attn.wk_dv.weight",
+            64, 2304, 1024, 1.0, 64 * 2304 * 2, 1024 * 64 * 2, &mut af, &mut cf,
+        ).is_err());
+
+        // Reject non-multiple-of-8 rank (would misalign uint4 loads).
+        let (mut af2, mut cf2) = (None, None);
+        assert!(validate_ilora_abi_entry(
+            "align", "model.llm.layers.0.attn.wq_du.weight",
+            12, 2304, 3072, 2.0, 12 * 2304 * 2, 3072 * 12 * 2, &mut af2, &mut cf2,
+        ).is_err());
+
+        // Reject wrong projection dims.
+        assert!(validate_ilora_abi_entry(
+            "dims", "model.llm.layers.0.attn.wk_dv.weight",
+            64, 2304, 3072, 2.0, 64 * 2304 * 2, 3072 * 64 * 2, &mut af2, &mut cf2,
+        ).is_err());
+
+        // Reject wrong BF16 byte count.
+        assert!(validate_ilora_abi_entry(
+            "bytes", "model.llm.layers.0.attn.wq_du.weight",
+            64, 2304, 3072, 2.0, 64 * 2304 * 2 - 2, 3072 * 64 * 2, &mut af2, &mut cf2,
+        ).is_err());
+
+        // Reject unrecognized module key / misplaced controller layer.
+        assert!(validate_ilora_abi_entry(
+            "unk", "model.llm.layers.0.controllers.attn.down_weight",
+            16, 4608, 64, 2.0, 16 * 4608 * 2, 64 * 16 * 2, &mut af2, &mut cf2,
+        ).is_err());
     }
 }

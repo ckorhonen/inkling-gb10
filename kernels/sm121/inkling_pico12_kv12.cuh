@@ -396,12 +396,9 @@ __device__ __forceinline__ void kv12s_pack4_warp(
         overflow = __shfl_sync(mask, overflow, 0);
         s = __shfl_sync(mask, s, 0) & 0x00FFFFFFu;
         if (overflow) {
-            // Do NOT clobber accepted live spill slots [0 .. max_spill_slots - 2].
-            // Write into the reserved overflow sink slot so reads remain in-bounds.
-            Kv12sSpill& sp = spill_pool[s];
-            int p = 2 * lane;
-            if (p < 51) h.words[p] = bits.x; else sp.words[p - 51] = bits.x;
-            if (p + 1 < 51) h.words[p + 1] = bits.y; else sp.words[p + 1 - 51] = bits.y;
+            // Do NOT clobber accepted live spill slots [0 .. max_spill_slots - 2] and
+            // do NOT race writing payload bytes into the shared final overflow sink slot.
+            // Keep the reserved sink slot zero-initialized and record its index + sticky overflow flag.
             if (lane == 0) h.words[51] = s;
             return;
         }

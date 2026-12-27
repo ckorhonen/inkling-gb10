@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -109,6 +110,63 @@ fn default_completion_max_tokens() -> usize {
 }
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const ENGINE_QUEUE_CAPACITY: usize = 64;
+const MAX_OUTPUT_VEC_PREALLOC: usize = 65_536;
+const PAGE_SIZE: usize = 128;
+
+fn pages_for_tokens(tokens: usize) -> usize {
+    if tokens == 0 {
+        0
+    } else {
+        (tokens - 1) / PAGE_SIZE + 1
+    }
+}
+
+fn validate_generation_bounds(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    max_context_tokens: usize,
+) -> Result<(), String> {
+    if prompt_tokens == 0 {
+        return Err("prompt must be non-empty".to_string());
+    }
+    let total = prompt_tokens
+        .checked_add(max_tokens)
+        .ok_or_else(|| "prompt_tokens + max_tokens overflow".to_string())?;
+    if total > max_context_tokens {
+        return Err(format!(
+            "requested prompt_tokens ({}) + max_tokens ({}) = {} exceeds physical KV capacity ({})",
+            prompt_tokens, max_tokens, total, max_context_tokens
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve Inkling-2-Mini reasoning effort with OpenAI/SparkModelBench compatibility:
+/// 1. Explicit top-level `reasoning_effort`
+/// 2. Nested `chat_template_kwargs.reasoning_effort`
+/// 3. `chat_template_kwargs.enable_thinking == false` -> `ReasoningEffort::None`
+/// 4. Otherwise `None` (renders official HF default `High` = 0.9)
+fn resolve_chat_reasoning_effort(
+    reasoning_effort: Option<&str>,
+    chat_template_kwargs: Option<&Value>,
+) -> Option<ReasoningEffort> {
+    if let Some(level) = reasoning_effort.or_else(|| {
+        chat_template_kwargs
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(|v| v.as_str())
+    }) {
+        return Some(ReasoningEffort::from_str_level(level));
+    }
+    if chat_template_kwargs
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return Some(ReasoningEffort::None);
+    }
+    None
+}
 
 fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
     let vocab_size = inkling_core::config::Inkling2Config::INKLING_2_MINI.vocab_size_unpadded as u32;
@@ -480,6 +538,8 @@ struct ServerMeta {
     budget: MemoryBudgetPlan,
     adapter_slots: BTreeMap<String, i32>,
     max_concurrent_seqs: usize,
+    max_context_tokens: usize,
+    worker_alive: Arc<AtomicBool>,
     tokenizer: Arc<Tokenizer>,
 }
 
@@ -507,7 +567,16 @@ struct GenJob {
     adapter_slot: i32,
     ignore_eos: bool,
     cache_salt: Option<String>,
+    arrival_at: Instant,
     event_tx: mpsc::Sender<GenEvent>,
+    client_closed: Arc<AtomicBool>,
+}
+
+struct ClientClosedGuard(Arc<AtomicBool>);
+impl Drop for ClientClosedGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 enum EngineMsg {
@@ -543,7 +612,19 @@ fn make_scheduler_for(rt: &InklingEngineRuntime) -> Result<MultiLoraScheduler> {
     MultiLoraScheduler::new(&req)
 }
 
-fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
+fn engine_worker(
+    mut rt: InklingEngineRuntime,
+    rx: mpsc::Receiver<EngineMsg>,
+    worker_alive: Arc<AtomicBool>,
+) {
+    struct WorkerAliveGuard(Arc<AtomicBool>);
+    impl Drop for WorkerAliveGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _alive_guard = WorkerAliveGuard(worker_alive);
+
     let mut sched = match make_scheduler_for(&rt) {
         Ok(s) => s,
         Err(e) => {
@@ -551,6 +632,20 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
             return;
         }
     };
+
+    struct PrefillingSeq {
+        seq_id: u64,
+        seq_slot: i32,
+        adapter_slot: i32,
+        adapter_id: Option<u32>,
+        prompt_ids: Vec<u32>,
+        prefill_pos: usize,
+        max_tokens: usize,
+        ignore_eos: bool,
+        arrival_at: Instant,
+        event_tx: mpsc::Sender<GenEvent>,
+        client_closed: Arc<AtomicBool>,
+    }
 
     struct ActiveSeq {
         seq_id: u64,
@@ -568,11 +663,13 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
         first_emitted: usize,
         cached_prompt_tokens: usize,
         event_tx: mpsc::Sender<GenEvent>,
+        client_closed: Arc<AtomicBool>,
     }
 
     let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
     let mut pending_gen: VecDeque<GenJob> = VecDeque::new();
     let mut pending_lp: VecDeque<(Vec<u32>, i32, mpsc::Sender<Result<Vec<Option<f32>>>>)> = VecDeque::new();
+    let mut prefilling: VecDeque<PrefillingSeq> = VecDeque::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut ran_multiseq = false;
 
@@ -589,8 +686,22 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
         }
     };
 
+    let abort_all = |sched: &mut MultiLoraScheduler,
+                     prefilling: &mut VecDeque<PrefillingSeq>,
+                     active: &mut Vec<ActiveSeq>,
+                     msg: &str| {
+        for pf in prefilling.drain(..) {
+            let _ = sched.finish_sequence(pf.seq_id);
+            let _ = pf.event_tx.send(GenEvent::Error(msg.to_string()));
+        }
+        for item in active.drain(..) {
+            let _ = sched.finish_sequence(item.seq_id);
+            let _ = item.event_tx.send(GenEvent::Error(msg.to_string()));
+        }
+    };
+
     loop {
-        if active.is_empty() && pending_gen.is_empty() && pending_lp.is_empty() {
+        if active.is_empty() && prefilling.is_empty() && pending_gen.is_empty() && pending_lp.is_empty() {
             match rx.recv() {
                 Ok(EngineMsg::Generate(j)) => pending_gen.push_back(j),
                 Ok(EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx }) => {
@@ -601,10 +712,16 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
         }
         drain_incoming(&rx, &mut pending_gen, &mut pending_lp);
 
+        // Drop already-disconnected jobs before admission or solo execution.
+        pending_gen.retain(|j| !j.client_closed.load(Ordering::Acquire));
+
         // Handle logprobs strictly when no multi-seq batch is active (keeps KV pool clean).
-        if active.is_empty() {
+        if active.is_empty() && prefilling.is_empty() {
             if ran_multiseq {
-                let _ = rt.gpu.reset_kv();
+                if let Err(e) = rt.gpu.reset_kv() {
+                    eprintln!("[WORKER] FATAL: reset_kv failed: {}", e);
+                    return;
+                }
                 sched.reset_if_empty();
                 ran_multiseq = false;
             }
@@ -616,24 +733,32 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
         }
 
         // Zero-regression C=1 fast path: when only ONE request is active/queued, run
-        // yieldable DDTree + SAM-256 + prefix-cache! Yields immediately if a 2nd request arrives.
-        if active.is_empty() && pending_gen.len() == 1 && pending_lp.is_empty() {
+        // yieldable DDTree + SAM-256 + prefix-cache! Never yield when max_concurrent_seqs < 2.
+        if active.is_empty() && prefilling.is_empty() && pending_gen.len() == 1 && pending_lp.is_empty() {
             let job = pending_gen.pop_front().unwrap();
             let event_tx = job.event_tx.clone();
+            let closed_tok = Arc::clone(&job.client_closed);
             let mut client_ok = true;
             let mut on_tokens = |ids: &[u32]| -> bool {
-                if event_tx.send(GenEvent::Tokens(ids.to_vec())).is_err() {
+                if closed_tok.load(Ordering::Acquire) || event_tx.send(GenEvent::Tokens(ids.to_vec())).is_err() {
                     client_ok = false;
                     return false;
                 }
                 client_ok
             };
+            let can_yield = rt.max_concurrent_seqs >= 2;
             let mut new_msgs: Vec<EngineMsg> = Vec::new();
             let mut should_yield = || -> bool {
+                if !can_yield {
+                    return false;
+                }
                 while let Ok(msg) = rx.try_recv() {
                     new_msgs.push(msg);
                 }
-                new_msgs.iter().any(|m| matches!(m, EngineMsg::Generate(_)))
+                new_msgs.iter().any(|m| match m {
+                    EngineMsg::Generate(j) => !j.client_closed.load(Ordering::Acquire),
+                    EngineMsg::ScoreLogprobs { .. } => false,
+                })
             };
             let gen_res = if rt.dflash_loaded {
                 rt.generate_speculative_stream_yieldable(
@@ -658,48 +783,81 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
             };
             for msg in new_msgs {
                 match msg {
-                    EngineMsg::Generate(j) => pending_gen.push_back(j),
+                    EngineMsg::Generate(j) => {
+                        if !j.client_closed.load(Ordering::Acquire) {
+                            pending_gen.push_back(j);
+                        }
+                    }
                     EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx } => {
                         pending_lp.push_back((prompt_ids, adapter_slot, reply_tx));
                     }
                 }
             }
             match gen_res {
-                Ok((res, Some((yield_pos, next_tok)))) if client_ok && rt.max_concurrent_seqs >= 2 => {
+                Ok((res, Some((yield_pos, next_tok)))) if client_ok && can_yield => {
                     // Promote C=1 request seamlessly on slot 0 into continuous batching!
                     sched.reset_if_empty();
                     let desc = make_adapter_desc(job.adapter_slot);
                     let adapter_id = desc.as_ref().map(|d| d.id);
                     match sched.admit_sequence(desc, yield_pos) {
                         Ok(seq_id) => {
-                            let st = sched.kv.get_sequence(seq_id).unwrap();
-                            let seq_slot = st.swa_slot as i32;
-                            let pages = st.global_blocks.clone();
-                            let _ = rt.gpu.set_seq_block_table(seq_slot, &pages);
-                            let emitted = res.generated_tokens.len();
-                            active.push(ActiveSeq {
-                                seq_id,
-                                seq_slot,
-                                adapter_slot: job.adapter_slot,
-                                adapter_id,
-                                pos: yield_pos,
-                                next_tok,
-                                max_tokens: job.max_tokens,
-                                ignore_eos: job.ignore_eos,
-                                out: res.generated_tokens,
-                                hit_eos: res.hit_eos,
-                                ttft_ms: res.ttft_ms,
-                                t_dec: Instant::now(),
-                                first_emitted: emitted,
-                                cached_prompt_tokens: res.cached_prompt_tokens,
-                                event_tx: job.event_tx,
-                            });
-                            ran_multiseq = true;
+                            let (seq_slot, pages) = {
+                                let st = sched.kv.get_sequence(seq_id).unwrap();
+                                (st.swa_slot as i32, st.global_blocks.clone())
+                            };
+                            let identity_ok = seq_slot == 0
+                                && pages.iter().enumerate().all(|(idx, &p)| p as usize == idx);
+                            if !identity_ok {
+                                let _ = sched.finish_sequence(seq_id);
+                                let _ = job.event_tx.send(GenEvent::Error(
+                                    "internal error: C=1 promotion lost slot-0 identity page mapping".to_string(),
+                                ));
+                                if let Err(e) = rt.gpu.reset_kv() {
+                                    eprintln!("[WORKER] FATAL: reset_kv failed after promotion error: {}", e);
+                                    return;
+                                }
+                                sched.reset_if_empty();
+                            } else if let Err(e) = rt.gpu.set_seq_block_table(seq_slot, &pages) {
+                                let _ = sched.finish_sequence(seq_id);
+                                let _ = job.event_tx.send(GenEvent::Error(e.to_string()));
+                                if let Err(re) = rt.gpu.reset_kv() {
+                                    eprintln!("[WORKER] FATAL: reset_kv failed after block-table upload error: {}", re);
+                                    return;
+                                }
+                                sched.reset_if_empty();
+                            } else {
+                                let emitted = res.generated_tokens.len();
+                                active.push(ActiveSeq {
+                                    seq_id,
+                                    seq_slot,
+                                    adapter_slot: job.adapter_slot,
+                                    adapter_id,
+                                    pos: yield_pos,
+                                    next_tok,
+                                    max_tokens: job.max_tokens,
+                                    ignore_eos: job.ignore_eos,
+                                    out: res.generated_tokens,
+                                    hit_eos: res.hit_eos,
+                                    ttft_ms: res.ttft_ms,
+                                    t_dec: Instant::now(),
+                                    first_emitted: emitted,
+                                    cached_prompt_tokens: res.cached_prompt_tokens,
+                                    event_tx: job.event_tx,
+                                    client_closed: job.client_closed,
+                                });
+                                ran_multiseq = true;
+                            }
                         }
                         Err(e) => {
                             let _ = job.event_tx.send(GenEvent::Error(e.to_string()));
                         }
                     }
+                }
+                Ok((_res, Some(_))) if client_ok => {
+                    // Should be unreachable because can_yield is false when max_concurrent_seqs < 2.
+                    let _ = job.event_tx.send(GenEvent::Error(
+                        "internal error: solo fast path yielded without concurrency".to_string(),
+                    ));
                 }
                 Ok((res, _)) => {
                     let _ = job.event_tx.send(GenEvent::Done(res));
@@ -711,25 +869,56 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
             continue;
         }
 
-        // Admit as many pending requests as fit into concurrent SWA/SConv + global KV pools.
-        if active.is_empty() && !pending_gen.is_empty() {
-            let _ = rt.gpu.reset_kv();
+        // Admit pending jobs into `prefilling` (stop admitting when ScoreLogprobs waits so it never starves).
+        if active.is_empty() && prefilling.is_empty() && !pending_gen.is_empty() {
+            if let Err(e) = rt.gpu.reset_kv() {
+                eprintln!("[WORKER] FATAL: reset_kv failed: {}", e);
+                return;
+            }
             sched.reset_if_empty();
             rt.prefix_cache.invalidate_all();
             ran_multiseq = true;
         }
-        while active.len() < rt.max_concurrent_seqs && !pending_gen.is_empty() {
+        while active.len() + prefilling.len() < rt.max_concurrent_seqs
+            && !pending_gen.is_empty()
+            && pending_lp.is_empty()
+        {
             let job = pending_gen.pop_front().unwrap();
+            if job.client_closed.load(Ordering::Acquire) {
+                continue;
+            }
             if job.prompt_ids.is_empty() {
                 let _ = job.event_tx.send(GenEvent::Error("prompt must be non-empty".to_string()));
                 continue;
             }
+            // Reserve full prompt + completion pages so in-flight streams cannot OOM mid-decode.
+            let reserved_extra: usize = active
+                .iter()
+                .map(|a| pages_for_tokens(a.pos + a.max_tokens.saturating_sub(a.out.len())).saturating_sub(pages_for_tokens(a.pos)))
+                .chain(prefilling.iter().map(|p| {
+                    pages_for_tokens(p.prompt_ids.len() + p.max_tokens).saturating_sub(pages_for_tokens(p.prompt_ids.len()))
+                }))
+                .sum();
+            let job_total_pages = pages_for_tokens(job.prompt_ids.len().saturating_add(job.max_tokens));
+            let available_pages = sched.kv.free_global_pages().saturating_sub(reserved_extra);
+            if job_total_pages > available_pages {
+                if !active.is_empty() || !prefilling.is_empty() {
+                    pending_gen.push_front(job);
+                    break;
+                }
+                let _ = job.event_tx.send(GenEvent::Error(format!(
+                    "insufficient KV pages for prompt+max_tokens (need {}, free {})",
+                    job_total_pages, available_pages
+                )));
+                continue;
+            }
+
             let desc = make_adapter_desc(job.adapter_slot);
             let adapter_id = desc.as_ref().map(|d| d.id);
             let seq_id = match sched.admit_sequence(desc, job.prompt_ids.len()) {
                 Ok(id) => id,
                 Err(e) => {
-                    if !active.is_empty() {
+                    if !active.is_empty() || !prefilling.is_empty() {
                         pending_gen.push_front(job);
                         break;
                     }
@@ -737,9 +926,10 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
                     continue;
                 }
             };
-            let st = sched.kv.get_sequence(seq_id).unwrap();
-            let seq_slot = st.swa_slot as i32;
-            let pages = st.global_blocks.clone();
+            let (seq_slot, pages) = {
+                let st = sched.kv.get_sequence(seq_id).unwrap();
+                (st.swa_slot as i32, st.global_blocks.clone())
+            };
             if let Err(e) = rt
                 .gpu
                 .reset_seq_state(seq_slot)
@@ -749,211 +939,309 @@ fn engine_worker(mut rt: InklingEngineRuntime, rx: mpsc::Receiver<EngineMsg>) {
                 let _ = job.event_tx.send(GenEvent::Error(e.to_string()));
                 continue;
             }
+            prefilling.push_back(PrefillingSeq {
+                seq_id,
+                seq_slot,
+                adapter_slot: job.adapter_slot,
+                adapter_id,
+                prompt_ids: job.prompt_ids,
+                prefill_pos: 0,
+                max_tokens: job.max_tokens,
+                ignore_eos: job.ignore_eos,
+                arrival_at: job.arrival_at,
+                event_tx: job.event_tx,
+                client_closed: job.client_closed,
+            });
+        }
 
-            let t0 = Instant::now();
-            let n = job.prompt_ids.len();
-            let mut pos = 0usize;
-            let mut pf_err = None;
-            while n.saturating_sub(pos) >= 65 {
-                let chunk = (n - 1 - pos).min(1024);
-                if let Err(e) = rt.gpu.prefill_seq_chunk(seq_slot, &job.prompt_ids[pos..pos + chunk], pos, job.adapter_slot) {
-                    pf_err = Some(e.to_string());
-                    break;
+        if active.is_empty() && prefilling.is_empty() {
+            continue;
+        }
+
+        // 1. Decode step across all currently ready sequences (keeps TTFT/ITL crisp during prefill!).
+        if !active.is_empty() {
+            let mut toks = Vec::with_capacity(active.len());
+            let mut sslots = Vec::with_capacity(active.len());
+            let mut positions = Vec::with_capacity(active.len());
+            let mut aslots = Vec::with_capacity(active.len());
+            let mut argmax = vec![0u32; active.len()];
+            let mut step_items = Vec::with_capacity(active.len());
+            for item in active.drain(..) {
+                if item.client_closed.load(Ordering::Acquire) {
+                    let _ = sched.finish_sequence(item.seq_id);
+                    continue;
                 }
-                pos += chunk;
+                let old_pages = sched.kv.get_sequence(item.seq_id).unwrap().global_blocks.len();
+                match sched.append_tokens(item.seq_id, item.adapter_id, 1) {
+                    Ok(updated) => {
+                        if updated.len() > old_pages {
+                            let pvec = updated.to_vec();
+                            if let Err(e) = rt.gpu.set_seq_block_table(item.seq_slot, &pvec) {
+                                let _ = sched.finish_sequence(item.seq_id);
+                                let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
+                                continue;
+                            }
+                        }
+                        toks.push(item.next_tok);
+                        sslots.push(item.seq_slot);
+                        positions.push(item.pos);
+                        aslots.push(item.adapter_slot);
+                        step_items.push(item);
+                    }
+                    Err(e) => {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
+                    }
+                }
             }
-            if pf_err.is_none() {
-                while pos < n - 1 {
+            if !step_items.is_empty() {
+                let b = step_items.len();
+                if let Err(e) = rt.gpu.forward_multi_seq(&toks, &sslots, &positions, &aslots, true, Some(&mut argmax[..b])) {
+                    let msg = e.to_string();
+                    for item in step_items {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after decode error: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                    continue;
+                }
+
+                for (i, mut item) in step_items.into_iter().enumerate() {
+                    let tok = argmax[i];
+                    item.out.push(tok);
+                    item.pos += 1;
+                    item.next_tok = tok;
+                    if !item.ignore_eos && tok == eos {
+                        item.hit_eos = true;
+                    }
+                    let send_ok = !item.client_closed.load(Ordering::Acquire)
+                        && item.event_tx.send(GenEvent::Tokens(vec![tok])).is_ok();
+                    if !send_ok {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        continue;
+                    }
+                    if item.out.len() >= item.max_tokens || item.hit_eos {
+                        let dec_s = item.t_dec.elapsed().as_secs_f64().max(1e-6);
+                        let post_toks = item.out.len().saturating_sub(item.first_emitted);
+                        let decode_tps = post_toks as f64 / dec_s;
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Done(StreamGenResult {
+                            generated_tokens: item.out,
+                            ttft_ms: item.ttft_ms,
+                            decode_tps,
+                            mean_accept_len: None,
+                            mean_verify_m: None,
+                            sam_hits: 0,
+                            ext_hits: 0,
+                            mean_draft_ms: 0.0,
+                            mean_verify_ms: 0.0,
+                            cached_prompt_tokens: item.cached_prompt_tokens,
+                            hit_eos: item.hit_eos,
+                        }));
+                    } else {
+                        active.push(item);
+                    }
+                }
+            }
+        }
+
+        // 2. Bounded interleaved chunked prefill on the oldest waiting sequence!
+        // Runs at most one 512-token chunk (or 16 tail tokens) when active streams are decoding,
+        // keeping inter-token gaps well below 1s instead of stalling for full 15.5K prefills.
+        while let Some(pf) = prefilling.front() {
+            if pf.client_closed.load(Ordering::Acquire) {
+                let pf = prefilling.pop_front().unwrap();
+                let _ = sched.finish_sequence(pf.seq_id);
+                continue;
+            }
+            break;
+        }
+        if let Some(mut pf) = prefilling.pop_front() {
+            let n = pf.prompt_ids.len();
+            let has_active = !active.is_empty();
+            let chunk_cap = if has_active { 512 } else { 1024 };
+            let tail_cap = if has_active { 16 } else { 64 };
+            let mut pf_err: Option<String> = None;
+            let mut ready_first: Option<u32> = None;
+
+            if n.saturating_sub(pf.prefill_pos) >= 65 {
+                let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
+                let end = pf.prefill_pos + chunk;
+                if let Err(e) = rt.gpu.prefill_seq_chunk(
+                    pf.seq_slot,
+                    &pf.prompt_ids[pf.prefill_pos..end],
+                    pf.prefill_pos,
+                    pf.adapter_slot,
+                ) {
+                    pf_err = Some(e.to_string());
+                } else {
+                    pf.prefill_pos = end;
+                }
+            } else {
+                let mut steps = 0usize;
+                while pf.prefill_pos < n - 1 && steps < tail_cap {
+                    if pf.client_closed.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Err(e) = rt.gpu.forward_multi_seq(
-                        &[job.prompt_ids[pos]], &[seq_slot], &[pos], &[job.adapter_slot], false, None,
+                        &[pf.prompt_ids[pf.prefill_pos]],
+                        &[pf.seq_slot],
+                        &[pf.prefill_pos],
+                        &[pf.adapter_slot],
+                        false,
+                        None,
                     ) {
                         pf_err = Some(e.to_string());
                         break;
                     }
-                    pos += 1;
+                    pf.prefill_pos += 1;
+                    steps += 1;
                 }
-            }
-            let mut first = [0u32; 1];
-            if pf_err.is_none() {
-                if let Err(e) = rt.gpu.forward_multi_seq(
-                    &[job.prompt_ids[n - 1]], &[seq_slot], &[n - 1], &[job.adapter_slot], true, Some(&mut first),
-                ) {
-                    pf_err = Some(e.to_string());
-                }
-            }
-            if let Some(msg) = pf_err {
-                let _ = sched.finish_sequence(seq_id);
-                let _ = job.event_tx.send(GenEvent::Error(msg));
-                continue;
-            }
-            let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let mut out = Vec::with_capacity(job.max_tokens);
-            let mut hit_eos = false;
-            if job.max_tokens > 0 {
-                out.push(first[0]);
-                hit_eos = !job.ignore_eos && first[0] == eos;
-                if job.event_tx.send(GenEvent::Tokens(vec![first[0]])).is_err() {
-                    let _ = sched.finish_sequence(seq_id);
-                    continue;
-                }
-            }
-            if out.len() >= job.max_tokens || hit_eos {
-                let _ = sched.finish_sequence(seq_id);
-                let _ = job.event_tx.send(GenEvent::Done(StreamGenResult {
-                    generated_tokens: out,
-                    ttft_ms,
-                    decode_tps: 0.0,
-                    mean_accept_len: None,
-                    mean_verify_m: None,
-                    sam_hits: 0,
-                    ext_hits: 0,
-                    mean_draft_ms: 0.0,
-                    mean_verify_ms: 0.0,
-                    cached_prompt_tokens: 0,
-                    hit_eos,
-                }));
-            } else {
-                active.push(ActiveSeq {
-                    seq_id,
-                    seq_slot,
-                    adapter_slot: job.adapter_slot,
-                    adapter_id,
-                    pos: n,
-                    next_tok: first[0],
-                    max_tokens: job.max_tokens,
-                    ignore_eos: job.ignore_eos,
-                    out,
-                    hit_eos,
-                    ttft_ms,
-                    t_dec: Instant::now(),
-                    first_emitted: 1,
-                    cached_prompt_tokens: 0,
-                    event_tx: job.event_tx,
-                });
-            }
-        }
-
-        if active.is_empty() {
-            continue;
-        }
-
-        // Execute ONE heterogeneous parallel decode step across ALL active sequences!
-        let mut toks = Vec::with_capacity(active.len());
-        let mut sslots = Vec::with_capacity(active.len());
-        let mut positions = Vec::with_capacity(active.len());
-        let mut aslots = Vec::with_capacity(active.len());
-        let mut argmax = vec![0u32; active.len()];
-        let mut step_items = Vec::with_capacity(active.len());
-        for item in active.drain(..) {
-            let old_pages = sched.kv.get_sequence(item.seq_id).unwrap().global_blocks.len();
-            match sched.append_tokens(item.seq_id, item.adapter_id, 1) {
-                Ok(updated) => {
-                    if updated.len() > old_pages {
-                        let pvec = updated.to_vec();
-                        if let Err(e) = rt.gpu.set_seq_block_table(item.seq_slot, &pvec) {
-                            let _ = sched.finish_sequence(item.seq_id);
-                            let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
-                            continue;
-                        }
+                if pf_err.is_none() && !pf.client_closed.load(Ordering::Acquire) && pf.prefill_pos == n - 1 {
+                    let mut first = [0u32; 1];
+                    if let Err(e) = rt.gpu.forward_multi_seq(
+                        &[pf.prompt_ids[n - 1]],
+                        &[pf.seq_slot],
+                        &[n - 1],
+                        &[pf.adapter_slot],
+                        true,
+                        Some(&mut first),
+                    ) {
+                        pf_err = Some(e.to_string());
+                    } else {
+                        ready_first = Some(first[0]);
                     }
-                    toks.push(item.next_tok);
-                    sslots.push(item.seq_slot);
-                    positions.push(item.pos);
-                    aslots.push(item.adapter_slot);
-                    step_items.push(item);
-                }
-                Err(e) => {
-                    let _ = sched.finish_sequence(item.seq_id);
-                    let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
                 }
             }
-        }
-        if step_items.is_empty() {
-            continue;
-        }
-        let b = step_items.len();
-        if let Err(e) = rt.gpu.forward_multi_seq(&toks, &sslots, &positions, &aslots, true, Some(&mut argmax[..b])) {
-            let msg = e.to_string();
-            for item in step_items {
-                let _ = sched.finish_sequence(item.seq_id);
-                let _ = item.event_tx.send(GenEvent::Error(msg.clone()));
-            }
-            let _ = rt.gpu.reset_kv();
-            sched.reset_if_empty();
-            continue;
-        }
 
-        for (i, mut item) in step_items.into_iter().enumerate() {
-            let tok = argmax[i];
-            item.out.push(tok);
-            item.pos += 1;
-            item.next_tok = tok;
-            if !item.ignore_eos && tok == eos {
-                item.hit_eos = true;
-            }
-            let send_ok = item.event_tx.send(GenEvent::Tokens(vec![tok])).is_ok();
-            if !send_ok {
-                let _ = sched.finish_sequence(item.seq_id);
-                continue;
-            }
-            if item.out.len() >= item.max_tokens || item.hit_eos {
-                let dec_s = item.t_dec.elapsed().as_secs_f64().max(1e-6);
-                let post_toks = item.out.len().saturating_sub(item.first_emitted);
-                let decode_tps = post_toks as f64 / dec_s;
-                let _ = sched.finish_sequence(item.seq_id);
-                let _ = item.event_tx.send(GenEvent::Done(StreamGenResult {
-                    generated_tokens: item.out,
-                    ttft_ms: item.ttft_ms,
-                    decode_tps,
-                    mean_accept_len: None,
-                    mean_verify_m: None,
-                    sam_hits: 0,
-                    ext_hits: 0,
-                    mean_draft_ms: 0.0,
-                    mean_verify_ms: 0.0,
-                    cached_prompt_tokens: item.cached_prompt_tokens,
-                    hit_eos: item.hit_eos,
-                }));
+            if let Some(msg) = pf_err {
+                let _ = sched.finish_sequence(pf.seq_id);
+                let _ = pf.event_tx.send(GenEvent::Error(msg.clone()));
+                if msg.contains("overflow") || msg.contains("Kv12s") || msg.contains("-20") {
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after prefill overflow: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                }
+            } else if pf.client_closed.load(Ordering::Acquire) {
+                let _ = sched.finish_sequence(pf.seq_id);
+            } else if let Some(first_tok) = ready_first {
+                let ttft_ms = pf.arrival_at.elapsed().as_secs_f64() * 1000.0;
+                let mut out = Vec::with_capacity(pf.max_tokens.min(MAX_OUTPUT_VEC_PREALLOC));
+                let mut hit_eos = false;
+                if pf.max_tokens > 0 {
+                    out.push(first_tok);
+                    hit_eos = !pf.ignore_eos && first_tok == eos;
+                    if pf.event_tx.send(GenEvent::Tokens(vec![first_tok])).is_err() {
+                        let _ = sched.finish_sequence(pf.seq_id);
+                        continue;
+                    }
+                }
+                if out.len() >= pf.max_tokens || hit_eos {
+                    let _ = sched.finish_sequence(pf.seq_id);
+                    let _ = pf.event_tx.send(GenEvent::Done(StreamGenResult {
+                        generated_tokens: out,
+                        ttft_ms,
+                        decode_tps: 0.0,
+                        mean_accept_len: None,
+                        mean_verify_m: None,
+                        sam_hits: 0,
+                        ext_hits: 0,
+                        mean_draft_ms: 0.0,
+                        mean_verify_ms: 0.0,
+                        cached_prompt_tokens: 0,
+                        hit_eos,
+                    }));
+                } else {
+                    active.push(ActiveSeq {
+                        seq_id: pf.seq_id,
+                        seq_slot: pf.seq_slot,
+                        adapter_slot: pf.adapter_slot,
+                        adapter_id: pf.adapter_id,
+                        pos: n,
+                        next_tok: first_tok,
+                        max_tokens: pf.max_tokens,
+                        ignore_eos: pf.ignore_eos,
+                        out,
+                        hit_eos,
+                        ttft_ms,
+                        t_dec: Instant::now(),
+                        first_emitted: 1,
+                        cached_prompt_tokens: 0,
+                        event_tx: pf.event_tx,
+                        client_closed: pf.client_closed,
+                    });
+                }
             } else {
-                active.push(item);
+                prefilling.push_front(pf);
             }
         }
     }
 }
 
+#[derive(Debug)]
+enum DispatchErr {
+    Busy,
+    Disconnected,
+    Failed(String),
+}
+
+impl std::fmt::Display for DispatchErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DispatchErr::Busy => write!(f, "server busy"),
+            DispatchErr::Disconnected => write!(f, "engine worker disconnected"),
+            DispatchErr::Failed(s) => write!(f, "{}", s),
+        }
+    }
+}
+
 fn dispatch_generation(
-    tx: &mpsc::Sender<EngineMsg>,
+    tx: &mpsc::SyncSender<EngineMsg>,
     prompt_ids: &[u32],
     max_tokens: usize,
     slot: i32,
     ignore_eos: bool,
     cache_salt: Option<&str>,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
-) -> Result<StreamGenResult> {
+) -> std::result::Result<StreamGenResult, DispatchErr> {
     let (ev_tx, ev_rx) = mpsc::channel();
-    tx.send(EngineMsg::Generate(GenJob {
+    let client_closed = Arc::new(AtomicBool::new(false));
+    let _closed_guard = ClientClosedGuard(Arc::clone(&client_closed));
+    match tx.try_send(EngineMsg::Generate(GenJob {
         prompt_ids: prompt_ids.to_vec(),
         max_tokens,
         adapter_slot: slot,
         ignore_eos,
         cache_salt: cache_salt.map(|s| s.to_string()),
+        arrival_at: Instant::now(),
         event_tx: ev_tx,
-    }))
-    .map_err(|_| anyhow::anyhow!("engine worker disconnected"))?;
+        client_closed,
+    })) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return Err(DispatchErr::Busy),
+        Err(mpsc::TrySendError::Disconnected(_)) => return Err(DispatchErr::Disconnected),
+    }
 
     while let Ok(ev) = ev_rx.recv() {
         match ev {
             GenEvent::Tokens(ids) => {
                 if !on_tokens(&ids) {
-                    drop(ev_rx);
-                    anyhow::bail!("client disconnected");
+                    return Err(DispatchErr::Failed("client disconnected".to_string()));
                 }
             }
             GenEvent::Done(res) => return Ok(res),
-            GenEvent::Error(e) => anyhow::bail!("{}", e),
+            GenEvent::Error(e) => return Err(DispatchErr::Failed(e)),
         }
     }
-    anyhow::bail!("engine worker terminated before completion")
+    Err(DispatchErr::Disconnected)
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, body: &Value) -> std::io::Result<()> {
@@ -986,7 +1274,7 @@ fn write_sse_done(stream: &mut TcpStream) -> std::io::Result<()> {
 
 fn handle_client(
     mut stream: TcpStream,
-    tx: mpsc::Sender<EngineMsg>,
+    tx: mpsc::SyncSender<EngineMsg>,
     meta: Arc<ServerMeta>,
 ) {
     let tokenizer = Arc::clone(&meta.tokenizer);
@@ -1034,7 +1322,11 @@ fn handle_client(
 
     match (method, path) {
         ("GET", "/health") => {
-            let _ = send_json(&mut stream, "200 OK", &json!({"status": "ok", "engine": "inkling-gb10"}));
+            if meta.worker_alive.load(Ordering::Acquire) {
+                let _ = send_json(&mut stream, "200 OK", &json!({"status": "ok", "engine": "inkling-gb10"}));
+            } else {
+                let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"status": "error", "error": "engine worker stopped"}));
+            }
         }
         ("GET", "/v1/budget") => {
             let _ = send_json(&mut stream, "200 OK", &serde_json::to_value(&meta.budget).unwrap());
@@ -1106,9 +1398,16 @@ fn handle_client(
 
             if req.echo && req.logprobs.is_some() && !req.stream {
                 let (reply_tx, reply_rx) = mpsc::channel();
-                if tx.send(EngineMsg::ScoreLogprobs { prompt_ids: prompt_ids.clone(), adapter_slot: slot, reply_tx }).is_err() {
-                    let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
-                    return;
+                match tx.try_send(EngineMsg::ScoreLogprobs { prompt_ids: prompt_ids.clone(), adapter_slot: slot, reply_tx }) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                        return;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                        return;
+                    }
                 }
                 match reply_rx.recv() {
                     Ok(Ok(token_logprobs)) => {
@@ -1138,6 +1437,10 @@ fn handle_client(
                 return;
             }
 
+            if let Err(msg) = validate_generation_bounds(prompt_ids.len(), req.max_tokens, meta.max_context_tokens) {
+                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+                return;
+            }
             if req.stream {
                 if write_sse_headers(&mut stream).is_err() {
                     return;
@@ -1200,8 +1503,16 @@ fn handle_client(
                         let _ = write_sse_event(&mut stream, &final_chunk);
                         let _ = write_sse_done(&mut stream);
                     }
-                    Err(e) => {
-                        let _ = write_sse_event(&mut stream, &json!({"error": e.to_string()}));
+                    Err(DispatchErr::Busy) => {
+                        let _ = write_sse_event(&mut stream, &json!({"error": "server busy"}));
+                        let _ = write_sse_done(&mut stream);
+                    }
+                    Err(DispatchErr::Disconnected) => {
+                        let _ = write_sse_event(&mut stream, &json!({"error": "engine worker disconnected"}));
+                        let _ = write_sse_done(&mut stream);
+                    }
+                    Err(DispatchErr::Failed(e)) => {
+                        let _ = write_sse_event(&mut stream, &json!({"error": e}));
                         let _ = write_sse_done(&mut stream);
                     }
                 }
@@ -1235,8 +1546,14 @@ fn handle_client(
                         });
                         let _ = send_json(&mut stream, "200 OK", &resp);
                     }
-                    Err(e) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                    Err(DispatchErr::Busy) => {
+                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                    }
+                    Err(DispatchErr::Disconnected) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                    }
+                    Err(DispatchErr::Failed(e)) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e}));
                     }
                 }
             }
@@ -1247,16 +1564,10 @@ fn handle_client(
                 return;
             };
             let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(128);
-            let effort = req
-                .reasoning_effort
-                .as_deref()
-                .or_else(|| {
-                    req.chat_template_kwargs
-                        .as_ref()
-                        .and_then(|v| v.get("reasoning_effort"))
-                        .and_then(|v| v.as_str())
-                })
-                .map(ReasoningEffort::from_str_level);
+            let effort = resolve_chat_reasoning_effort(
+                req.reasoning_effort.as_deref(),
+                req.chat_template_kwargs.as_ref(),
+            );
 
             let rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, false);
             let Ok(enc) = tokenizer.encode(rendered.as_str(), false) else {
@@ -1265,6 +1576,10 @@ fn handle_client(
             };
             let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
             if let Err(msg) = validate_prompt_token_ids(&prompt_ids) {
+                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+                return;
+            }
+            if let Err(msg) = validate_generation_bounds(prompt_ids.len(), max_tokens, meta.max_context_tokens) {
                 let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
                 return;
             }
@@ -1434,6 +1749,9 @@ fn handle_client(
                         });
                         let _ = send_json(&mut stream, "200 OK", &resp);
                     }
+                    Err(DispatchErr::Busy) => {
+                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                    }
                     Err(e) => {
                         let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
                     }
@@ -1449,21 +1767,24 @@ fn handle_client(
 pub fn serve_http(rt: InklingEngineRuntime, host: &str, port: u16) -> Result<()> {
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr)?;
+    let worker_alive = Arc::new(AtomicBool::new(true));
     let meta = Arc::new(ServerMeta {
+        max_context_tokens: (rt.budget.allocated_global_kv_pages as usize) * PAGE_SIZE,
         budget: rt.budget.clone(),
         adapter_slots: rt.adapter_slots.clone(),
         max_concurrent_seqs: rt.max_concurrent_seqs,
+        worker_alive: Arc::clone(&worker_alive),
         tokenizer: Arc::new(rt.tokenizer.clone()),
     });
     eprintln!(
-        "[SERVE] inkling-gb10 Protocol-5 Continuous-Batching Multi-LoRA HTTP/SSE server listening on http://{} (max_concurrent_seqs={})",
-        addr, meta.max_concurrent_seqs
+        "[SERVE] inkling-gb10 Protocol-5 Continuous-Batching Multi-LoRA HTTP/SSE server listening on http://{} (max_concurrent_seqs={}, max_context_tokens={})",
+        addr, meta.max_concurrent_seqs, meta.max_context_tokens
     );
-    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let (tx, rx) = mpsc::sync_channel::<EngineMsg>(ENGINE_QUEUE_CAPACITY);
     std::thread::Builder::new()
         .name("inkling-engine-worker".to_string())
         .spawn(move || {
-            engine_worker(rt, rx);
+            engine_worker(rt, rx, worker_alive);
         })?;
     for conn in listener.incoming().flatten() {
         let _ = conn.set_nodelay(true);
@@ -1708,5 +2029,42 @@ mod tests {
         assert!(resolve_prompt_ids(&bad_tok, &tok, false).is_err());
         let multi = PromptInput::BatchTokens(vec![vec![1], vec![2]]);
         assert!(resolve_prompt_ids(&multi, &tok, false).is_err());
+    }
+
+    #[test]
+    fn resolves_enable_thinking_and_explicit_effort_precedence() {
+        use super::resolve_chat_reasoning_effort;
+        use inkling_core::template::ReasoningEffort;
+        use serde_json::json;
+
+        assert_eq!(resolve_chat_reasoning_effort(None, None), None);
+        assert_eq!(
+            resolve_chat_reasoning_effort(None, Some(&json!({"enable_thinking": false}))),
+            Some(ReasoningEffort::None)
+        );
+        assert_eq!(
+            resolve_chat_reasoning_effort(None, Some(&json!({"enable_thinking": true}))),
+            None
+        );
+        assert_eq!(
+            resolve_chat_reasoning_effort(Some("low"), Some(&json!({"enable_thinking": false}))),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            resolve_chat_reasoning_effort(
+                None,
+                Some(&json!({"reasoning_effort": "medium", "enable_thinking": false}))
+            ),
+            Some(ReasoningEffort::Medium)
+        );
+    }
+
+    #[test]
+    fn validates_generation_bounds_against_overflow_and_kv_cap() {
+        use super::validate_generation_bounds;
+        assert!(validate_generation_bounds(128, 400, 262_144).is_ok());
+        assert!(validate_generation_bounds(0, 16, 262_144).is_err());
+        assert!(validate_generation_bounds(100, usize::MAX, 262_144).is_err());
+        assert!(validate_generation_bounds(262_000, 200, 262_144).is_err());
     }
 }

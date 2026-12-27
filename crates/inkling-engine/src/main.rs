@@ -417,7 +417,7 @@ fn main() -> anyhow::Result<()> {
                 reasoning_content: None,
                 tool_calls: None,
             }];
-            let rendered = render_chat_template(&msgs, None, Some(ReasoningEffort::None), true);
+            let rendered = render_chat_template(&msgs, None, Some(ReasoningEffort::None), false);
             let enc = rt
                 .tokenizer
                 .encode(rendered.as_str(), false)
@@ -676,8 +676,11 @@ fn main() -> anyhow::Result<()> {
                 let t0 = std::time::Instant::now();
                 let outs = rt.generate_parallel_multi_lora_batch(&batch)?;
                 let wall_s = t0.elapsed().as_secs_f64().max(1e-6);
+                let total_e2e_toks: usize = outs.iter().map(|o| o.generated_tokens.len()).sum();
                 let total_dec_toks: usize = outs.iter().map(|o| o.generated_tokens.len().saturating_sub(1)).sum();
-                let agg_tps = total_dec_toks as f64 / wall_s;
+                let max_dec_s = outs.iter().map(|o| o.decode_ms).fold(0.0f64, f64::max) / 1000.0;
+                let e2e_agg_tps = total_e2e_toks as f64 / wall_s;
+                let dec_agg_tps = total_dec_toks as f64 / max_dec_s.max(1e-6);
                 let mut diffs = 0usize;
                 for (req_i, out_i) in batch.iter().zip(outs.iter()) {
                     let truth = &solo_truth[&(req_i.adapter_slot, req_i.prompt_tokens.clone())];
@@ -690,13 +693,47 @@ fn main() -> anyhow::Result<()> {
                 if diffs > 0 { all_ok = false; }
                 let (max_cnt, max_slots, ovf_sum) = rt.gpu.kv12s_spill_stats();
                 println!(
-                    "  [BATCH {:22}] B={} agg={:6.2} tok/s ({:.2}x vs C=1 MS {:.2} | {:.2}x vs M=1 ref {:.2}) | per_seq={:5.2} tok/s | parity_diffs={} | kv12s_spill={}/{}(ovf={})",
-                    cname, batch.len(), agg_tps,
-                    agg_tps / solo_avg_tps.max(1e-6), solo_avg_tps,
-                    agg_tps / m1_avg_tps.max(1e-6), m1_avg_tps,
-                    agg_tps / batch.len() as f64, diffs, max_cnt, max_slots, ovf_sum
+                    "  [BATCH {:22}] B={} e2e_agg={:6.2} | dec_agg={:6.2} tok/s ({:.2}x vs C=1 MS {:.2} | {:.2}x vs M=1 ref {:.2}) | per_seq={:5.2} tok/s | parity_diffs={} | kv12s_spill={}/{}(ovf={})",
+                    cname, batch.len(), e2e_agg_tps, dec_agg_tps,
+                    dec_agg_tps / solo_avg_tps.max(1e-6), solo_avg_tps,
+                    dec_agg_tps / m1_avg_tps.max(1e-6), m1_avg_tps,
+                    dec_agg_tps / batch.len() as f64, diffs, max_cnt, max_slots, ovf_sum
                 );
                 if ovf_sum != 0 { all_ok = false; }
+            }
+
+            // Same-prompt cross-adapter isolation test: base + every loaded adapter on the EXACT same prompt!
+            if specs.len() >= 2 {
+                let shared_prompt = specs[0].prompt_tokens.clone();
+                let mut same_batch: Vec<ParallelLoraRequest> = Vec::with_capacity(specs.len());
+                let mut same_truth: Vec<Vec<u32>> = Vec::with_capacity(specs.len());
+                for sp in &specs {
+                    let mut r = sp.clone();
+                    r.label = format!("same-prompt-{}", sp.label);
+                    r.prompt_tokens = shared_prompt.clone();
+                    let ref_out = rt.generate_greedy_graph_stream(&r.prompt_tokens, r.max_new_tokens, r.adapter_slot, true, None, &mut |_| true)?;
+                    same_truth.push(ref_out.generated_tokens);
+                    same_batch.push(r);
+                }
+                let outs = rt.generate_parallel_multi_lora_batch(&same_batch)?;
+                let mut same_diffs = 0usize;
+                for (i, out_i) in outs.iter().enumerate() {
+                    if out_i.generated_tokens != same_truth[i] {
+                        same_diffs += 1;
+                        println!("    [SAME-PROMPT DIFF] {} vs M=1 ref", out_i.label);
+                    }
+                }
+                let distinct_outputs = {
+                    let s: std::collections::BTreeSet<&[u32]> = outs.iter().map(|o| o.generated_tokens.as_slice()).collect();
+                    s.len()
+                };
+                println!(
+                    "  [ISOLATION same-prompt  ] B={} same_prompt_diffs={} distinct_outputs={}/{}",
+                    outs.len(), same_diffs, distinct_outputs, outs.len()
+                );
+                if same_diffs > 0 || distinct_outputs < 2 {
+                    all_ok = false;
+                }
             }
             if !all_ok {
                 anyhow::bail!("Parallel Multi-LoRA parity (vs M=1 forward_batch) or KV12S overflow check FAILED");
@@ -763,7 +800,7 @@ fn main() -> anyhow::Result<()> {
                         reasoning_content: None,
                         tool_calls: None,
                     }];
-                    let rendered = render_chat_template(&msgs, None, Some(eff), true);
+                    let rendered = render_chat_template(&msgs, None, Some(eff), false);
                     let enc = rt
                         .tokenizer
                         .encode(rendered.as_str(), false)
