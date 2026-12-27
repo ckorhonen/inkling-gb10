@@ -12,7 +12,7 @@
 ;      live_spill_cnt_after == live_spill_cnt_before, and ((pos_base + depth[j]) >> 7) % num_splits
 ;      matches sequential M=1 along every root-to-m path)
 
-(set-logic QF_BV)
+(set-logic QF_UFBV)
 
 ; ---------------------------------------------------------------------------
 ; Symbolic tree metadata for B = 16 nodes (int8_t parent, int8_t depth, uint16_t anc_mask)
@@ -281,7 +281,7 @@
 (declare-const pos_base (_ BitVec 32))
 (declare-const num_splits (_ BitVec 32))
 (assert (bvule pos_base #x00100000)) ; up to 1M context, zero 32-bit overflow
-(assert (and (bvuge num_splits #x00000001) (bvule num_splits #x00000010)))
+(assert (and (bvuge num_splits #x00000001) (bvule num_splits #x00000030))) ; up to 48 splits (covers 6, 8, 24, 48)
 
 ; Quantifier-free universally-checked node variables m, j, win_node
 (declare-const m (_ BitVec 8))
@@ -294,8 +294,9 @@
 (define-fun tree_pos ((n (_ BitVec 8))) (_ BitVec 32)
   (bvadd pos_base ((_ zero_extend 24) (get_d n))))
 
+(declare-fun page_split_fn ((_ BitVec 32) (_ BitVec 32)) (_ BitVec 32))
 (define-fun page_split ((pos (_ BitVec 32))) (_ BitVec 32)
-  (bvurem (bvlshr pos #x00000007) num_splits))
+  (page_split_fn (bvlshr pos #x00000007) num_splits))
 
 ; Walk ancestors up to 7 hops from m (checking acyclicity reaches root 0)
 (define-fun step_up ((n (_ BitVec 8))) (_ BitVec 8)

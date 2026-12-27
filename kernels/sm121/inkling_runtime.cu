@@ -1076,6 +1076,8 @@ struct InklingRuntimeHandle {
     int32_t* global_v_kv12_spill_cnt[RT_GLOBAL_VISITS];
     int32_t* global_v_kv12_spill_cnt_snap[RT_GLOBAL_VISITS];
     int32_t* global_v_kv12_spill_ovf[RT_GLOBAL_VISITS];
+    int32_t* d_kv12_any_ovf;                         // shared 4B sticky overflow flag across all 8 global visits K+V
+    int32_t* h_kv12_any_ovf;                         // pinned host mirror for zero-stall fail-closed checks
     int32_t* d_block_table;                          // [max_pages]
     __nv_bfloat16* swa_k_ring[RT_LOCAL_VISITS];      // [2048, 8, 128] (logical window 1024)
     __nv_bfloat16* swa_v_ring[RT_LOCAL_VISITS];
@@ -1397,9 +1399,9 @@ static void run_visit(
             batch_write_kv12s_kernel<<<dim3(8, 1), 64, 0, rt->stream>>>(
                 rt->d_k_conv, rt->d_v_conv,
                 rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
-                rt->global_k_kv12_spill_cnt[g_slot], rt->global_k_kv12_spill_ovf[g_slot],
+                rt->global_k_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
-                rt->global_v_kv12_spill_cnt[g_slot], rt->global_v_kv12_spill_ovf[g_slot],
+                rt->global_v_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->max_kv12_spill_slots,
                 rt->d_block_table, rt->d_b_pos_base, 1);
             launch_batch_causal_attn_kv12s_stage1(
@@ -1544,6 +1546,11 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
             cudaMalloc(&rt->global_k_pages[g], kv_visit_bytes);
             cudaMalloc(&rt->global_v_pages[g], kv_visit_bytes);
         }
+    }
+    rt->d_kv12_any_ovf = static_cast<int32_t*>(gpu_alloc_copy(nullptr, sizeof(int32_t), rt->stream));
+    rt->h_kv12_any_ovf = nullptr;
+    if (cudaMallocHost(&rt->h_kv12_any_ovf, sizeof(int32_t)) == cudaSuccess && rt->h_kv12_any_ovf) {
+        *rt->h_kv12_any_ovf = 0;
     }
     std::vector<int32_t> h_bt(max_global_pages);
     for (int i = 0; i < max_global_pages; ++i) h_bt[i] = i;
@@ -1750,7 +1757,25 @@ extern "C" int inkling_runtime_reset_kv(void* handle) {
             cudaMemsetAsync(rt->global_v_kv12_spill_ovf[g], 0, sizeof(int32_t), rt->stream);
         }
     }
-    cudaStreamSynchronize(rt->stream);
+    if (rt->d_kv12_any_ovf) {
+        cudaMemsetAsync(rt->d_kv12_any_ovf, 0, sizeof(int32_t), rt->stream);
+    }
+    if (rt->h_kv12_any_ovf) {
+        *rt->h_kv12_any_ovf = 0;
+    }
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    return (sync_err == cudaSuccess) ? 0 : static_cast<int>(sync_err);
+}
+
+extern "C" int inkling_runtime_check_kv12s_overflow(void* handle) {
+    if (!handle) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->use_kv12s || !rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return 0;
+    cudaError_t cpy_err = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+    if (cpy_err != cudaSuccess) return static_cast<int>(cpy_err);
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+    if (*rt->h_kv12_any_ovf != 0) return -20;
     return 0;
 }
 
@@ -1777,6 +1802,11 @@ extern "C" int inkling_runtime_kv12s_spill_stats(
             if (kc > max_cnt) max_cnt = kc;
             if (vc > max_cnt) max_cnt = vc;
             ovf_sum += (ko != 0 ? 1 : 0) + (vo != 0 ? 1 : 0);
+        }
+        if (rt->d_kv12_any_ovf) {
+            int32_t any_ovf = 0;
+            cudaMemcpy(&any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            if (any_ovf != 0 && ovf_sum == 0) ovf_sum = 1;
         }
     }
     if (out_max_cnt) *out_max_cnt = max_cnt;
@@ -1848,6 +1878,12 @@ extern "C" int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot) 
             live_ptrs[2 * g + 1] = rt->global_v_kv12_spill_cnt[g];
         }
         launch_snap_kv12s_spill_cnt_all8(ckpt_ptrs, live_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
+        if (rt->d_kv12_any_ovf) {
+            cudaMemsetAsync(rt->d_kv12_any_ovf, 0, sizeof(int32_t), rt->stream);
+        }
+        if (rt->h_kv12_any_ovf) {
+            *rt->h_kv12_any_ovf = 0;
+        }
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -2133,8 +2169,9 @@ extern "C" int inkling_runtime_swap_inplace_adapter(void* handle, int target_slo
         apply_slot(target_slot, +1.0f);
         rt->inplace_merged_slot = target_slot;
     }
-    cudaStreamSynchronize(rt->stream);
-    return 0;
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+    return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int inkling_runtime_forward_token(
@@ -2241,6 +2278,8 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     if (rt->d_tree_meta) cudaFree(rt->d_tree_meta);
     if (rt->d_sconv_ckpt_buf) cudaFree(rt->d_sconv_ckpt_buf);
     if (rt->d_kv12s_spill_ckpt_buf) cudaFree(rt->d_kv12s_spill_ckpt_buf);
+    if (rt->d_kv12_any_ovf) cudaFree(rt->d_kv12_any_ovf);
+    if (rt->h_kv12_any_ovf) cudaFreeHost(rt->h_kv12_any_ovf);
     for (int p = 0; p < RT_PHYS_LAYERS; ++p) {
         if (rt->layers[p].has_pal4) {
             scalepal4_destroy(&rt->layers[p].w13_pal4);
@@ -2490,9 +2529,9 @@ static void batch_run_visit(
             batch_write_kv12s_kernel<<<dim3(8, M), 64, 0, rt->stream>>>(
                 rt->d_b_k_conv, rt->d_b_v_conv,
                 rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
-                rt->global_k_kv12_spill_cnt[g_slot], rt->global_k_kv12_spill_ovf[g_slot],
+                rt->global_k_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
-                rt->global_v_kv12_spill_cnt[g_slot], rt->global_v_kv12_spill_ovf[g_slot],
+                rt->global_v_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->max_kv12_spill_slots,
                 rt->d_block_table, rt->d_b_pos_base, M);
             launch_batch_causal_attn_kv12s_stage1(
@@ -2876,7 +2915,12 @@ extern "C" int inkling_runtime_forward_batch(
 
     if (compute_logits && out_argmax_host) {
         cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        cudaStreamSynchronize(rt->stream);
+        if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
+            cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        }
+        cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+        if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+        if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -3409,7 +3453,12 @@ extern "C" int inkling_runtime_forward_tree(
 
     if (compute_logits && out_argmax_host) {
         cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        cudaStreamSynchronize(rt->stream);
+        if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
+            cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        }
+        cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+        if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+        if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -3450,9 +3499,9 @@ extern "C" int inkling_runtime_commit_tree_state(
                 inkling::launch_commit_tree_win_path_kv12s(
                     rt->d_tree_k_stage[visit], rt->d_tree_v_stage[visit],
                     rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
-                    rt->global_k_kv12_spill_cnt[g_slot], rt->global_k_kv12_spill_ovf[g_slot],
+                    rt->global_k_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                     rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
-                    rt->global_v_kv12_spill_cnt[g_slot], rt->global_v_kv12_spill_ovf[g_slot],
+                    rt->global_v_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                     rt->max_kv12_spill_slots,
                     rt->d_block_table, rt->d_b_pos_base, wp, accepted_len, rt->stream);
             } else {
@@ -3646,9 +3695,9 @@ static void pf_run_visit(
             batch_write_kv12s_kernel<<<dim3(8, M), 64, 0, rt->stream>>>(
                 pf->d_k_conv, pf->d_v_conv,
                 rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
-                rt->global_k_kv12_spill_cnt[g_slot], rt->global_k_kv12_spill_ovf[g_slot],
+                rt->global_k_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
-                rt->global_v_kv12_spill_cnt[g_slot], rt->global_v_kv12_spill_ovf[g_slot],
+                rt->global_v_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->max_kv12_spill_slots,
                 rt->d_block_table, rt->d_b_pos_base, M);
             launch_pf_attn_kv12s(
@@ -3850,6 +3899,12 @@ static int prefill_chunk_impl(
         if (cudaStreamSetAttribute(rt->stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
             cudaGetLastError();
         }
+    }
+    if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf && out_logprobs_host) {
+        cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+        if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+        if (*rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }

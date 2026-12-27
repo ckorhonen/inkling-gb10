@@ -88,6 +88,7 @@ struct ChatCompletionRequest {
     chat_template_kwargs: Option<Value>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct SwapRequest {
     adapter: String,
@@ -101,26 +102,57 @@ fn default_completion_max_tokens() -> usize {
     16
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
+    let vocab_size = inkling_core::config::Inkling2Config::INKLING_2_MINI.vocab_size_unpadded as u32;
+    if let Some(&bad) = ids.iter().find(|&&id| id >= vocab_size) {
+        return Err(format!(
+            "token id {} out of range (must be < {})",
+            bad, vocab_size
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_prompt_ids(
     input: &PromptInput,
     tokenizer: &Tokenizer,
     add_special_tokens: bool,
 ) -> Result<Vec<u32>, String> {
-    match input {
-        PromptInput::Tokens(ids) => Ok(ids.clone()),
-        PromptInput::BatchTokens(batches) => Ok(batches.first().cloned().unwrap_or_default()),
+    let ids = match input {
+        PromptInput::Tokens(ids) => ids.clone(),
+        PromptInput::BatchTokens(batches) => {
+            if batches.len() > 1 {
+                return Err(format!(
+                    "batched prompts (len={}) are not supported on this endpoint yet",
+                    batches.len()
+                ));
+            }
+            batches.first().cloned().unwrap_or_default()
+        }
         PromptInput::Text(s) => tokenizer
             .encode(s.as_str(), add_special_tokens)
             .map(|e| e.get_ids().to_vec())
-            .map_err(|e| format!("tokenization failed: {}", e)),
-        PromptInput::BatchText(batches) => match batches.first() {
-            Some(s) => tokenizer
-                .encode(s.as_str(), add_special_tokens)
-                .map(|e| e.get_ids().to_vec())
-                .map_err(|e| format!("tokenization failed: {}", e)),
-            None => Ok(Vec::new()),
-        },
-    }
+            .map_err(|e| format!("tokenization failed: {}", e))?,
+        PromptInput::BatchText(batches) => {
+            if batches.len() > 1 {
+                return Err(format!(
+                    "batched prompts (len={}) are not supported on this endpoint yet",
+                    batches.len()
+                ));
+            }
+            match batches.first() {
+                Some(s) => tokenizer
+                    .encode(s.as_str(), add_special_tokens)
+                    .map(|e| e.get_ids().to_vec())
+                    .map_err(|e| format!("tokenization failed: {}", e))?,
+                None => Vec::new(),
+            }
+        }
+    };
+    validate_prompt_token_ids(&ids)?;
+    Ok(ids)
 }
 
 /// O(1) rolling-window UTF-8 safe incremental decoder.
@@ -445,7 +477,7 @@ fn run_generation_stream(
     slot: i32,
     ignore_eos: bool,
     cache_salt: Option<&str>,
-    on_tokens: &mut dyn FnMut(&[u32]),
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<StreamGenResult> {
     if guard.dflash_loaded {
         guard.generate_speculative_stream(
@@ -529,6 +561,15 @@ fn handle_client(
         }
     }
 
+    if content_length > MAX_HTTP_BODY_BYTES {
+        let _ = send_json(
+            &mut stream,
+            "413 Payload Too Large",
+            &json!({"error": format!("request body exceeds {} bytes limit", MAX_HTTP_BODY_BYTES)}),
+        );
+        return;
+    }
+
     let mut body = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut body).is_err() {
         return;
@@ -551,25 +592,17 @@ fn handle_client(
             let _ = send_json(&mut stream, "200 OK", &json!({"object": "list", "data": models}));
         }
         ("POST", "/v1/adapters/swap") => {
-            let Ok(req) = serde_json::from_slice::<SwapRequest>(&body) else {
+            let Ok(_req) = serde_json::from_slice::<SwapRequest>(&body) else {
                 let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "invalid JSON"}));
                 return;
             };
-            let mut guard = rt.lock().unwrap();
-            let slot = guard.resolve_slot(&req.adapter);
-            match guard.swap_inplace(slot) {
-                Ok(ms) => {
-                    let _ = send_json(&mut stream, "200 OK", &json!({
-                        "status": "swapped",
-                        "adapter": req.adapter,
-                        "gpu_slot": slot,
-                        "swap_ms": ms
-                    }));
-                }
-                Err(e) => {
-                    let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
-                }
-            }
+            let _ = send_json(
+                &mut stream,
+                "409 Conflict",
+                &json!({
+                    "error": "in-place BF16 weight mutation is disabled to keep base weights strictly immutable; select adapters per request via the `model` field (resident Multi-LoRA SGMV)"
+                }),
+            );
         }
         ("POST", "/tokenize") => {
             let Ok(req) = serde_json::from_slice::<TokenizeRequest>(&body) else {
@@ -595,7 +628,7 @@ fn handle_client(
             let prompt_ids = match resolve_prompt_ids(&req.prompt, &tokenizer, req.add_special_tokens) {
                 Ok(ids) => ids,
                 Err(msg) => {
-                    let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": msg}));
+                    let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
                     return;
                 }
             };
@@ -604,10 +637,13 @@ fn handle_client(
                 return;
             }
             let mut guard = rt.lock().unwrap();
-            let slot = guard.resolve_slot(&req.model);
-            if guard.active_inplace_slot >= 0 && guard.active_inplace_slot != slot {
-                let _ = guard.swap_inplace(-1);
-            }
+            let slot = match guard.resolve_slot(&req.model) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = send_json(&mut stream, "404 Not Found", &json!({"error": e.to_string()}));
+                    return;
+                }
+            };
 
             if req.echo && req.logprobs.is_some() && !req.stream {
                 match guard.score_prompt_logprobs(&prompt_ids, slot) {
@@ -642,7 +678,8 @@ fn handle_client(
                 let mut decoder = IncrementalUtf8Decoder::new(req.max_tokens);
                 let model = req.model.clone();
                 let tok_cb = Arc::clone(&tokenizer);
-                let mut on_tokens = |ids: &[u32]| {
+                let mut client_ok = true;
+                let mut on_tokens = |ids: &[u32]| -> bool {
                     let text_delta = decoder.push(&tok_cb, ids);
                     if !text_delta.is_empty() {
                         let chunk = json!({
@@ -651,8 +688,12 @@ fn handle_client(
                             "model": model,
                             "choices": [{"index": 0, "text": text_delta, "finish_reason": null}]
                         });
-                        let _ = write_sse_event(&mut stream, &chunk);
+                        if write_sse_event(&mut stream, &chunk).is_err() {
+                            client_ok = false;
+                            return false;
+                        }
                     }
+                    client_ok
                 };
                 match run_generation_stream(
                     &mut guard,
@@ -698,7 +739,7 @@ fn handle_client(
                     }
                 }
             } else {
-                let mut noop = |_ids: &[u32]| {};
+                let mut noop = |_ids: &[u32]| true;
                 match run_generation_stream(
                     &mut guard,
                     &prompt_ids,
@@ -750,21 +791,25 @@ fn handle_client(
                 })
                 .map(ReasoningEffort::from_str_level);
 
-            let rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, true);
+            let rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, false);
             let Ok(enc) = tokenizer.encode(rendered.as_str(), false) else {
                 let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "tokenization failed"}));
                 return;
             };
             let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+            if let Err(msg) = validate_prompt_token_ids(&prompt_ids) {
+                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+                return;
+            }
 
             let mut guard = rt.lock().unwrap();
-            let slot = guard.resolve_slot(&req.model);
-
-            // If another adapter is currently merged in-place and this request targets a different model,
-            // transparently unmerge back to CleanBase so Multi-LoRA SGMV isolates tenants cleanly!
-            if guard.active_inplace_slot >= 0 && guard.active_inplace_slot != slot {
-                let _ = guard.swap_inplace(-1);
-            }
+            let slot = match guard.resolve_slot(&req.model) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = send_json(&mut stream, "404 Not Found", &json!({"error": e.to_string()}));
+                    return;
+                }
+            };
 
             if req.stream {
                 if write_sse_headers(&mut stream).is_err() {
@@ -778,12 +823,13 @@ fn handle_client(
                 let emit_chat_delta = |stream: &mut TcpStream,
                                        sent_role: &mut bool,
                                        r: Option<String>,
-                                       c: Option<String>| {
+                                       c: Option<String>|
+                 -> bool {
                     let mut delta = Map::new();
                     let has_r = r.as_ref().is_some_and(|s| !s.is_empty());
                     let has_c = c.as_ref().is_some_and(|s| !s.is_empty());
                     if !has_r && !has_c {
-                        return;
+                        return true;
                     }
                     if !*sent_role {
                         delta.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -805,16 +851,21 @@ fn handle_client(
                         "model": model,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
                     });
-                    let _ = write_sse_event(stream, &chunk);
+                    write_sse_event(stream, &chunk).is_ok()
                 };
 
                 let tok_cb = Arc::clone(&tokenizer);
-                let mut on_tokens = |ids: &[u32]| {
+                let mut client_ok = true;
+                let mut on_tokens = |ids: &[u32]| -> bool {
                     let text_delta = decoder.push(&tok_cb, ids);
                     if !text_delta.is_empty() {
                         let (r, c) = parser.push(&text_delta);
-                        emit_chat_delta(&mut stream, &mut sent_role, r, c);
+                        if !emit_chat_delta(&mut stream, &mut sent_role, r, c) {
+                            client_ok = false;
+                            return false;
+                        }
                     }
+                    client_ok
                 };
 
                 match run_generation_stream(
@@ -875,7 +926,7 @@ fn handle_client(
                     }
                 }
             } else {
-                let mut noop = |_ids: &[u32]| {};
+                let mut noop = |_ids: &[u32]| true;
                 match run_generation_stream(
                     &mut guard,
                     &prompt_ids,
@@ -1162,5 +1213,24 @@ mod tests {
         let (r2, c2) = split_inkling_output(raw_closed);
         assert_eq!(r2.as_deref(), Some("done thinking"));
         assert_eq!(c2, "FINAL");
+    }
+
+    #[test]
+    fn validates_prompt_token_bounds_and_rejects_multi_batch() {
+        use super::{resolve_prompt_ids, validate_prompt_token_ids};
+        use inkling_core::config::Inkling2Config;
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::Tokenizer;
+
+        let vocab_sz = Inkling2Config::INKLING_2_MINI.vocab_size_unpadded as u32;
+        assert!(validate_prompt_token_ids(&[0, 42, vocab_sz - 1]).is_ok());
+        assert!(validate_prompt_token_ids(&[vocab_sz]).is_err());
+        assert!(validate_prompt_token_ids(&[999_999]).is_err());
+
+        let tok = Tokenizer::new(WordLevel::default());
+        let bad_tok = PromptInput::Tokens(vec![1, vocab_sz]);
+        assert!(resolve_prompt_ids(&bad_tok, &tok, false).is_err());
+        let multi = PromptInput::BatchTokens(vec![vec![1], vec![2]]);
+        assert!(resolve_prompt_ids(&multi, &tok, false).is_err());
     }
 }

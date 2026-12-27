@@ -955,6 +955,8 @@ __device__ __forceinline__ float d5_recompute_row_nvfp4_fp32(
             uint8_t byte_w = static_cast<uint8_t>(wp.x >> (8 * j));
             float2 wf = __half22float2(d5_decode_e2m1x2_h2(byte_w));
             float2 xf = __half22float2(__ldg(xh0 + j));
+            if (!isfinite(xf.x)) xf.x = 0.0f;
+            if (!isfinite(xf.y)) xf.y = 0.0f;
             blk = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, blk));
         }
         #pragma unroll
@@ -962,6 +964,8 @@ __device__ __forceinline__ float d5_recompute_row_nvfp4_fp32(
             uint8_t byte_w = static_cast<uint8_t>(wp.y >> (8 * j));
             float2 wf = __half22float2(d5_decode_e2m1x2_h2(byte_w));
             float2 xf = __half22float2(__ldg(xh1 + j));
+            if (!isfinite(xf.x)) xf.x = 0.0f;
+            if (!isfinite(xf.y)) xf.y = 0.0f;
             blk = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, blk));
         }
         acc32 = fmaf(blk, sc, acc32);
@@ -1143,9 +1147,11 @@ __global__ __launch_bounds__(128, 2) void d5_mlp_gate_up_swiglu_nvfp4_kernel(
                 vu = d5_recompute_row_nvfp4_fp32(uw2, uws, n_blks, x_h + (size_t)m * K, lane) * ou;
             }
             if (lane == 0) {
-                float gv = __bfloat162float(__float2bfloat16(vg));
-                float uv = __bfloat162float(__float2bfloat16(vu));
+                float gv = isfinite(vg) ? __bfloat162float(__float2bfloat16(vg)) : 0.0f;
+                float uv = isfinite(vu) ? __bfloat162float(__float2bfloat16(vu)) : 0.0f;
                 float sw = __bfloat162float(__float2bfloat16((gv / (1.0f + expf(-gv))) * uv));
+                if (!isfinite(sw)) sw = 0.0f;
+                sw = fminf(fmaxf(sw, -65504.0f), 65504.0f);
                 out_h[(size_t)m * N + row] = __float2half(sw);
             }
         }
@@ -2933,38 +2939,47 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
         return nullptr;
     }
 
-    // Scratchpads
-    cudaMalloc(&df->d_cur, D_BLOCK * D5_HIDDEN * sizeof(float));
-    cudaMalloc(&df->d_norm, D_BLOCK * D5_HIDDEN * 2);
-    cudaMalloc(&df->d_q, D_BLOCK * D5_Q_DIM * 2);
-    cudaMalloc(&df->d_k, D_BLOCK * D5_KV_DIM * 2);
-    cudaMalloc(&df->d_v, D_BLOCK * D5_KV_DIM * 2);
-    cudaMalloc(&df->d_attn, D_BLOCK * D5_Q_DIM * 2);
-    cudaMalloc(&df->d_wo, D_BLOCK * D5_HIDDEN * 2);
-    cudaMalloc(&df->d_gate, D_BLOCK * D5_INTER * 2);
-    cudaMalloc(&df->d_up, D_BLOCK * D5_INTER * 2);
-    cudaMalloc(&df->d_mlp, D_BLOCK * D5_HIDDEN * 2);
-    cudaMalloc(&df->d_draft_toks, D_BLOCK * sizeof(int32_t));
-    cudaMalloc(&df->v5_cat9216, D_BLOCK * 9216 * 2);
-    cudaMalloc(&df->v5_ctx_hid, D_BLOCK * D5_HIDDEN * 2);
-    cudaMalloc(&df->v5_delta_w, D_BLOCK * D5_CONV_PROJ * 2);
-    cudaMalloc(&df->v5_conv_out, D_BLOCK * D5_HIDDEN * 2);
-    cudaMalloc(&df->v5_part_out, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * D5_HEAD_DIM * sizeof(float));
-    cudaMalloc(&df->v5_part_m, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float));
-    cudaMalloc(&df->v5_part_l, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float));
-    cudaMalloc(&df->v5_hot_logits, (size_t)D5_DRAFT_POS * df->hot_vocab_n * sizeof(float));
-    cudaMalloc(&df->v5_topk_s1_vals, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(float));
-    cudaMalloc(&df->v5_topk_s1_ids, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(int32_t));
-    cudaMalloc(&df->v5_topk_vals, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(float));
-    cudaMalloc(&df->v5_topk_ids, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t));
-    cudaMalloc(&df->v5_h_proj, (size_t)D5_DRAFT_POS * D5_SEL_RANK * 2);
-    cudaMalloc(&df->v5_mean_margin, sizeof(float));
-    cudaMalloc(&df->d_v5_state, sizeof(D5DraftDynState));
-    cudaMallocHost(&df->h_v5_state, sizeof(D5DraftDynState));
-    cudaMalloc(&df->d_v5_out, sizeof(D5DraftOutput));
-    cudaMallocHost(&df->h_v5_out, sizeof(D5DraftOutput));
-    cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput));
-    cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
+    // Scratchpads (checked allocations before host memset!)
+    cudaError_t alloc_err = cudaSuccess;
+    #define D5_CHECK_ALLOC(call) do { cudaError_t _e = (call); if (_e != cudaSuccess && alloc_err == cudaSuccess) alloc_err = _e; } while (0)
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_cur, D_BLOCK * D5_HIDDEN * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_norm, D_BLOCK * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_q, D_BLOCK * D5_Q_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_k, D_BLOCK * D5_KV_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_v, D_BLOCK * D5_KV_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_attn, D_BLOCK * D5_Q_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_wo, D_BLOCK * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_gate, D_BLOCK * D5_INTER * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_up, D_BLOCK * D5_INTER * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_mlp, D_BLOCK * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_draft_toks, D_BLOCK * sizeof(int32_t)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_cat9216, D_BLOCK * 9216 * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_ctx_hid, D_BLOCK * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_delta_w, D_BLOCK * D5_CONV_PROJ * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_conv_out, D_BLOCK * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_out, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * D5_HEAD_DIM * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_m, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_l, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_hot_logits, (size_t)D5_DRAFT_POS * df->hot_vocab_n * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_s1_vals, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_s1_ids, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(int32_t)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_vals, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_ids, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_h_proj, (size_t)D5_DRAFT_POS * D5_SEL_RANK * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_mean_margin, sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_v5_state, sizeof(D5DraftDynState)));
+    D5_CHECK_ALLOC(cudaMallocHost(&df->h_v5_state, sizeof(D5DraftDynState)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_v5_out, sizeof(D5DraftOutput)));
+    D5_CHECK_ALLOC(cudaMallocHost(&df->h_v5_out, sizeof(D5DraftOutput)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput)));
+    D5_CHECK_ALLOC(cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput)));
+    #undef D5_CHECK_ALLOC
+    if (alloc_err != cudaSuccess || !df->h_v5_state || !df->h_v5_out || !df->h_v5_tree_out) {
+        fprintf(stderr, "[DFLASH2-V5] ERROR: scratch allocation failed: %s\n", cudaGetErrorString(alloc_err));
+        df->loaded = false;
+        delete df;
+        return nullptr;
+    }
     memset(df->h_v5_state, 0, sizeof(D5DraftDynState));
     memset(df->h_v5_out, 0, sizeof(D5DraftOutput));
     memset(df->h_v5_tree_out, 0, sizeof(D5TreeDraftOutput));
@@ -3341,8 +3356,15 @@ void dflash_draft_block8_conf(
         }
 
         // Single 92-byte D2H copy + single sync returns tokens, mean_margin, pos_probs[7], pos_margins[7].
-        cudaMemcpyAsync(df->h_v5_out, df->d_v5_out, sizeof(D5DraftOutput), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
+        cudaError_t cpy_err = cudaMemcpyAsync(df->h_v5_out, df->d_v5_out, sizeof(D5DraftOutput), cudaMemcpyDeviceToHost, stream);
+        cudaError_t sync_err = (cpy_err == cudaSuccess) ? cudaStreamSynchronize(stream) : cpy_err;
+        if (sync_err != cudaSuccess) {
+            fprintf(stderr, "[DFLASH2-V5] ERROR: draft sync/copy failed: %s\n", cudaGetErrorString(sync_err));
+            df->last_conf_valid = false;
+            for (int i = 0; i < D_BLOCK; ++i) out_draft_host[i] = anchor_tok;
+            if (out_mean_margin_host) *out_mean_margin_host = 0.0f;
+            return;
+        }
 
         memcpy(out_draft_host, df->h_v5_out->tokens, D_BLOCK * sizeof(int32_t));
         if (out_mean_margin_host) {
@@ -3354,7 +3376,13 @@ void dflash_draft_block8_conf(
         return;
     }
 
-    // Legacy 3-layer MTP/DFlash2 draft path
+    // Legacy 3-layer MTP/DFlash2 draft path: fail safe before launching attention if anchor_pos exceeds ctx_cap!
+    if (anchor_pos < 0 || anchor_pos >= df->ctx_cap) {
+        df->last_conf_valid = false;
+        for (int i = 0; i < D_BLOCK; ++i) out_draft_host[i] = anchor_tok;
+        if (out_mean_margin_host) *out_mean_margin_host = 0.0f;
+        return;
+    }
     dflash_build_block_input_kernel<<<D_BLOCK, 256, 0, stream>>>(
         target_embed, target_embed_norm, df->mask_embed, anchor_tok, df->d_cur);
 
@@ -3515,8 +3543,14 @@ int dflash_draft_tree_v5(
         }
     }
 
-    if (!df->d_v5_tree_out) cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput));
-    if (!df->h_v5_tree_out) cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
+    if (!df->d_v5_tree_out && cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput)) != cudaSuccess) {
+        df->last_conf_valid = false;
+        return 0;
+    }
+    if (!df->h_v5_tree_out && cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput)) != cudaSuccess) {
+        df->last_conf_valid = false;
+        return 0;
+    }
 
     // Build best-first DDTree immediately in the same stream using (v5_topk_ids, v5_topk_vals, v5_h_proj)
     d5_build_ddtree_dyn_kernel<<<1, 256, 0, stream>>>(
@@ -3525,8 +3559,13 @@ int dflash_draft_tree_v5(
         df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
         df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp());
 
-    cudaMemcpyAsync(df->h_v5_tree_out, df->d_v5_tree_out, sizeof(D5TreeDraftOutput), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    cudaError_t cpy_err = cudaMemcpyAsync(df->h_v5_tree_out, df->d_v5_tree_out, sizeof(D5TreeDraftOutput), cudaMemcpyDeviceToHost, stream);
+    cudaError_t sync_err = (cpy_err == cudaSuccess) ? cudaStreamSynchronize(stream) : cpy_err;
+    if (sync_err != cudaSuccess) {
+        fprintf(stderr, "[DFLASH2-V5] ERROR: tree draft sync/copy failed: %s\n", cudaGetErrorString(sync_err));
+        df->last_conf_valid = false;
+        return 0;
+    }
     memcpy(out_host, df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
     return out_host->node_count;
 }

@@ -189,8 +189,15 @@ impl Inkling2Config {
     /// Drafter sliding window size (tokens per sequence).
     pub const DFLASH2_SLIDING_WINDOW_SIZE: usize = 2048;
 
-    /// Global drafter KV pool cap (tokens across the 5 drafter layers).
+    /// Global drafter KV pool cap (legacy 3-layer DFlash2, tokens).
     pub const DFLASH2_GLOBAL_KV_CAP_TOKENS: usize = 32_768;
+
+    /// Global drafter KV pool cap for 5-layer `DFlash2DraftModel` (2 global layers, 3 SWA-2048 layers).
+    pub const DFLASH2_V5_GLOBAL_KV_CAP_TOKENS: usize = 263_168;
+
+    /// Number of global and local SWA layers in 5-layer `DFlash2DraftModel`.
+    pub const DFLASH2_V5_GLOBAL_LAYERS: usize = 2;
+    pub const DFLASH2_V5_LOCAL_LAYERS: usize = 3;
 
     /// Measured standard rank-64/16 BF16 ToggleLoRA adapter size (264 modules) = 87.47 MiB (`91,717,632` B).
     pub const DEFAULT_LORA_ADAPTER_BYTES: u64 = 91_717_632;

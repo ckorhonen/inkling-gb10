@@ -40,17 +40,20 @@ pub const GB10_VERIFY_WIDTHS_MS: [(usize, f64); 17] = [
     (16, 64.0),
     (24, 72.0),
     (32, 78.0),
-    (48, 86.0),
-    (64, 94.0),
-    (96, 102.0),
-    (128, 110.0),
-    (192, 122.0),
-    (256, 134.0),
+    (48, 82.0),
+    (64, 86.0),
+    (96, 94.0),
+    (128, 100.0),
+    (192, 110.0),
+    (256, 120.0),
 ];
 /// Calibrated Wave 9 (R212) 5-layer `dflash2-v5` draft latency (ms).
 pub const GB10_DRAFT_MS: f64 = 2.9;
 /// Expected per-token continuation acceptance probability for verbatim 12-gram SAM hits.
+#[allow(dead_code)]
 pub const SAM_CONTINUE_PROB: f64 = 0.94;
+/// Expected per-token continuation acceptance probability for verified repeating-record Graft hits (R214).
+pub const SAM_RECORD_GRAFT_CONTINUE_PROB: f64 = 0.985;
 /// Conservative continuation probability for non-record neural-prefix `gram12` extensions (prevents Code overshoot).
 pub const GRAM12_EXT_CONTINUE_PROB: f64 = 0.90;
 /// Maximum verify width for non-record neural-prefix `gram12` extensions.
@@ -1339,7 +1342,7 @@ impl RollingSuffixMatcher {
                             ext_probs[j] = base_probs[j];
                         }
                         for j in 0..rec_cont {
-                            ext_probs[k + j] = SAM_CONTINUE_PROB as f32;
+                            ext_probs[k + j] = SAM_RECORD_GRAFT_CONTINUE_PROB as f32;
                         }
                         return Some((draft, total_m, ext_probs));
                     }
@@ -1607,7 +1610,9 @@ fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<
 /// Maximum number of tokens that may be written past a saved prefix checkpoint
 /// without overwriting any live slot in the 2048-slot physical SWA ring
 /// (logical window = 1024, speculative overhang <= MAX_SAM_VERIFY_M = 16 -> 2048 - 1024 - 16 = 1008).
-pub const PREFIX_CACHE_MAX_DELTA: usize = 1008;
+/// Maximum tokens written past a prefix checkpoint before SWA-2048 could alias on `spec_m <= 256`
+/// (`768 + 256 = 1024 < 1025`, proven `unsat` in Z3 Theorem 09!).
+pub const PREFIX_CACHE_MAX_DELTA: usize = 768;
 
 /// Metadata for a single 0-ULP exact GPU prefix-cache checkpoint slot.
 #[derive(Debug, Clone, Default)]
@@ -1724,11 +1729,53 @@ pub struct InklingEngineRuntime {
     pub tokenizer: Tokenizer,
     pub digit_codec: DigitCodec,
     pub adapter_slots: BTreeMap<String, i32>,
+    pub max_lora_slots: usize,
+    #[allow(dead_code)]
     pub active_inplace_slot: i32,
     pub dflash_loaded: bool,
     pub drafter_kind: &'static str,
+    pub drafter_ctx_cap: usize,
     pub ddtree: bool,
     pub prefix_cache: PrefixCacheState,
+}
+
+/// Validate a proposed adapter alias against existing registrations and capacity.
+fn validate_new_adapter_alias(
+    alias: &str,
+    existing: &BTreeMap<String, i32>,
+    max_slots: usize,
+) -> Result<i32> {
+    anyhow::ensure!(!alias.trim().is_empty(), "adapter alias must be non-empty");
+    anyhow::ensure!(
+        alias != "base" && alias != "Inkling-2-Mini",
+        "adapter alias '{}' is reserved for the base model",
+        alias
+    );
+    anyhow::ensure!(
+        !existing.contains_key(alias),
+        "duplicate adapter alias '{}' is already loaded",
+        alias
+    );
+    let slot = existing.len();
+    anyhow::ensure!(
+        slot < max_slots,
+        "adapter pool full ({}/{} slots used); cannot load '{}'",
+        slot,
+        max_slots,
+        alias
+    );
+    Ok(slot as i32)
+}
+
+/// Strict model/adapter alias resolution (unknown names fail closed with `Err`).
+fn resolve_adapter_slot_strict(model_name: &str, existing: &BTreeMap<String, i32>) -> Result<i32> {
+    if model_name == "base" || model_name == "Inkling-2-Mini" {
+        return Ok(-1);
+    }
+    existing
+        .get(model_name)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("unknown model or adapter '{}'", model_name))
 }
 
 /// Returns true when `INKLING_DDTREE=1` is set in the environment.
@@ -1975,9 +2022,11 @@ impl InklingEngineRuntime {
             tokenizer,
             digit_codec,
             adapter_slots: BTreeMap::new(),
+            max_lora_slots: max_loras as usize,
             active_inplace_slot: -1,
             dflash_loaded: false,
             drafter_kind: "none",
+            drafter_ctx_cap: 0,
             ddtree: ddtree_env_enabled(),
             prefix_cache: PrefixCacheState::default(),
         })
@@ -2074,6 +2123,7 @@ impl InklingEngineRuntime {
         self.gpu.upload_dflash2_v5(&up, ctx_cap)?;
         self.dflash_loaded = true;
         self.drafter_kind = "dflash2-v5-fp8";
+        self.drafter_ctx_cap = ctx_cap.max(0) as usize;
         eprintln!(
             "[DFLASH2-V5] Loaded 5-layer FP8 DFlash2DraftModel + {}-token FP8 hot-vocab head (ctx_cap={}, mask_id={}, softcap={:.1}) in {:.2}s",
             if hot_ids.is_empty() { 200_058 } else { hot_ids.len() },
@@ -2139,6 +2189,7 @@ impl InklingEngineRuntime {
         self.gpu.upload_dflash(&up, ctx_cap)?;
         self.dflash_loaded = true;
         self.drafter_kind = "dflash2-v3-mtp";
+        self.drafter_ctx_cap = ctx_cap.max(0) as usize;
         eprintln!(
             "[DFLASH2] Loaded 3-layer MTP/DFlash2 drafter + {}-token FP8 hot-vocab head (ctx_cap={}) in {:.2}s",
             if hot_ids.is_empty() { 200_058 } else { hot_ids.len() },
@@ -2149,10 +2200,17 @@ impl InklingEngineRuntime {
     }
 
     /// Load a 264-module `.ilora` fine-tune into a resident GB10 GPU slot.
+    /// Rejects duplicate/reserved aliases, pool overflow, non-finite scales, invalid ranks, and missing tensors
+    /// BEFORE uploading any bytes to GPU, publishing the alias atomically only after full upload succeeds.
     pub fn load_ilora(&mut self, alias: &str, ilora_path: &Path) -> Result<i32> {
-        let slot = self.adapter_slots.len() as i32;
+        let slot = validate_new_adapter_alias(alias, &self.adapter_slots, self.max_lora_slots)?;
         let t0 = Instant::now();
         let bundle = IloraBundle::open((slot + 1) as u32, ilora_path)?;
+        anyhow::ensure!(
+            !bundle.modules.is_empty(),
+            "adapter '{}' contains zero LoRA modules",
+            alias
+        );
 
         let attn_suffixes = [
             "attn.wq_du.weight",
@@ -2176,28 +2234,58 @@ impl InklingEngineRuntime {
             "controllers.mlp.gain_weight",
         ];
 
-        let mut uploaded = 0usize;
+        // Phase 1: Validate every module descriptor and tensor payload BEFORE mutating GPU state.
+        let mut uploads: Vec<(bool, i32, i32, i32, f32, &[u8], &[u8])> = Vec::new();
         for phys in 0..24 {
             for (si, suf) in attn_suffixes.iter().enumerate() {
                 let key = format!("model.llm.layers.{}.{}", phys, suf);
                 if let Some(m) = bundle.modules.get(&key) {
+                    anyhow::ensure!(
+                        m.scale.is_finite(),
+                        "adapter '{}' module {} has non-finite scale {}",
+                        alias, key, m.scale
+                    );
+                    anyhow::ensure!(
+                        m.rank > 0 && m.rank <= 64,
+                        "adapter '{}' module {} has invalid attention rank {} (must be 1..=64)",
+                        alias, key, m.rank
+                    );
                     let a = bundle.tensor_bytes(&m.a_key)?;
                     let b = bundle.tensor_bytes(&m.b_key)?;
-                    self.gpu.upload_lora_module(slot, false, phys as i32, si as i32, m.rank as i32, m.scale, a, b)?;
-                    uploaded += 1;
+                    uploads.push((false, phys as i32, si as i32, m.rank as i32, m.scale, a, b));
                 }
             }
             if (6..18).contains(&phys) {
                 for (si, suf) in ctrl_suffixes.iter().enumerate() {
                     let key = format!("model.llm.layers.{}.{}", phys, suf);
                     if let Some(m) = bundle.modules.get(&key) {
+                        anyhow::ensure!(
+                            m.scale.is_finite(),
+                            "adapter '{}' module {} has non-finite scale {}",
+                            alias, key, m.scale
+                        );
+                        anyhow::ensure!(
+                            m.rank > 0 && m.rank <= 16,
+                            "adapter '{}' module {} has invalid controller rank {} (must be 1..=16)",
+                            alias, key, m.rank
+                        );
                         let a = bundle.tensor_bytes(&m.a_key)?;
                         let b = bundle.tensor_bytes(&m.b_key)?;
-                        self.gpu.upload_lora_module(slot, true, phys as i32, si as i32, m.rank as i32, m.scale, a, b)?;
-                        uploaded += 1;
+                        uploads.push((true, phys as i32, si as i32, m.rank as i32, m.scale, a, b));
                     }
                 }
             }
+        }
+        anyhow::ensure!(
+            !uploads.is_empty(),
+            "adapter '{}' matched zero Inkling-2-Mini ToggleLoRALinear modules",
+            alias
+        );
+
+        // Phase 2: Upload validated tensors into the fresh GPU slot, then publish mapping atomically.
+        let uploaded = uploads.len();
+        for (is_ctrl, phys, si, rank, scale, a, b) in uploads {
+            self.gpu.upload_lora_module(slot, is_ctrl, phys, si, rank, scale, a, b)?;
         }
 
         self.adapter_slots.insert(alias.to_string(), slot);
@@ -2214,20 +2302,17 @@ impl InklingEngineRuntime {
         Ok(slot)
     }
 
-    pub fn resolve_slot(&self, model_name: &str) -> i32 {
-        if model_name == "base" || model_name == "Inkling-2-Mini" {
-            return -1;
-        }
-        *self.adapter_slots.get(model_name).unwrap_or(&-1)
+    pub fn resolve_slot(&self, model_name: &str) -> Result<i32> {
+        resolve_adapter_slot_strict(model_name, &self.adapter_slots)
     }
 
-    /// Hot-swap active in-place BF16 delta adapter in ~12 ms (or -1 to restore exact Base).
-    pub fn swap_inplace(&mut self, slot: i32) -> Result<f64> {
-        let t0 = Instant::now();
-        self.gpu.swap_inplace_adapter(slot)?;
-        self.active_inplace_slot = slot;
-        self.prefix_cache.invalidate_all();
-        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    /// Disabled in-place BF16 delta swap: BF16 merge/unmerge is mathematically irreversible and
+    /// diverges from immutable `PICO12` weights. Always keep base immutable and route via SGMV.
+    #[allow(dead_code)]
+    pub fn swap_inplace(&mut self, _slot: i32) -> Result<f64> {
+        anyhow::bail!(
+            "in-place BF16 LoRA mutation is disabled to keep base weights strictly immutable (BF16 merge/unmerge is irreversible and diverges from PICO12); route per-request via resident Multi-LoRA SGMV"
+        )
     }
 
     /// Run exact teacher-forced prefill on `tokens` and return `(next_argmax, logits_f32 [200058])`.
@@ -2386,435 +2471,28 @@ impl InklingEngineRuntime {
         enable_sam: bool,
         enable_ddtree: bool,
     ) -> Result<SpecDecodeMetrics> {
-        anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
-        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
-        self.prefix_cache.invalidate_all();
-        self.gpu.reset_kv()?;
-
-        // 1. Fast M=8 chunked prefill, injecting all prompt target features into DFlash2 KV cache!
-        let t0 = Instant::now();
-        let n = prompt_tokens.len();
-        let mut pos = 0usize;
-        while n - pos >= 64 {
-            let chunk = (n - pos - 1).min(1024);
-            self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, true)?;
-            pos += chunk;
-        }
-        let mut argmax = [0u32; 8];
-        let mut last_chunk_len = 1usize;
-        while pos < n {
-            let chunk = (n - pos).min(8);
-            let is_last = pos + chunk == n;
-            self.gpu.forward_batch(
-                &prompt_tokens[pos..pos + chunk],
-                pos,
-                adapter_slot,
-                is_last,
-                false,
-                true, // inject prompt target features into 3-layer DFlash2 KV cache!
-                if is_last { Some(&mut argmax[..chunk]) } else { None },
-            )?;
-            last_chunk_len = chunk;
-            pos += chunk;
-        }
-
-        let mut anchor_tok = argmax[last_chunk_len - 1];
-        let mut last_f_rnn_idx = last_chunk_len - 1;
-        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let mut history: Vec<u32> = Vec::with_capacity(n + max_new_tokens);
-        history.extend_from_slice(prompt_tokens);
-        history.push(anchor_tok);
-        let mut sam = RollingSuffixMatcher::new();
-        if enable_sam {
-            sam.sync_before_query_with_digits(&history, &self.digit_codec);
-        }
-
-        let mut out = Vec::with_capacity(max_new_tokens);
-        out.push(anchor_tok);
-        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
-
-        let mut verify_steps = 0usize;
-        let mut total_accepted = 0usize;
-        let mut total_verify_m = 0usize;
-        let mut sam_hits = 0usize;
-        let mut sam_streak = 0usize;
-        let mut non_sam_streak = 0usize;
-        let mut total_draft_ms = 0.0f64;
-        let mut total_verify_ms = 0.0f64;
-        let mut accepted_ema = 5.0f64; // optimistic warm start (M=8)
-
-        let sam_cap_m = if self.drafter_kind == "dflash2-v5-fp8" {
-            sam_max_m_env()
-        } else {
-            MAX_VERIFY_M
-        };
-        let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
-        let ddtree_active = enable_ddtree && self.drafter_kind == "dflash2-v5-fp8";
-        let t_dec = Instant::now();
-        while out.len() < max_new_tokens && anchor_tok != eos {
-            // 2. Propose candidate tokens: O(1) hash-indexed 12-gram SAM-16 first, else DDTree/DFlash2!
-            let td = Instant::now();
-            let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
-            let mut sam_len = 0usize;
-            let mut used_sam = false;
-            let mut used_sam_record = false;
-            let mut mean_margin = 0.0f32;
-            let mut tree_opt = None;
-            if enable_sam {
-                sam.sync_before_query_with_digits(&history, &self.digit_codec);
-                if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
-                    draft_block = sam_draft;
-                    sam_len = len;
-                    used_sam = true;
-                    sam_hits += 1;
-                } else if sam_record_enabled() {
-                    if let Some((rec_draft, len)) = sam.match_repeating_record_16(
-                        &history,
-                        anchor_tok,
-                        &self.digit_codec,
-                        sam_cap_m,
-                    ) {
-                        draft_block = rec_draft;
-                        sam_len = len;
-                        used_sam = true;
-                        used_sam_record = true;
-                        sam_hits += 1;
-                    }
-                }
-            }
-            if !used_sam {
-                if ddtree_active {
-                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes())?;
-                    mean_margin = tree.mean_margin;
-                    tree_opt = Some(tree);
-                } else {
-                    let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
-                    draft_block[..8].copy_from_slice(&toks);
-                    mean_margin = margin;
-                }
-            }
-            total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-
-            let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
-            let tokens_left = max_new_tokens.saturating_sub(out.len());
-
-            // R20.9e (`LoopFill`): probe SAM/Graft on the primary path of a branching DDTree before tree verify.
-            let mut tree_graft_m: Option<usize> = None;
-            if enable_sam && sam_cap_m > MAX_VERIFY_M {
-                if let Some(tree) = tree_opt.as_ref().filter(|t| !t.is_linear() && tokens_left > 2) {
-                    let (prim_toks, prim_probs, prim_len) = extract_tree_primary_path(tree);
-                    if prim_len == 8 {
-                        if let Some((ext_draft, ext_len, ext_probs)) = sam.extend_neural_draft_16_with_digits(
-                            &history,
-                            &prim_toks,
-                            Some(&prim_probs),
-                            None,
-                            vcap_calibrated_enabled(),
-                            Some(&self.digit_codec),
-                            remaining.min(sam_cap_m),
-                        ) {
-                            let ext_cap = cap_verify_m_for_pos(pos, remaining.min(ext_len), max_kv_toks);
-                            let mut best_m = 1usize;
-                            let mut best_tps = -1.0f64;
-                            for &m in &GRAPH_VERIFY_WIDTHS {
-                                if m > ext_cap {
-                                    break;
-                                }
-                                let tps = expected_accept_from_probs(&ext_probs, m)
-                                    / (GB10_DRAFT_MS + gb10_verify_latency_ms(m));
-                                if tps > best_tps {
-                                    best_tps = tps;
-                                    best_m = m;
-                                }
-                            }
-                            let tree_exp_acc: f64 = tree.probs[..tree.node_count]
-                                .iter()
-                                .map(|&p| if p.is_finite() { p.clamp(0.0, 1.0) as f64 } else { 0.0 })
-                                .sum();
-                            let tree_tps = tree_exp_acc / (GB10_DRAFT_MS + gb10_verify_latency_ms(tree.node_count));
-                            if best_m >= 12 && best_tps > tree_tps * 1.05 {
-                                draft_block = ext_draft;
-                                tree_graft_m = Some(best_m);
-                                tree_opt = None;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // R16-B: Branching DDTree path (only when drafted tree actually branches, enough tokens remain, and stays inside one split bucket & KV budget!).
-            if let Some(tree) = tree_opt.as_ref().filter(|t| {
-                if t.is_linear() || tokens_left <= 2 {
-                    return false;
-                }
-                let max_d = t.depth[..t.node_count].iter().copied().max().unwrap_or(0) as usize;
-                span_stays_in_split_bucket(pos, max_d + 1, max_kv_toks)
-            }) {
-                let verify_m = tree.node_count;
-                let tv = Instant::now();
-                let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
-                self.gpu.forward_tree(
-                    tree,
-                    pos,
-                    adapter_slot,
-                    true,
-                    Some(&mut target_preds[..verify_m]),
-                )?;
-                total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
-                verify_steps += 1;
-                total_verify_m += verify_m;
-
-                let (mut win_path, mut bonus_tok) = walk_tree_greedy_accept(
-                    &tree.parent,
-                    &tree.tokens,
-                    &target_preds,
-                    verify_m,
-                );
-                if win_path.len() > tokens_left {
-                    win_path.truncate(tokens_left.max(1));
-                    bonus_tok = target_preds[win_path[win_path.len() - 1] as usize];
-                }
-                let accepted = win_path.len();
-                accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
-                non_sam_streak += 1;
-                if non_sam_streak >= 2 {
-                    sam_streak = 0;
-                }
-
-                self.gpu.commit_tree_state(&win_path, pos, true)?;
-                pos += accepted;
-                last_f_rnn_idx = accepted - 1;
-                total_accepted += accepted;
-
-                let mut hit_eos = false;
-                for &node_idx in &win_path[1..] {
-                    if out.len() >= max_new_tokens { break; }
-                    let tok = tree.tokens[node_idx as usize];
-                    out.push(tok);
-                    history.push(tok);
-                    if tok == eos { hit_eos = true; break; }
-                }
-                if !hit_eos && out.len() < max_new_tokens {
-                    out.push(bonus_tok);
-                    history.push(bonus_tok);
-                    if bonus_tok == eos { hit_eos = true; }
-                }
-                anchor_tok = bonus_tok;
-                if hit_eos { break; }
-                continue;
-            }
-
-            // Linear fast-path: SAM-64, linear DFlash2 (+ neural-prefix continuation retrieval), LoopFill graft, OR degenerate-linear DDTree.
-            let verify_m = if let Some(gm) = tree_graft_m {
-                gm
-            } else if let Some(tree) = tree_opt.as_ref() {
-                let n = tree.node_count.min(MAX_SAM_VERIFY_M);
-                draft_block[..n].copy_from_slice(&tree.tokens[..n]);
-                if enable_sam && sam_cap_m > MAX_VERIFY_M && n == 8 {
-                    let mut neural8 = [anchor_tok; 8];
-                    neural8.copy_from_slice(&tree.tokens[..8]);
-                    let mut lin_probs = [0.0f32; 7];
-                    for i in 0..7 {
-                        let par_p = if tree.probs[i].is_finite() { tree.probs[i].max(1e-6) } else { 1.0 };
-                        let cur_p = if tree.probs[i + 1].is_finite() { tree.probs[i + 1] } else { 0.0 };
-                        lin_probs[i] = (cur_p / par_p).clamp(0.0, 1.0);
-                    }
-                    if let Some((ext_draft, ext_len, ext_probs)) = sam.extend_neural_draft_16_with_digits(
-                        &history,
-                        &neural8,
-                        Some(&lin_probs),
-                        None,
-                        vcap_calibrated_enabled(),
-                        Some(&self.digit_codec),
-                        remaining.min(sam_cap_m),
-                    ) {
-                        draft_block = ext_draft;
-                        let ext_cap = cap_verify_m_for_pos(pos, remaining.min(ext_len), max_kv_toks);
-                        let mut best_m = 1usize;
-                        let mut best_tps = -1.0f64;
-                        for &m in &GRAPH_VERIFY_WIDTHS {
-                            if m > ext_cap {
-                                break;
-                            }
-                            let exp_acc = expected_accept_from_probs(&ext_probs, m);
-                            let tps = exp_acc / (GB10_DRAFT_MS + gb10_verify_latency_ms(m));
-                            if tps > best_tps {
-                                best_tps = tps;
-                                best_m = m;
-                            }
-                        }
-                        best_m
-                    } else {
-                        cap_verify_m_for_pos(pos, remaining.min(n), max_kv_toks)
-                    }
-                } else {
-                    cap_verify_m_for_pos(pos, remaining.min(n), max_kv_toks)
-                }
-            } else {
-                let (pos_probs, pos_margins) = if !used_sam {
-                    (
-                        self.gpu.dflash_last_draft_confidences(),
-                        self.gpu.dflash_last_draft_margins(),
-                    )
-                } else {
-                    (None, None)
-                };
-                if !used_sam && enable_sam && sam_cap_m > MAX_VERIFY_M {
-                    let mut neural8 = [anchor_tok; 8];
-                    neural8.copy_from_slice(&draft_block[..8]);
-                    if let Some((ext_draft, ext_len, ext_probs)) = sam.extend_neural_draft_16_with_digits(
-                        &history,
-                        &neural8,
-                        pos_probs.as_ref().map(|p| p.as_slice()),
-                        pos_margins.as_ref().map(|m| m.as_slice()),
-                        vcap_calibrated_enabled(),
-                        Some(&self.digit_codec),
-                        remaining.min(sam_cap_m),
-                    ) {
-                        // neural-prefix extension
-                        draft_block = ext_draft;
-                        let ext_cap = cap_verify_m_for_pos(pos, remaining.min(ext_len), max_kv_toks);
-                        let mut best_m = 1usize;
-                        let mut best_tps = -1.0f64;
-                        for &m in &GRAPH_VERIFY_WIDTHS {
-                            if m > ext_cap {
-                                break;
-                            }
-                            let exp_acc = expected_accept_from_probs(&ext_probs, m);
-                            let tps = exp_acc / (GB10_DRAFT_MS + gb10_verify_latency_ms(m));
-                            if tps > best_tps {
-                                best_tps = tps;
-                                best_m = m;
-                            }
-                        }
-                        best_m
-                    } else {
-                        let desired = select_adaptive_verify_width_specdec_cal(
-                            accepted_ema,
-                            false,
-                            mean_margin,
-                            pos_probs.as_ref().map(|p| p.as_slice()),
-                            pos_margins.as_ref().map(|m| m.as_slice()),
-                            vcap_calibrated_enabled(),
-                            remaining.min(MAX_VERIFY_M),
-                        );
-                        cap_verify_m_for_pos(pos, desired, max_kv_toks)
-                    }
-                } else {
-                    let step_sam_cap = if used_sam_record {
-                        match sam_streak {
-                            0 => sam_cap_m.min(64),
-                            _ => sam_cap_m,
-                        }
-                    } else {
-                        match sam_streak {
-                            0 => sam_cap_m.min(16),
-                            1 => sam_cap_m.min(64),
-                            _ => sam_cap_m,
-                        }
-                    };
-                    let max_step_m = if used_sam { step_sam_cap.min(sam_len) } else { MAX_VERIFY_M };
-                    let desired = select_adaptive_verify_width_specdec_cal(
-                        accepted_ema,
-                        used_sam,
-                        mean_margin,
-                        pos_probs.as_ref().map(|p| p.as_slice()),
-                        pos_margins.as_ref().map(|m| m.as_slice()),
-                        vcap_calibrated_enabled(),
-                        remaining.min(max_step_m),
-                    );
-                    cap_verify_m_for_pos(pos, desired, max_kv_toks)
-                }
-            };
-
-            // 3. Run ONE CUDA-Graph-captured M-token target verification step (with exact SConv4 history!)
-            let tv = Instant::now();
-            let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
-            self.gpu.forward_batch(
-                &draft_block[..verify_m],
-                pos,
-                adapter_slot,
-                true,
-                true,  // capture exact per-step SConv4 state snapshots!
-                false, // commit_spec_state injects ONLY accepted tokens!
-                Some(&mut target_preds[..verify_m]),
-            )?;
-            total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
-            verify_steps += 1;
-            total_verify_m += verify_m;
-
-            // 4. Find longest exact greedy match `a in [1..=verify_m]`
-            let mut accepted = 1usize;
-            while accepted < verify_m && target_preds[accepted - 1] == draft_block[accepted] {
-                accepted += 1;
-            }
-            let bonus_tok = target_preds[accepted - 1];
-            accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
-            if used_sam {
-                if accepted >= 14 || (accepted == verify_m && verify_m >= 8) {
-                    sam_streak = (sam_streak + 1).min(4);
-                    non_sam_streak = 0;
-                } else {
-                    sam_streak = 0;
-                }
-            } else {
-                non_sam_streak += 1;
-                if non_sam_streak >= 2 {
-                    sam_streak = 0;
-                }
-            }
-
-            // 5. Exact fused 48-visit SConv4 rollback to `accepted - 1` + inject ONLY accepted features!
-            self.gpu.commit_spec_state(accepted, pos)?;
-            pos += accepted;
-            last_f_rnn_idx = accepted - 1;
-            total_accepted += accepted;
-
-            // Append verified draft tokens draft_block[1..accepted] + bonus_tok
-            let mut hit_eos = false;
-            for &tok in &draft_block[1..accepted] {
-                if out.len() >= max_new_tokens { break; }
-                out.push(tok);
-                history.push(tok);
-                if tok == eos { hit_eos = true; break; }
-            }
-            if !hit_eos && out.len() < max_new_tokens {
-                out.push(bonus_tok);
-                history.push(bonus_tok);
-                if bonus_tok == eos { hit_eos = true; }
-            }
-            anchor_tok = bonus_tok;
-            if hit_eos { break; }
-        }
-
-        let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
-        let decode_tps = if out.len() > 1 {
-            (out.len() - 1) as f64 / dec_s
-        } else {
-            1000.0 / ttft_ms.max(1e-3)
-        };
-        let mean_accept_len = if verify_steps > 0 {
-            total_accepted as f64 / verify_steps as f64
-        } else {
-            1.0
-        };
-        let mean_verify_m = if verify_steps > 0 {
-            total_verify_m as f64 / verify_steps as f64
-        } else {
-            8.0
-        };
-
+        let mut noop = |_ids: &[u32]| true;
+        let (res, verify_steps) = self.generate_speculative_core(
+            prompt_tokens,
+            max_new_tokens,
+            adapter_slot,
+            false, // non-streaming callers start clean with reset_kv
+            false,
+            enable_sam,
+            enable_ddtree,
+            None,
+            &mut noop,
+        )?;
         Ok(SpecDecodeMetrics {
-            generated_tokens: out,
-            ttft_ms,
-            decode_tps,
-            mean_accept_len,
-            mean_verify_m,
+            generated_tokens: res.generated_tokens,
+            ttft_ms: res.ttft_ms,
+            decode_tps: res.decode_tps,
+            mean_accept_len: res.mean_accept_len.unwrap_or(1.0),
+            mean_verify_m: res.mean_verify_m.unwrap_or(8.0),
             verify_steps,
-            sam_hits,
-            mean_draft_ms: if verify_steps > 0 { total_draft_ms / verify_steps as f64 } else { 0.0 },
-            mean_verify_ms: if verify_steps > 0 { total_verify_ms / verify_steps as f64 } else { 0.0 },
+            sam_hits: res.sam_hits,
+            mean_draft_ms: res.mean_draft_ms,
+            mean_verify_ms: res.mean_verify_ms,
         })
     }
 
@@ -2829,17 +2507,20 @@ impl InklingEngineRuntime {
         let mut pos = start_pos;
         while end_pos.saturating_sub(pos) >= 64 {
             let chunk = (end_pos - pos).min(1024);
-            self.gpu.prefill_chunk(
+            if let Err(e) = self.gpu.prefill_chunk(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
                 adapter_slot,
                 inject_dflash_ctx,
-            )?;
+            ) {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
             pos += chunk;
         }
         while pos < end_pos {
             let chunk = (end_pos - pos).min(8);
-            self.gpu.forward_batch(
+            if let Err(e) = self.gpu.forward_batch(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
                 adapter_slot,
@@ -2847,7 +2528,10 @@ impl InklingEngineRuntime {
                 false,
                 inject_dflash_ctx,
                 None,
-            )?;
+            ) {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
             pos += chunk;
         }
         Ok(())
@@ -2862,41 +2546,58 @@ impl InklingEngineRuntime {
         adapter_slot: i32,
         cache_salt: Option<&str>,
         inject_dflash_ctx: bool,
+        use_prefix_cache: bool,
     ) -> Result<(u32, usize, usize)> {
         let n = prompt_tokens.len();
         let mut cached_prompt_tokens = 0usize;
         let mut pos = 0usize;
 
-        if let Some((slot_idx, hit_len)) =
-            self.prefix_cache.find_best_hit(prompt_tokens, adapter_slot, cache_salt)
-        {
-            self.gpu.restore_prefix_ckpt(slot_idx as i32)?;
-            self.prefix_cache.on_restore(slot_idx);
-            pos = hit_len;
-            cached_prompt_tokens = hit_len;
+        if use_prefix_cache {
+            if let Some((slot_idx, hit_len)) =
+                self.prefix_cache.find_best_hit(prompt_tokens, adapter_slot, cache_salt)
+            {
+                if let Err(e) = self.gpu.restore_prefix_ckpt(slot_idx as i32) {
+                    self.prefix_cache.invalidate_all();
+                    return Err(e.into());
+                }
+                self.prefix_cache.on_restore(slot_idx);
+                pos = hit_len;
+                cached_prompt_tokens = hit_len;
+            } else {
+                self.prefix_cache.invalidate_all();
+                self.gpu.reset_kv()?;
+            }
         } else {
-            self.gpu.reset_kv()?;
             self.prefix_cache.invalidate_all();
+            self.gpu.reset_kv()?;
         }
 
-        if n >= 256 {
+        if use_prefix_cache && n >= 256 {
             let mid = n - 128;
             if pos < mid {
                 self.prefill_range(prompt_tokens, pos, mid, adapter_slot, inject_dflash_ctx)?;
                 pos = mid;
-                self.gpu.save_prefix_ckpt(1)?;
+                if let Err(e) = self.gpu.save_prefix_ckpt(1) {
+                    self.prefix_cache.invalidate_all();
+                    return Err(e.into());
+                }
                 self.prefix_cache.record_save(1, &prompt_tokens[..mid], adapter_slot, cache_salt);
             }
         }
 
-        if n >= 2 && pos < n - 1 {
+        if use_prefix_cache && n >= 2 && pos < n - 1 {
             self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
-            self.gpu.save_prefix_ckpt(0)?;
+            if let Err(e) = self.gpu.save_prefix_ckpt(0) {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
             self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
+        } else if !use_prefix_cache && n > 1 {
+            self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
         }
 
         let mut argmax = [0u32; 1];
-        self.gpu.forward_batch(
+        if let Err(e) = self.gpu.forward_batch(
             &prompt_tokens[n - 1..n],
             n - 1,
             adapter_slot,
@@ -2904,7 +2605,15 @@ impl InklingEngineRuntime {
             false,
             inject_dflash_ctx,
             Some(&mut argmax),
-        )?;
+        ) {
+            self.prefix_cache.invalidate_all();
+            return Err(e.into());
+        }
+        // Fail closed before emitting the first token if any KV12S spill pool overflowed during prefill.
+        if let Err(e) = self.gpu.check_kv12s_overflow() {
+            self.prefix_cache.invalidate_all();
+            return Err(e.into());
+        }
         Ok((argmax[0], 0, cached_prompt_tokens))
     }
 
@@ -2916,12 +2625,12 @@ impl InklingEngineRuntime {
         adapter_slot: i32,
         ignore_eos: bool,
         cache_salt: Option<&str>,
-        on_tokens: &mut dyn FnMut(&[u32]),
+        on_tokens: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Result<StreamGenResult> {
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
         let t0 = Instant::now();
         let (mut cur_tok, _last_f_rnn_idx, cached_prompt_tokens) =
-            self.prefill_prompt_with_prefix_cache(prompt_tokens, adapter_slot, cache_salt, false)?;
+            self.prefill_prompt_with_prefix_cache(prompt_tokens, adapter_slot, cache_salt, false, true)?;
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let n = prompt_tokens.len();
@@ -2945,18 +2654,21 @@ impl InklingEngineRuntime {
         let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
         let mut out = Vec::with_capacity(max_new_tokens);
         out.push(cur_tok);
-        on_tokens(&[cur_tok]);
+        let mut client_ok = on_tokens(&[cur_tok]);
         let mut hit_eos = !ignore_eos && cur_tok == eos;
 
         let t_dec = Instant::now();
         let mut pos = n;
-        while out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
+        while client_ok && out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
             let tok_arr = [cur_tok];
             let mut pred = [0u32; 1];
-            self.gpu.forward_batch(&tok_arr, pos, adapter_slot, true, false, false, Some(&mut pred))?;
+            if let Err(e) = self.gpu.forward_batch(&tok_arr, pos, adapter_slot, true, false, false, Some(&mut pred)) {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
             cur_tok = pred[0];
             out.push(cur_tok);
-            on_tokens(&[cur_tok]);
+            client_ok = on_tokens(&[cur_tok]);
             pos += 1;
             if !ignore_eos && cur_tok == eos {
                 hit_eos = true;
@@ -2985,7 +2697,7 @@ impl InklingEngineRuntime {
         })
     }
 
-    /// True token-streaming DFlash2 + SAM-16 (+ optional DDTree) speculative decode
+    /// True token-streaming DFlash2 + SAM (+ optional DDTree) speculative decode
     /// with 0-ULP `cache_salt`-isolated prefix caching and `ignore_eos` support.
     pub fn generate_speculative_stream(
         &mut self,
@@ -2994,34 +2706,72 @@ impl InklingEngineRuntime {
         adapter_slot: i32,
         ignore_eos: bool,
         cache_salt: Option<&str>,
-        on_tokens: &mut dyn FnMut(&[u32]),
+        on_tokens: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Result<StreamGenResult> {
+        let enable_ddtree = self.ddtree;
+        let (res, _verify_steps) = self.generate_speculative_core(
+            prompt_tokens,
+            max_new_tokens,
+            adapter_slot,
+            true,
+            ignore_eos,
+            true,
+            enable_ddtree,
+            cache_salt,
+            on_tokens,
+        )?;
+        Ok(res)
+    }
+
+    /// Unified speculative decode state machine (single source of truth for streaming & non-streaming callers).
+    #[allow(clippy::too_many_arguments)]
+    fn generate_speculative_core(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        use_prefix_cache: bool,
+        ignore_eos: bool,
+        enable_sam: bool,
+        enable_ddtree: bool,
+        cache_salt: Option<&str>,
+        on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    ) -> Result<(StreamGenResult, usize)> {
         anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
-        let enable_sam = true;
-        let enable_ddtree = self.ddtree;
 
         let t0 = Instant::now();
         let (mut anchor_tok, mut last_f_rnn_idx, cached_prompt_tokens) =
-            self.prefill_prompt_with_prefix_cache(prompt_tokens, adapter_slot, cache_salt, true)?;
+            self.prefill_prompt_with_prefix_cache(
+                prompt_tokens,
+                adapter_slot,
+                cache_salt,
+                true,
+                use_prefix_cache,
+            )?;
         let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let n = prompt_tokens.len();
         if max_new_tokens == 0 {
-            self.prefix_cache.update_max_written(n);
-            return Ok(StreamGenResult {
-                generated_tokens: Vec::new(),
-                ttft_ms,
-                decode_tps: 0.0,
-                mean_accept_len: Some(1.0),
-                mean_verify_m: Some(1.0),
-                sam_hits: 0,
-                ext_hits: 0,
-                mean_draft_ms: 0.0,
-                mean_verify_ms: 0.0,
-                cached_prompt_tokens,
-                hit_eos: false,
-            });
+            if use_prefix_cache {
+                self.prefix_cache.update_max_written(n);
+            }
+            return Ok((
+                StreamGenResult {
+                    generated_tokens: Vec::new(),
+                    ttft_ms,
+                    decode_tps: 0.0,
+                    mean_accept_len: Some(1.0),
+                    mean_verify_m: Some(1.0),
+                    sam_hits: 0,
+                    ext_hits: 0,
+                    mean_draft_ms: 0.0,
+                    mean_verify_ms: 0.0,
+                    cached_prompt_tokens,
+                    hit_eos: false,
+                },
+                0,
+            ));
         }
 
         let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
@@ -3035,7 +2785,7 @@ impl InklingEngineRuntime {
 
         let mut out = Vec::with_capacity(max_new_tokens);
         out.push(anchor_tok);
-        on_tokens(&[anchor_tok]);
+        let mut client_ok = on_tokens(&[anchor_tok]);
         let mut hit_eos = !ignore_eos && anchor_tok == eos;
 
         let mut pos = n;
@@ -3050,23 +2800,22 @@ impl InklingEngineRuntime {
         let mut total_draft_ms = 0.0f64;
         let mut total_verify_ms = 0.0f64;
         let mut accepted_ema = 5.0f64;
-        let sam_cap_m = if self.drafter_kind == "dflash2-v5-fp8" {
-            sam_max_m_env()
-        } else {
-            MAX_VERIFY_M
-        };
+        let is_v5 = self.drafter_kind == "dflash2-v5-fp8";
+        let sam_cap_m = if is_v5 { sam_max_m_env() } else { MAX_VERIFY_M };
         let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
-        let ddtree_active = enable_ddtree && self.drafter_kind == "dflash2-v5-fp8";
+        let ddtree_active = enable_ddtree && is_v5;
 
         let t_dec = Instant::now();
-        while out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
+        while client_ok && out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
+            let td = Instant::now();
             let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
             let mut sam_len = 0usize;
             let mut used_sam = false;
             let mut used_sam_record = false;
+            let mut used_draft = false;
             let mut mean_margin = 0.0f32;
             let mut tree_opt = None;
-            let td = Instant::now();
+
             if enable_sam {
                 sam.sync_before_query_with_digits(&history, &self.digit_codec);
                 if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
@@ -3089,15 +2838,34 @@ impl InklingEngineRuntime {
                     }
                 }
             }
-            if !used_sam {
+
+            // Fail-safe guard: legacy 3-layer drafter cannot safely attend past its allocated ctx_cap.
+            let legacy_drafter_oob =
+                !is_v5 && (self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap);
+            if !used_sam && !legacy_drafter_oob {
+                used_draft = true;
                 if ddtree_active {
-                    let tree = self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes())?;
-                    mean_margin = tree.mean_margin;
-                    tree_opt = Some(tree);
+                    match self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes()) {
+                        Ok(tree) => {
+                            mean_margin = tree.mean_margin;
+                            tree_opt = Some(tree);
+                        }
+                        Err(e) => {
+                            self.prefix_cache.invalidate_all();
+                            return Err(e.into());
+                        }
+                    }
                 } else {
-                    let (toks, margin) = self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx)?;
-                    draft_block[..8].copy_from_slice(&toks);
-                    mean_margin = margin;
+                    match self.gpu.draft_block8_conf(anchor_tok, pos, last_f_rnn_idx) {
+                        Ok((toks, margin)) => {
+                            draft_block[..8].copy_from_slice(&toks);
+                            mean_margin = margin;
+                        }
+                        Err(e) => {
+                            self.prefix_cache.invalidate_all();
+                            return Err(e.into());
+                        }
+                    }
                 }
             }
             total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
@@ -3105,6 +2873,7 @@ impl InklingEngineRuntime {
             let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
             let tokens_left = max_new_tokens.saturating_sub(out.len());
 
+            // LoopFill: probe SAM/Graft on the primary path of a branching DDTree before tree verify.
             let mut tree_graft_m: Option<usize> = None;
             if enable_sam && sam_cap_m > MAX_VERIFY_M {
                 if let Some(tree) = tree_opt.as_ref().filter(|t| !t.is_linear() && tokens_left > 2) {
@@ -3149,6 +2918,7 @@ impl InklingEngineRuntime {
                 }
             }
 
+            // Branching DDTree verify path.
             if let Some(tree) = tree_opt.as_ref().filter(|t| {
                 if t.is_linear() || tokens_left <= 2 {
                     return false;
@@ -3161,13 +2931,16 @@ impl InklingEngineRuntime {
                 max_written_pos = max_written_pos.max(pos + max_d + 1);
                 let tv = Instant::now();
                 let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
-                self.gpu.forward_tree(
+                if let Err(e) = self.gpu.forward_tree(
                     tree,
                     pos,
                     adapter_slot,
                     true,
                     Some(&mut target_preds[..verify_m]),
-                )?;
+                ) {
+                    self.prefix_cache.invalidate_all();
+                    return Err(e.into());
+                }
                 total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
                 verify_steps += 1;
                 total_verify_m += verify_m;
@@ -3189,7 +2962,10 @@ impl InklingEngineRuntime {
                     sam_streak = 0;
                 }
 
-                self.gpu.commit_tree_state(&win_path, pos, true)?;
+                if let Err(e) = self.gpu.commit_tree_state(&win_path, pos, true) {
+                    self.prefix_cache.invalidate_all();
+                    return Err(e.into());
+                }
                 pos += accepted;
                 last_f_rnn_idx = accepted - 1;
                 total_accepted += accepted;
@@ -3218,13 +2994,16 @@ impl InklingEngineRuntime {
                     }
                 }
                 if step_n > 0 {
-                    on_tokens(&step_toks[..step_n]);
+                    client_ok = on_tokens(&step_toks[..step_n]);
                 }
                 anchor_tok = bonus_tok;
                 continue;
             }
 
-            let verify_m = if let Some(gm) = tree_graft_m {
+            // Linear fast-path: SAM, linear DFlash2 (+ neural-prefix extension), LoopFill graft, or safe M=1 fallback.
+            let verify_m = if !used_sam && !used_draft {
+                1
+            } else if let Some(gm) = tree_graft_m {
                 gm
             } else if let Some(tree) = tree_opt.as_ref() {
                 let tn = tree.node_count.min(MAX_SAM_VERIFY_M);
@@ -3323,7 +3102,7 @@ impl InklingEngineRuntime {
                 } else {
                     let step_sam_cap = if used_sam_record {
                         match sam_streak {
-                            0 => sam_cap_m.min(64),
+                            0 => sam_cap_m.min(128),
                             _ => sam_cap_m,
                         }
                     } else {
@@ -3350,7 +3129,7 @@ impl InklingEngineRuntime {
             max_written_pos = max_written_pos.max(pos + verify_m);
             let tv = Instant::now();
             let mut target_preds = [0u32; MAX_SAM_VERIFY_M];
-            self.gpu.forward_batch(
+            if let Err(e) = self.gpu.forward_batch(
                 &draft_block[..verify_m],
                 pos,
                 adapter_slot,
@@ -3358,7 +3137,10 @@ impl InklingEngineRuntime {
                 true,
                 false,
                 Some(&mut target_preds[..verify_m]),
-            )?;
+            ) {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
             total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
             verify_steps += 1;
             total_verify_m += verify_m;
@@ -3383,7 +3165,10 @@ impl InklingEngineRuntime {
                 }
             }
 
-            self.gpu.commit_spec_state(accepted, pos)?;
+            if let Err(e) = self.gpu.commit_spec_state(accepted, pos) {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
             pos += accepted;
             last_f_rnn_idx = accepted - 1;
             total_accepted += accepted;
@@ -3411,7 +3196,7 @@ impl InklingEngineRuntime {
                 }
             }
             if step_n > 0 {
-                on_tokens(&step_toks[..step_n]);
+                client_ok = on_tokens(&step_toks[..step_n]);
             }
             anchor_tok = bonus_tok;
         }
@@ -3437,21 +3222,30 @@ impl InklingEngineRuntime {
         } else {
             (0.0, 0.0)
         };
-        self.prefix_cache.update_max_written(max_written_pos);
+        if let Err(e) = self.gpu.check_kv12s_overflow() {
+            self.prefix_cache.invalidate_all();
+            return Err(e.into());
+        }
+        if use_prefix_cache {
+            self.prefix_cache.update_max_written(max_written_pos);
+        }
 
-        Ok(StreamGenResult {
-            generated_tokens: out,
-            ttft_ms,
-            decode_tps,
-            mean_accept_len: Some(mean_accept_len),
-            mean_verify_m: Some(mean_verify_m),
-            sam_hits,
-            ext_hits,
-            mean_draft_ms,
-            mean_verify_ms,
-            cached_prompt_tokens,
-            hit_eos,
-        })
+        Ok((
+            StreamGenResult {
+                generated_tokens: out,
+                ttft_ms,
+                decode_tps,
+                mean_accept_len: Some(mean_accept_len),
+                mean_verify_m: Some(mean_verify_m),
+                sam_hits,
+                ext_hits,
+                mean_draft_ms,
+                mean_verify_ms,
+                cached_prompt_tokens,
+                hit_eos,
+            },
+            verify_steps,
+        ))
     }
 
     /// Compute exact teacher-forced prompt token logprobs (`out[0] = None`, `out[i] = ln P(tok[i] | tok[..i])`).
@@ -3749,13 +3543,39 @@ mod tests {
         assert!(!pc.slots[0].valid);
         assert!(pc.slots[1].valid);
 
-        // Generating within SWA-2048 speculative-safe margin (<= PREFIX_CACHE_MAX_DELTA = 1008 past ckpt) keeps slot 1 valid.
+        // Generating within SWA-2048 speculative-safe margin (<= PREFIX_CACHE_MAX_DELTA = 768 past ckpt) keeps slot 1 valid.
         pc.update_max_written(372 + PREFIX_CACHE_MAX_DELTA);
         assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), Some((1, 372)));
 
         // Writing 1 token past PREFIX_CACHE_MAX_DELTA invalidates slot 1.
         pc.update_max_written(372 + PREFIX_CACHE_MAX_DELTA + 1);
         assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), None);
+        assert_eq!(PREFIX_CACHE_MAX_DELTA, 768);
+        assert!(PREFIX_CACHE_MAX_DELTA + MAX_SAM_VERIFY_M <= 1024);
+    }
+
+    #[test]
+    fn adapter_alias_validation_and_strict_resolution() {
+        use super::{resolve_adapter_slot_strict, validate_new_adapter_alias};
+        use std::collections::BTreeMap;
+        let mut map = BTreeMap::new();
+        assert_eq!(validate_new_adapter_alias("tyche", &map, 2).unwrap(), 0);
+        map.insert("tyche".to_string(), 0);
+        // Reject duplicate, reserved, empty, and over-capacity aliases
+        assert!(validate_new_adapter_alias("tyche", &map, 2).is_err());
+        assert!(validate_new_adapter_alias("base", &map, 2).is_err());
+        assert!(validate_new_adapter_alias("Inkling-2-Mini", &map, 2).is_err());
+        assert!(validate_new_adapter_alias("  ", &map, 2).is_err());
+        assert_eq!(validate_new_adapter_alias("code-review", &map, 2).unwrap(), 1);
+        map.insert("code-review".to_string(), 1);
+        assert!(validate_new_adapter_alias("third", &map, 2).is_err());
+
+        // Strict resolution accepts base, canonical name, and loaded adapters; rejects unknown names.
+        assert_eq!(resolve_adapter_slot_strict("base", &map).unwrap(), -1);
+        assert_eq!(resolve_adapter_slot_strict("Inkling-2-Mini", &map).unwrap(), -1);
+        assert_eq!(resolve_adapter_slot_strict("tyche", &map).unwrap(), 0);
+        assert_eq!(resolve_adapter_slot_strict("code-review", &map).unwrap(), 1);
+        assert!(resolve_adapter_slot_strict("typo-model", &map).is_err());
     }
 
     #[test]

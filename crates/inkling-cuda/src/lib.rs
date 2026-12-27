@@ -52,8 +52,20 @@ pub struct InklingKernelBenchReport {
 pub enum CudaError {
     #[error("CUDA sm_121a backend not compiled on this host (no nvcc)")]
     NotAvailable,
+    #[error("KV12S spill pool exhausted; failing closed to preserve losslessness")]
+    Kv12sOverflow,
     #[error("CUDA error code {0}")]
     Runtime(i32),
+}
+
+#[cfg(has_cuda_sm121)]
+#[inline]
+fn map_cuda_rc(rc: i32) -> Result<(), CudaError> {
+    match rc {
+        0 => Ok(()),
+        -20 => Err(CudaError::Kv12sOverflow),
+        other => Err(CudaError::Runtime(other)),
+    }
 }
 
 #[cfg(has_cuda_sm121)]
@@ -225,6 +237,7 @@ extern "C" {
         out_max_slots: *mut i32,
         out_ovf_sum: *mut i32,
     ) -> i32;
+    fn inkling_runtime_check_kv12s_overflow(handle: *mut c_void) -> i32;
     fn inkling_runtime_upload_root(
         handle: *mut c_void,
         embed: *const u8,
@@ -480,6 +493,19 @@ impl GpuRuntime {
         }
     }
 
+    /// Synchronize and fail closed (`Err(CudaError::Kv12sOverflow)`) if any KV12S spill pool overflowed.
+    pub fn check_kv12s_overflow(&self) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_check_kv12s_overflow(self.handle) };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            Ok(())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upload_root(
         &mut self,
@@ -710,7 +736,7 @@ impl GpuRuntime {
                     arg_ptr,
                 )
             };
-            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            map_cuda_rc(rc)?;
             if let Some(dst) = out_argmax {
                 for i in 0..m {
                     dst[i] = arg_i32[i] as u32;
@@ -748,7 +774,7 @@ impl GpuRuntime {
                     if inject_dflash_ctx { 1 } else { 0 },
                 )
             };
-            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            map_cuda_rc(rc)?;
             Ok(())
         }
         #[cfg(not(has_cuda_sm121))]
@@ -785,7 +811,7 @@ impl GpuRuntime {
                     out_logprobs.as_mut_ptr(),
                 )
             };
-            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            map_cuda_rc(rc)?;
             Ok(())
         }
         #[cfg(not(has_cuda_sm121))]
@@ -994,9 +1020,7 @@ impl GpuRuntime {
                     arg_ptr,
                 )
             };
-            if rc != 0 {
-                return Err(CudaError::Runtime(rc));
-            }
+            map_cuda_rc(rc)?;
             if let Some(dst) = out_argmax {
                 for i in 0..m {
                     dst[i] = arg_i32[i] as u32;

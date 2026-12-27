@@ -57,7 +57,7 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "09_prefix_cache_salt_swa_safety",
-            description: "Symbolic QF_LIA proof for the 2-slot cache_salt-isolated prefix cache + SWA-2048 ring + KV12S spill rollback: (1) cross-adapter or cross-salt hits are impossible, (2) for any ckpt_pos >= 0, delta <= 1008, spec_m <= 16, no speculative write w in [ckpt_pos .. ckpt_pos + delta + spec_m - 1] can alias any live SWA slot p in [max(0, ckpt_pos - 1023) .. ckpt_pos - 1] modulo 2048, (3) restoring a slot invalidates any strictly longer slot, (4) hits require prompt_len > hit_len, and (5) KV12S spill rollback max(snap, max_live_slot + 1) strictly exceeds all live accepted spill slots.",
+            description: "Symbolic QF_LIA proof for the 2-slot cache_salt-isolated prefix cache + SWA-2048 ring + KV12S spill rollback: (1) cross-adapter or cross-salt hits are impossible, (2) for any ckpt_pos >= 1, delta <= 768, spec_m <= 256, no speculative write w in [ckpt_pos .. ckpt_pos + delta + spec_m - 1] can alias any live SWA slot p in [max(0, ckpt_pos - 1023) .. ckpt_pos - 1] modulo 2048, (3) restoring a slot invalidates any strictly longer slot, (4) hits require prompt_len > hit_len, and (5) KV12S spill rollback max(snap, max_live_slot + 1) strictly exceeds all live accepted spill slots.",
             smt2: SMT_PREFIX_CACHE_SWA_SPILL_SAFETY,
         },
     ]
@@ -106,15 +106,16 @@ const SMT_BUDGET_SAFETY: &str = r#"; Theorem 1: GB10 Unified Memory Budgeter Saf
 (assert (or (= vision_bytes 0) (= vision_bytes 636520000)))
 ; Drafter weights: disabled (0), legacy MTP (607 MiB), DFlash2 FP8 (480 MiB), or DFlash2 BF16 (945 MiB)
 (assert (or (= drafter_bytes 0) (= drafter_bytes 636500000) (= drafter_bytes 503316480) (= drafter_bytes 990904320)))
-; Drafter KV: disabled (0), BF16/Kv12S (40 MiB/seq + 640 MiB cap), or FP8 (20 MiB/seq + 320 MiB cap)
-(assert (or (= drafter_kv_per_seq 0) (= drafter_kv_per_seq 41943040) (= drafter_kv_per_seq 20971520)))
-(assert (or (= drafter_global_kv_cap 0) (= drafter_global_kv_cap 671088640) (= drafter_global_kv_cap 335544320)))
+; Drafter KV: disabled (0), V5 BF16/Kv12S (24 MiB/seq + 2056 MiB cap), V5 FP8 (12 MiB/seq + 1028 MiB cap), or legacy BF16/FP8
+(assert (or (= drafter_kv_per_seq 0) (= drafter_kv_per_seq 25165824) (= drafter_kv_per_seq 12582912) (= drafter_kv_per_seq 41943040) (= drafter_kv_per_seq 20971520)))
+(assert (or (= drafter_global_kv_cap 0) (= drafter_global_kv_cap 2155872256) (= drafter_global_kv_cap 1077936128) (= drafter_global_kv_cap 671088640) (= drafter_global_kv_cap 335544320)))
 (assert (=> (= drafter_bytes 0) (and (= drafter_kv_per_seq 0) (= drafter_global_kv_cap 0))))
 (assert (and (>= workspace_bytes 0) (<= workspace_bytes U64_MAX)))
 (assert (and (>= n_loras 0) (<= n_loras 4294967295)))
 (assert (and (>= bytes_per_lora 0) (<= bytes_per_lora U64_MAX)))
 (assert (and (>= max_seqs 1) (<= max_seqs 4294967295)))
-(assert (or (= swa_per_seq 167772160) (= swa_per_seq 83886080)))
+; Physical SWA-2048 ring buffer across 40 local visits: 320 MiB/seq (BF16/Kv12S) or 160 MiB/seq (FP8)
+(assert (or (= swa_per_seq 335544320) (= swa_per_seq 167772160)))
 (assert (= sconv_per_seq 3833856))
 ; Global KV bytes/token: BF16 (32768), KV12S (26832 = 128*208 + 4*52 spill reserve), or FP8 (16384)
 (assert (or (= bpt 32768) (= bpt 26832) (= bpt 16384)))
@@ -739,10 +740,10 @@ const SMT_PREFIX_CACHE_SWA_SPILL_SAFETY: &str = r#"; Theorem 9: Prefix-Cache Sal
        (> s_len 0)
        (= s_adapter q_adapter)
        same_salt
-       (<= (- s_max_written s_len) 1008)
+       (<= (- s_max_written s_len) 768)
        (> q_prompt_len s_len)))
 
-; 2. SWA-2048 ring non-aliasing with speculative overhang M <= 16 (PREFIX_CACHE_MAX_DELTA = 1008)
+; 2. SWA-2048 ring non-aliasing with speculative overhang M <= 256 (PREFIX_CACHE_MAX_DELTA = 768)
 (declare-const ckpt_pos Int)
 (declare-const delta Int)
 (declare-const spec_m Int)
@@ -755,8 +756,8 @@ const SMT_PREFIX_CACHE_SWA_SPILL_SAFETY: &str = r#"; Theorem 9: Prefix-Cache Sal
 
 (define-fun swa_domain () Bool
   (and (>= ckpt_pos 1)
-       (>= delta 0) (<= delta 1008)
-       (>= spec_m 1) (<= spec_m 16)
+       (>= delta 0) (<= delta 768)
+       (>= spec_m 1) (<= spec_m 256)
        (>= p 0) (>= p (- ckpt_pos 1023)) (<= p (- ckpt_pos 1))
        (>= w ckpt_pos) (<= w (+ ckpt_pos delta spec_m -1))
        (= p (+ (* 2048 qp) rp)) (>= rp 0) (< rp 2048)

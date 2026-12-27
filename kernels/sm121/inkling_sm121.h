@@ -279,6 +279,7 @@ int inkling_runtime_reset_kv(void* handle);
 int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot);
 int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot);
 int inkling_runtime_kv12s_spill_stats(void* handle, int32_t* out_max_cnt, int32_t* out_max_slots, int32_t* out_ovf_sum);
+int inkling_runtime_check_kv12s_overflow(void* handle);
 int inkling_runtime_upload_root(
     void* handle,
     const void* embed, size_t embed_bytes,

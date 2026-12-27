@@ -193,11 +193,11 @@ pub fn bytes_per_global_kv_token(cfg: &Inkling2Config, dtype: KvDtype) -> Option
     }
 }
 
-/// Compute exact `DFlash2DraftModel` sliding-window KV bytes per concurrent sequence:
-/// `5 layers * 2048 window * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
-/// = `41,943,040 B` (`40 MiB/seq` in BF16/Kv12S) or `20,971,520 B` (`20 MiB/seq` in FP8).
+/// Compute exact `DFlash2DraftModel` (V5) sliding-window KV bytes per concurrent sequence:
+/// `3 local SWA layers * 2048 window * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
+/// = `25,165,824 B` (`24 MiB/seq` in BF16/Kv12S) or `12,582,912 B` (`12 MiB/seq` in FP8).
 pub fn drafter_kv_bytes_per_seq(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
-    let layers = Inkling2Config::DFLASH2_NUM_LAYERS as u64;
+    let layers = Inkling2Config::DFLASH2_V5_LOCAL_LAYERS as u64;
     let win = Inkling2Config::DFLASH2_SLIDING_WINDOW_SIZE as u64;
     let per_tok = 2u64
         .checked_mul(cfg.num_kv_heads as u64)?
@@ -206,12 +206,12 @@ pub fn drafter_kv_bytes_per_seq(cfg: &Inkling2Config, dtype: KvDtype) -> Option<
     layers.checked_mul(win)?.checked_mul(per_tok)
 }
 
-/// Compute bounded global drafter KV pool cap across the 5 `DFlash2DraftModel` layers:
-/// `5 layers * 32,768 tokens * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
-/// = `671,088,640 B` (`640 MiB` in BF16/Kv12S) or `335,544,320 B` (`320 MiB` in FP8).
+/// Compute exact bounded global drafter KV pool cap for 5-layer `DFlash2DraftModel` (V5):
+/// `2 global layers * 263,168 tokens * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
+/// = `2,155,872,256 B` (`2,056 MiB` in BF16/Kv12S) or `1,077,936,128 B` (`1,028 MiB` in FP8).
 pub fn drafter_global_kv_cap_bytes(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
-    let layers = Inkling2Config::DFLASH2_NUM_LAYERS as u64;
-    let cap_toks = Inkling2Config::DFLASH2_GLOBAL_KV_CAP_TOKENS as u64;
+    let layers = Inkling2Config::DFLASH2_V5_GLOBAL_LAYERS as u64;
+    let cap_toks = Inkling2Config::DFLASH2_V5_GLOBAL_KV_CAP_TOKENS as u64;
     let per_tok = 2u64
         .checked_mul(cfg.num_kv_heads as u64)?
         .checked_mul(cfg.head_dim as u64)?
@@ -468,11 +468,11 @@ mod tests {
         // Saves nearly 6 GiB at 1M context while keeping 100% bit-exact BF16 math!
         assert!(plan_bf16.global_kv_bytes - plan_kv12s.global_kv_bytes > 5 * 1024 * 1024 * 1024);
 
-        // Drafter footprint (945 MiB BF16) + drafter KV (32 * 40 MiB + 640 MiB = 1.875 GiB) accounted for
+        // Drafter footprint (945 MiB BF16) + V5 drafter KV (32 * 24 MiB local + 2056 MiB global = 2824 MiB) accounted for
         assert_eq!(plan_kv12s.drafter_bytes, Inkling2Config::DFLASH2_BF16_WEIGHT_BYTES);
         assert_eq!(
             plan_kv12s.drafter_kv_bytes,
-            32 * (40 * 1024 * 1024) + 640 * 1024 * 1024
+            32 * (24 * 1024 * 1024) + 2056 * 1024 * 1024
         );
         assert_eq!(
             plan_kv12s.total_allocated_bytes + plan_kv12s.unallocated_margin_bytes,

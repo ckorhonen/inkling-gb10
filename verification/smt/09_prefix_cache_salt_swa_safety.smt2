@@ -24,10 +24,10 @@
        (> s_len 0)
        (= s_adapter q_adapter)
        same_salt
-       (<= (- s_max_written s_len) 1008)
+       (<= (- s_max_written s_len) 768)
        (> q_prompt_len s_len)))
 
-; 2. SWA-2048 ring non-aliasing with speculative overhang M <= 16 (PREFIX_CACHE_MAX_DELTA = 1008)
+; 2. SWA-2048 ring non-aliasing with speculative overhang M <= 256 (PREFIX_CACHE_MAX_DELTA = 768)
 (declare-const ckpt_pos Int)
 (declare-const delta Int)
 (declare-const spec_m Int)
@@ -40,8 +40,8 @@
 
 (define-fun swa_domain () Bool
   (and (>= ckpt_pos 1)
-       (>= delta 0) (<= delta 1008)
-       (>= spec_m 1) (<= spec_m 16)
+       (>= delta 0) (<= delta 768)
+       (>= spec_m 1) (<= spec_m 256)
        (>= p 0) (>= p (- ckpt_pos 1023)) (<= p (- ckpt_pos 1))
        (>= w ckpt_pos) (<= w (+ ckpt_pos delta spec_m -1))
        (= p (+ (* 2048 qp) rp)) (>= rp 0) (< rp 2048)

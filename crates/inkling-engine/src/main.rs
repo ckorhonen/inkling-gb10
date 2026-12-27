@@ -426,30 +426,15 @@ fn main() -> anyhow::Result<()> {
                 let (gen_ids, ttft_ms, decode_tps) = rt.generate_greedy(&prompt_ids, max_new_tokens, slot)?;
                 let gen_text = rt.tokenizer.decode(&gen_ids, false).unwrap_or_default();
 
-                // Also measure 12ms in-place swap path if adapter slot >= 0
-                let mut inplace_swap_ms = 0.0f64;
-                let mut inplace_decode_tps = 0.0f64;
-                let mut inplace_top1 = next_tok;
-                if slot >= 0 {
-                    inplace_swap_ms = rt.swap_inplace(slot)?;
-                    let (sw_tok, _) = rt.eval_next_token_logits(&prompt_ids, slot)?;
-                    inplace_top1 = sw_tok;
-                    let (_, _, sw_tps) = rt.generate_greedy(&prompt_ids, max_new_tokens, slot)?;
-                    inplace_decode_tps = sw_tps;
-                    let _ = rt.swap_inplace(-1)?;
-                }
-
+                // In-place BF16 delta mutation is disabled for base immutability; report clean SGMV only.
                 println!(
-                    "  [{}] top1={} ({:?}, logit={:.3}) | SGMV ttft={:.1}ms decode={:.2} tok/s | inplace_swap={:.2}ms inplace_tps={:.2} (top1_match={}) | gen={:?}",
+                    "  [{}] top1={} ({:?}, logit={:.3}) | SGMV ttft={:.1}ms decode={:.2} tok/s | gen={:?}",
                     name,
                     next_tok,
                     rt.tokenizer.decode(&[next_tok], false).unwrap_or_default(),
                     logits[next_tok as usize],
                     ttft_ms,
                     decode_tps,
-                    inplace_swap_ms,
-                    inplace_decode_tps,
-                    inplace_top1 == next_tok,
                     gen_text
                 );
 
@@ -461,9 +446,7 @@ fn main() -> anyhow::Result<()> {
                         "top10": top10,
                         "sgmv_ttft_ms": ttft_ms,
                         "sgmv_decode_tps": decode_tps,
-                        "inplace_swap_ms": inplace_swap_ms,
-                        "inplace_decode_tps": inplace_decode_tps,
-                        "inplace_top1_exact_match": inplace_top1 == next_tok,
+                        "inplace_swap_disabled": true,
                         "generated_ids": gen_ids,
                         "generated_text": gen_text,
                     }),
@@ -499,7 +482,9 @@ fn main() -> anyhow::Result<()> {
             req.max_resident_loras = resident_loras;
             req.kv_dtype = match kv_dtype {
                 CliKvDtype::Bf16 => KvDtype::Bf16,
-                CliKvDtype::Fp8 => KvDtype::Fp8E4M3,
+                CliKvDtype::Fp8 => anyhow::bail!(
+                    "--kv-dtype fp8 is not implemented in the sm_121a runtime yet; use --kv-dtype kv12s (lossless) or --kv-dtype bf16"
+                ),
                 CliKvDtype::Kv12s => KvDtype::Kv12S,
             };
             let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
@@ -551,7 +536,9 @@ fn main() -> anyhow::Result<()> {
             req.max_global_kv_tokens = Some(target_kv_ctx);
             req.kv_dtype = match kv_dtype {
                 CliKvDtype::Bf16 => KvDtype::Bf16,
-                CliKvDtype::Fp8 => KvDtype::Fp8E4M3,
+                CliKvDtype::Fp8 => anyhow::bail!(
+                    "--kv-dtype fp8 is not implemented in the sm_121a runtime yet; use --kv-dtype kv12s (lossless) or --kv-dtype bf16"
+                ),
                 CliKvDtype::Kv12s => KvDtype::Kv12S,
             };
             let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
@@ -755,31 +742,21 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            // Multi-LoRA DFlash2 + Hot-Swap benchmark on tyche & code-review!
-            println!("=== MULTI-LORA DFLASH2 + 15ms IN-PLACE SWAP BENCHMARK (TYCHE + CODE-REVIEW) ===");
+            // Multi-LoRA SGMV + DFlash2 benchmark on resident adapters (in-place BF16 mutation disabled for immutability).
+            println!("=== MULTI-LORA SGMV + DFLASH2 BENCHMARK (IMMUTABLE BASE) ===");
             let mut lora_results = serde_json::Map::new();
             let math_pids = encode_prompt(&rt, workloads[1].1)?;
             let aliases: Vec<(String, i32)> = rt.adapter_slots.iter().map(|(k, &v)| (k.clone(), v)).collect();
             for (alias, slot) in aliases {
-                // Warmup SGMV graph for this slot
                 let _ = rt.generate_speculative_dflash2(&warm_ids, 24, slot, true)?;
                 let sgmv_spec = rt.generate_speculative_dflash2(&math_pids, max_new_tokens, slot, true)?;
 
-                let swap_ms = rt.swap_inplace(slot)?;
-                let _ = rt.generate_speculative_dflash2(&warm_ids, 24, slot, true)?;
-                let swap_spec = rt.generate_speculative_dflash2(&math_pids, max_new_tokens, slot, true)?;
-                let unswap_ms = rt.swap_inplace(-1)?;
-
                 println!(
-                    "  [{:12}] Live SGMV+DFlash2: {:6.2} tok/s (alpha={:.2}, M_avg={:.2}) | In-Place Swap: {:.2}ms -> {:6.2} tok/s (alpha={:.2}, unswap={:.2}ms)",
+                    "  [{:12}] Live SGMV+DFlash2: {:6.2} tok/s (alpha={:.2}, M_avg={:.2})",
                     alias,
                     sgmv_spec.decode_tps,
                     sgmv_spec.mean_accept_len,
-                    sgmv_spec.mean_verify_m,
-                    swap_ms,
-                    swap_spec.decode_tps,
-                    swap_spec.mean_accept_len,
-                    unswap_ms
+                    sgmv_spec.mean_verify_m
                 );
                 lora_results.insert(
                     alias,
@@ -787,10 +764,7 @@ fn main() -> anyhow::Result<()> {
                         "sgmv_dflash2_tps": sgmv_spec.decode_tps,
                         "sgmv_accept_len": sgmv_spec.mean_accept_len,
                         "sgmv_mean_verify_m": sgmv_spec.mean_verify_m,
-                        "inplace_swap_ms": swap_ms,
-                        "inplace_unswap_ms": unswap_ms,
-                        "inplace_dflash2_tps": swap_spec.decode_tps,
-                        "inplace_accept_len": swap_spec.mean_accept_len,
+                        "inplace_swap_disabled": true,
                     }),
                 );
             }
