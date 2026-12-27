@@ -4130,15 +4130,27 @@ static int pf_run_visit(
                 bt, pos_base, 0, M, pf->d_attn_out, rt->stream);
         }
     } else {
+        // R221 / Z3 Theorem #14: Execute SWA-1024 ring writes & attention strictly in <= 1024-token
+        // physical subtiles so M=2048 logical MoE slabs never clobber live ring entries mod 2048.
         int l_slot = (visit / 6) * 5 + (visit % 6);
         size_t swa_seq_off = (size_t)seq_slot * RT_SWA_RING * RT_KV_DIM;
-        batch_write_kv_kernel<<<dim3((RT_KV_DIM + 255) / 256, M), 256, 0, rt->stream>>>(
-            pf->d_k_conv, pf->d_v_conv, rt->swa_k_ring[l_slot] + swa_seq_off, rt->swa_v_ring[l_slot] + swa_seq_off,
-            nullptr, rt->d_b_pos_base, 1, M);
-        launch_pf_attn_bf16(
-            pf->d_q, pf->d_r, L.rel_logits_proj_t, pf->d_sinks,
-            rt->swa_k_ring[l_slot] + swa_seq_off, rt->swa_v_ring[l_slot] + swa_seq_off,
-            nullptr, pos_base, 1, M, pf->d_attn_out, rt->stream);
+        __nv_bfloat16* swa_k = rt->swa_k_ring[l_slot] + swa_seq_off;
+        __nv_bfloat16* swa_v = rt->swa_v_ring[l_slot] + swa_seq_off;
+        for (int sub = 0; sub < M; sub += PF_SWA_SUBTILE) {
+            int sub_m = (M - sub < PF_SWA_SUBTILE) ? (M - sub) : PF_SWA_SUBTILE;
+            int sub_pos = pos_base + sub;
+            launch_pf_write_kv_swa_subtile(
+                pf->d_k_conv + (size_t)sub * RT_KV_DIM,
+                pf->d_v_conv + (size_t)sub * RT_KV_DIM,
+                swa_k, swa_v, sub_pos, sub_m, rt->stream);
+            launch_pf_attn_bf16(
+                pf->d_q + (size_t)sub * RT_Q_DIM,
+                pf->d_r + (size_t)sub * RT_REL_DIM,
+                L.rel_logits_proj_t,
+                pf->d_sinks + (size_t)sub * RT_Q_HEADS,
+                swa_k, swa_v, nullptr, sub_pos, 1, sub_m,
+                pf->d_attn_out + (size_t)sub * RT_Q_DIM, rt->stream);
+        }
     }
 
     // 9-10. Sigmoid Gate + Wo (+ LoRA) + Parallel Fused Post-Attn SConv4 & Residual Add
@@ -4206,7 +4218,11 @@ static int prefill_chunk_impl(
     if (seq_slot < 0 || seq_slot >= rt->max_seqs) return -1;
     if (adapter_slot < -1 || adapter_slot >= rt->max_lora_slots) return -1;
     if (adapter_slot >= 0 && !rt->lora_slots[adapter_slot].loaded) return -1;
-    if (pos_base < 0 || pos_base + count > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (pos_base < 0 ||
+        static_cast<int64_t>(pos_base) + static_cast<int64_t>(count) >
+            static_cast<int64_t>(rt->max_global_pages) * static_cast<int64_t>(RT_PAGE_SIZE)) {
+        return -2;
+    }
 
     if (!rt->pf_scratch) {
         rt->pf_scratch = prefill_scratch_create();
@@ -4288,12 +4304,15 @@ static int prefill_chunk_impl(
                 pf->d_mixed, rt->final_norm, pf->d_norm_q, M, RT_HIDDEN);
         }
         // pf->d_toks is unused after embedding; reuse it for target token IDs!
+        // Use per-handle pf->d_lp_tile (eliminates process-wide static pointer race).
         cudaMemcpyAsync(pf->d_toks, next_tokens_host, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-        static float* d_lp_tile = nullptr;
-        if (!d_lp_tile) {
-            cudaMalloc(&d_lp_tile, (size_t)InklingRuntimeHandle::MAX_BM * sizeof(float));
+        float* d_lp_tile = pf->d_lp_tile;
+        cublasStatus_t lp_st_s = cublasSetStream(rt->cublas, rt->stream);
+        if (lp_st_s != CUBLAS_STATUS_SUCCESS) {
+            cudaStreamSynchronize(rt->stream);
+            fprintf(stderr, "[ERROR] logprob cublasSetStream failed: status=%d\n", static_cast<int>(lp_st_s));
+            return -100 - static_cast<int>(lp_st_s);
         }
-        cublasSetStream(rt->cublas, rt->stream);
         const float alpha = 1.0f, beta = 0.0f;
         for (int m0 = 0; m0 < M; m0 += InklingRuntimeHandle::MAX_BM) {
             int B = M - m0;

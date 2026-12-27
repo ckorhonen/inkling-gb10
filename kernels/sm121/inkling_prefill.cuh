@@ -10,10 +10,12 @@ namespace inkling {
 
 struct ScalePal4Gpu;
 
-// Z3 Theorem #2 (SWA-2048 ring, logical window 1024):
-// With pre-write before read, PF_MAX=1024 keeps [pos_base - 1023 .. pos_base + 1023]
-// (span 2046 < 2048) strictly injective modulo 2048 with zero wraparound clobber.
-constexpr int PF_MAX = 1024;
+// Z3 Theorem #14 (R221 subtiled SWA-2048 ring, logical window 1024):
+// Logical projections & MoE run at M <= PF_MAX=2048 (halving MoE weight DRAM bytes/token!),
+// while SWA-1024 KV writes & attention strictly execute in <= PF_SWA_SUBTILE=1024 physical subtiles
+// so [sub_pos - 1023 .. sub_pos + sub_m - 1] (span <= 2046 < 2048) stays injective mod 2048.
+constexpr int PF_MAX = 2048;
+constexpr int PF_SWA_SUBTILE = 1024;
 constexpr int PF_HIDDEN = 2304;
 constexpr int PF_INTER = 1152;
 constexpr int PF_Q_HEADS = 24;
@@ -25,7 +27,7 @@ constexpr int PF_REL_DIM = 384;
 constexpr int PF_NUM_EXPERTS = 128;
 constexpr int PF_TOP_K = 8;
 constexpr int PF_SWA_MASK = 2047;
-constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 256 (BM=64)
+constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 384 (BM=64, M<=2048)
 constexpr float PF_ROUTE_SCALE = 8.0f;
 constexpr float PF_GATE_CAP = 4.0f;
 constexpr float PF_UP_CAP = 25.0f;
@@ -53,7 +55,6 @@ struct PrefillScratch {
     __nv_bfloat16* d_sinks;   // [PF_MAX, 24]
     __nv_bfloat16* d_dyn_bf16;// [PF_MAX, 32]
     float* d_dyn_f32;         // [PF_MAX, 32]
-    float* d_rel_bias;        // [PF_MAX, 24, 1025]
     __nv_bfloat16* d_attn_out;// [PF_MAX, 3072]
     __nv_bfloat16* d_wo_out;  // [PF_MAX, 2304]
     __nv_bfloat16* d_wo_conv; // [PF_MAX, 2304]
@@ -80,6 +81,7 @@ struct PrefillScratch {
     // R220: GPU LPT MoE worklist for BN=128 (BM=64)
     uint32_t* d_moe_worklist;      // [PF_MOE_WORKLIST_CAP] packed (expert << 16) | m_tile
     int32_t* d_moe_num_tiles;      // [1] GPU-side total worklist tile count
+    float* d_lp_tile;              // [PF_MAX] per-handle logprob scratch (eliminates static race)
 };
 
 int pf_run_moe_layer_pal4(
@@ -154,6 +156,16 @@ void launch_pf_attn_kv12s(
     const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
     const int32_t* block_table, int pos_base, int M,
     __nv_bfloat16* out, cudaStream_t stream);
+
+void launch_pf_write_kv_swa_subtile(
+    const __nv_bfloat16* k_cur,
+    const __nv_bfloat16* v_cur,
+    __nv_bfloat16* k_ring,
+    __nv_bfloat16* v_ring,
+    int sub_pos_base,
+    int sub_m,
+    cudaStream_t stream
+);
 
 void launch_pf_sconv4_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,

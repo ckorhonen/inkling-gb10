@@ -15,7 +15,7 @@
 (declare-const me_any Int)
 
 (assert (>= M 1))
-(assert (<= M 1024))
+(assert (<= M 2048))
 (assert (>= off 0))
 (assert (>= me 0))
 (assert (<= (+ off me) (* 8 M)))
@@ -79,8 +79,8 @@
     ; (5) Floor-division superadditivity lemma: div(a, 64) + div(b, 64) <= div(a + b, 64)
     ;     (by induction over 128 experts with sum me_e = 8*M, sum nt_e <= max_tiles)
     (> (+ (div a 64) (div b 64)) (div (+ a b) 64))
-    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (256)
-    (> max_tiles 256)
+    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (384 for M <= 2048)
+    (> max_tiles 384)
 ))
 
 (check-sat)

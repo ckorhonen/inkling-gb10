@@ -203,6 +203,28 @@ fn should_force_no_think_text_prefix(req: &ChatCompletionRequest) -> bool {
     should_force_no_think_text_prefix_with_disable(req, disabled)
 }
 
+fn clamp_pf_chunk(raw: Option<&str>, default_val: usize) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default_val)
+        .clamp(256, 2048)
+}
+
+fn pf_active_chunk_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let env = std::env::var("INKLING_PF_ACTIVE_CHUNK").ok();
+        clamp_pf_chunk(env.as_deref(), 2048)
+    })
+}
+
+fn pf_idle_chunk_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let env = std::env::var("INKLING_PF_IDLE_CHUNK").ok();
+        clamp_pf_chunk(env.as_deref(), 2048)
+    })
+}
+
 fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
     let vocab_size = inkling_core::config::Inkling2Config::INKLING_2_MINI.vocab_size_unpadded as u32;
     if let Some(&bad) = ids.iter().find(|&&id| id >= vocab_size) {
@@ -1464,12 +1486,12 @@ fn engine_worker(
         if let Some(mut pf) = prefilling.pop_front() {
             let n = pf.prompt_ids.len();
             let has_active = !active.is_empty();
-            let chunk_cap = if has_active { 512 } else { 1024 };
+            let chunk_cap = if has_active { pf_active_chunk_cap() } else { pf_idle_chunk_cap() };
             let tail_cap = if has_active { 16 } else { 64 };
             let mut pf_err: Option<String> = None;
             let mut ready_first: Option<u32> = None;
 
-            if n.saturating_sub(pf.prefill_pos) >= 65 {
+            if n.saturating_sub(pf.prefill_pos) >= 17 {
                 let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
                 let end = pf.prefill_pos + chunk;
                 if let Err(e) = rt.gpu.prefill_seq_chunk(
@@ -2793,5 +2815,15 @@ mod tests {
         assert!(ri.is_none());
         assert_eq!(ci, "part1part2");
         assert!(tci.is_empty());
+    }
+
+    #[test]
+    fn clamps_prefill_chunk_caps_safely() {
+        use super::clamp_pf_chunk;
+        assert_eq!(clamp_pf_chunk(None, 2048), 2048);
+        assert_eq!(clamp_pf_chunk(Some("1024"), 2048), 1024);
+        assert_eq!(clamp_pf_chunk(Some("64"), 2048), 256);
+        assert_eq!(clamp_pf_chunk(Some("8192"), 2048), 2048);
+        assert_eq!(clamp_pf_chunk(Some("bad"), 1536), 1536);
     }
 }

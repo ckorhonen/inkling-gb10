@@ -10,7 +10,7 @@
 (declare-const s Int)
 
 (assert (>= M 1))
-(assert (<= M 1024))
+(assert (<= M 2048))
 (assert (and (>= m1 0) (< m1 M) (>= k1 0) (< k1 8)))
 (assert (and (>= m2 0) (< m2 M) (>= k2 0) (< k2 8)))
 (assert (and (>= s 0) (< s (* 8 M))))

@@ -72,13 +72,18 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "12_moe_tile_partition_bijection",
-            description: "Symbolic QF_LIA proof for R220 GPU LPT flat-worklist BN=128 MoE prefill (BM=64): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 256 = PF_MOE_WORKLIST_CAP across M in [1, 1024].",
+            description: "Symbolic QF_LIA proof for R220/R221 GPU LPT flat-worklist BN=128 MoE prefill (BM=64, M<=2048): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 384 = PF_MOE_WORKLIST_CAP across M in [1, 2048].",
             smt2: SMT_MOE_TILE_PARTITION_BIJECTION,
         },
         SmtTheorem {
             name: "13_moe_ordered_reduction",
-            description: "Symbolic QF_LIA proof for R220 deterministic slot indexing in y_slots: for M in [1, 1024], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
+            description: "Symbolic QF_LIA proof for R220/R221 deterministic slot indexing in y_slots: for M in [1, 2048], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
             smt2: SMT_MOE_ORDERED_REDUCTION,
+        },
+        SmtTheorem {
+            name: "14_prefill_swa_subtile_safety",
+            description: "Symbolic QF_LIA proof for R221 subtiled M<=2048 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtile sub=1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + 1024, and (5) subtiles {0, 1024} partition [0, M) exhaustively and disjointly.",
+            smt2: SMT_PREFILL_SWA_SUBTILE_SAFETY,
         },
     ]
 }
@@ -1018,7 +1023,7 @@ const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE 
 (declare-const me_any Int)
 
 (assert (>= M 1))
-(assert (<= M 1024))
+(assert (<= M 2048))
 (assert (>= off 0))
 (assert (>= me 0))
 (assert (<= (+ off me) (* 8 M)))
@@ -1082,8 +1087,8 @@ const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE 
     ; (5) Floor-division superadditivity lemma: div(a, 64) + div(b, 64) <= div(a + b, 64)
     ;     (by induction over 128 experts with sum me_e = 8*M, sum nt_e <= max_tiles)
     (> (+ (div a 64) (div b 64)) (div (+ a b) 64))
-    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (256)
-    (> max_tiles 256)
+    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (384 for M <= 2048)
+    (> max_tiles 384)
 ))
 
 (check-sat)
@@ -1101,7 +1106,7 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (declare-const s Int)
 
 (assert (>= M 1))
-(assert (<= M 1024))
+(assert (<= M 2048))
 (assert (and (>= m1 0) (< m1 M) (>= k1 0) (< k1 8)))
 (assert (and (>= m2 0) (< m2 M) (>= k2 0) (< k2 8)))
 (assert (and (>= s 0) (< s (* 8 M))))
@@ -1132,6 +1137,70 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (check-sat)
 "#;
 
+const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221 Subtiled M<=2048 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const M Int)
+(declare-const pos_base Int)
+(declare-const sub Int)
+(declare-const w Int)
+(declare-const w1 Int)
+(declare-const w2 Int)
+(declare-const p Int)
+(declare-const p_old Int)
+(declare-const q Int)
+(declare-const k Int)
+(declare-const tok Int)
+
+(assert (>= M 1))
+(assert (<= M 2048))
+(assert (>= pos_base 0))
+(assert (or (= sub 0) (= sub 1024)))
+(assert (< sub M))
+
+(define-fun sub_m_of ((s Int)) Int
+  (ite (< (- M s) 0) 0
+  (ite (< 1024 (- M s)) 1024 (- M s))))
+(define-fun sub_m () Int (sub_m_of sub))
+(define-fun sub_pos () Int (+ pos_base sub))
+(define-fun live_lo ((pos Int)) Int
+  (ite (> (- pos 1023) 0) (- pos 1023) 0))
+
+; Valid indices inside current subtile (p and p_old are guarded inside their clauses so pos_base=0 is satisfiable!)
+(assert (and (>= w sub_pos) (< w (+ sub_pos sub_m))))
+(assert (and (>= w1 sub_pos) (< w1 (+ sub_pos sub_m))))
+(assert (and (>= w2 sub_pos) (< w2 (+ sub_pos sub_m))))
+(assert (and (>= q sub_pos) (< q (+ sub_pos sub_m))))
+(assert (and (>= k (live_lo q)) (<= k q)))
+(assert (and (>= tok 0) (< tok M)))
+
+; Subtile membership derived directly from sub_m_of(0) and sub_m_of(1024)
+(define-fun in_sub0 ((m Int)) Bool
+  (and (>= m 0) (< m (sub_m_of 0))))
+(define-fun in_sub1 ((m Int)) Bool
+  (and (> M 1024) (>= m 1024) (< m (+ 1024 (sub_m_of 1024)))))
+
+; NEGATION: try to violate any SWA-2048 ring non-aliasing or subtile partition invariant
+(assert (or
+    ; (1) Subtile pre-write clobbers a live prior token p in [max(0, sub_pos - 1023), sub_pos - 1]
+    (and (>= p (live_lo sub_pos)) (< p sub_pos) (= (mod w 2048) (mod p 2048)))
+    ; (2) Two distinct tokens within the same subtile alias modulo 2048
+    (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
+    ; (3) A later write w > q in the same subtile overwrites a key k live for query q
+    (and (> w q) (= (mod w 2048) (mod k 2048)))
+    ; (4) In subtile 1 (sub=1024), if a write w aliases any p_old in [0, pos_base], p_old is strictly dead (q - p_old >= 1024)
+    (and (= sub 1024) (>= p_old 0) (<= p_old pos_base)
+         (= (mod w 2048) (mod p_old 2048))
+         (< (- q p_old) 1024))
+    ; (5) Subtiles {0, 1024} fail to cover [0, M) exhaustively or overlap
+    (not (or (in_sub0 tok) (in_sub1 tok)))
+    (and (in_sub0 tok) (in_sub1 tok))
+))
+
+(check-sat)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,7 +1219,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
-        assert_eq!(paths.len(), 13, "expected exactly 13 Z3 SMT theorems");
+        assert_eq!(paths.len(), 14, "expected exactly 14 Z3 SMT theorems");
         for (idx, path) in paths.iter().enumerate() {
             if idx == 7 {
                 continue;

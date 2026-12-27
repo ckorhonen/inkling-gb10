@@ -54,6 +54,8 @@ pub enum CudaError {
     NotAvailable,
     #[error("KV12S spill pool exhausted; failing closed to preserve losslessness")]
     Kv12sOverflow,
+    #[error("invalid CUDA argument (position or count out of i32 range)")]
+    InvalidArgument,
     #[error("CUDA error code {0}")]
     Runtime(i32),
 }
@@ -520,15 +522,17 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=1024).contains(&count));
+            assert!((1..=2048).contains(&count));
+            let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
+            let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
             let rc = unsafe {
                 inkling_runtime_prefill_seq_chunk(
                     self.handle,
                     seq_slot,
                     toks_i32.as_ptr(),
-                    count as i32,
-                    pos_base as i32,
+                    count_i32,
+                    pos_i32,
                     adapter_slot,
                 )
             };
@@ -914,7 +918,7 @@ impl GpuRuntime {
         }
     }
 
-    /// R13-B/R15: Fast cuBLAS Tensor Core chunked prefill for `1..=1024` tokens (keeps decode CUDA graphs untouched).
+    /// R13-B/R15/R221: Fast cuBLAS Tensor Core chunked prefill for `1..=2048` tokens (subtiled SWA-1024; keeps decode CUDA graphs untouched).
     pub fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -925,14 +929,16 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=1024).contains(&count));
+            assert!((1..=2048).contains(&count));
+            let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
+            let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
             let rc = unsafe {
                 inkling_runtime_prefill_chunk(
                     self.handle,
                     toks_i32.as_ptr(),
-                    count as i32,
-                    pos_base as i32,
+                    count_i32,
+                    pos_i32,
                     adapter_slot,
                     if inject_dflash_ctx { 1 } else { 0 },
                 )
@@ -959,17 +965,19 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=1024).contains(&count));
+            assert!((1..=2048).contains(&count));
             assert_eq!(next_tokens.len(), count);
             assert_eq!(out_logprobs.len(), count);
+            let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
+            let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
             let rc = unsafe {
                 inkling_runtime_prefill_chunk_logprobs(
                     self.handle,
                     toks_i32.as_ptr(),
                     next_tokens.as_ptr(),
-                    count as i32,
-                    pos_base as i32,
+                    count_i32,
+                    pos_i32,
                     adapter_slot,
                     out_logprobs.as_mut_ptr(),
                 )

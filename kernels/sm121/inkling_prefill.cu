@@ -153,7 +153,6 @@ PrefillScratch* prefill_scratch_create() {
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_sinks), (size_t)PF_MAX * PF_Q_HEADS * sizeof(__nv_bfloat16), "d_sinks");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_dyn_bf16), (size_t)PF_MAX * 32 * sizeof(__nv_bfloat16), "d_dyn_bf16");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_dyn_f32), (size_t)PF_MAX * 32 * sizeof(float), "d_dyn_f32");
-    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_rel_bias), (size_t)PF_MAX * PF_Q_HEADS * 1025 * sizeof(float), "d_rel_bias");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_attn_out), (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16), "d_attn_out");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_wo_out), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_wo_out");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_wo_conv), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_wo_conv");
@@ -177,6 +176,7 @@ PrefillScratch* prefill_scratch_create() {
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_t_feats), (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float), "d_t_feats");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_moe_worklist), (size_t)PF_MOE_WORKLIST_CAP * sizeof(uint32_t), "d_moe_worklist");
     ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_moe_num_tiles), sizeof(int32_t), "d_moe_num_tiles");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_lp_tile), (size_t)PF_MAX * sizeof(float), "d_lp_tile");
     if (!ok) {
         prefill_scratch_destroy(pf);
         cudaGetLastError();
@@ -209,7 +209,6 @@ void prefill_scratch_destroy(PrefillScratch* pf) {
     cudaFree(pf->d_sinks);
     cudaFree(pf->d_dyn_bf16);
     cudaFree(pf->d_dyn_f32);
-    cudaFree(pf->d_rel_bias);
     cudaFree(pf->d_attn_out);
     cudaFree(pf->d_wo_out);
     cudaFree(pf->d_wo_conv);
@@ -233,6 +232,7 @@ void prefill_scratch_destroy(PrefillScratch* pf) {
     cudaFree(pf->d_t_feats);
     cudaFree(pf->d_moe_worklist);
     cudaFree(pf->d_moe_num_tiles);
+    cudaFree(pf->d_lp_tile);
     delete pf;
 }
 
@@ -3305,6 +3305,39 @@ __global__ void pf_sconv4_update_state_kernel(
     state[c * 3 + 0] = n0;
     state[c * 3 + 1] = n1;
     state[c * 3 + 2] = n2;
+}
+
+__global__ void pf_write_kv_swa_subtile_kernel(
+    const __nv_bfloat16* __restrict__ k_cur,
+    const __nv_bfloat16* __restrict__ v_cur,
+    __nv_bfloat16* __restrict__ k_ring,
+    __nv_bfloat16* __restrict__ v_ring,
+    int sub_pos_base,
+    int sub_m
+) {
+    constexpr int KV_V8 = PF_KV_DIM / 8; // 128
+    int m = blockIdx.x;
+    int col8 = threadIdx.x;
+    if (m >= sub_m || col8 >= KV_V8) return;
+    int ring_slot = (sub_pos_base + m) & PF_SWA_MASK;
+    size_t src_off = (size_t)m * KV_V8 + col8;
+    size_t dst_off = (size_t)ring_slot * KV_V8 + col8;
+    reinterpret_cast<uint4*>(k_ring)[dst_off] = __ldg(reinterpret_cast<const uint4*>(k_cur) + src_off);
+    reinterpret_cast<uint4*>(v_ring)[dst_off] = __ldg(reinterpret_cast<const uint4*>(v_cur) + src_off);
+}
+
+void launch_pf_write_kv_swa_subtile(
+    const __nv_bfloat16* k_cur,
+    const __nv_bfloat16* v_cur,
+    __nv_bfloat16* k_ring,
+    __nv_bfloat16* v_ring,
+    int sub_pos_base,
+    int sub_m,
+    cudaStream_t stream
+) {
+    if (sub_m <= 0) return;
+    pf_write_kv_swa_subtile_kernel<<<sub_m, PF_KV_DIM / 8, 0, stream>>>(
+        k_cur, v_cur, k_ring, v_ring, sub_pos_base, sub_m);
 }
 
 void launch_pf_sconv4_parallel(

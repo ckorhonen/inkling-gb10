@@ -24,7 +24,20 @@ pub const DEFAULT_DFLASH2_V5_DIR: &str =
 pub const MAX_VERIFY_M: usize = 8;
 
 /// Maximum verbatim suffix-match (SAM-256) verify width (1 anchor + 255 continuation tokens).
-/// Safe under the SWA-2048 physical ring (Z3 Theorem #2 allows up to M=1024).
+/// R221: Configurable max logical prefill chunk (default 2048; subtiled SWA-1024 inside CUDA).
+/// Set `INKLING_PF_MAX_CHUNK=1024` to A/B against R220 on the exact same binary.
+pub fn pf_max_chunk() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("INKLING_PF_MAX_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2048)
+            .clamp(256, 2048)
+    })
+}
+
+/// Safe under the SWA-2048 physical ring (Z3 Theorem #14 allows up to M=2048 with <=1024 subtiles).
 pub const MAX_SAM_VERIFY_M: usize = 256;
 
 /// Measured GB10 verify latency curve (ms) for CUDA-Graph widths `{1..6,8,12,16,24,32,48,64,96,128,192,256}`.
@@ -2521,7 +2534,7 @@ impl InklingEngineRuntime {
         let n = prompt_tokens.len();
         let mut pos = 0usize;
         while n - pos >= 64 {
-            let chunk = (n - pos - 1).min(1024);
+            let chunk = (n - pos - 1).min(pf_max_chunk());
             self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, false)?;
             pos += chunk;
         }
@@ -2632,7 +2645,7 @@ impl InklingEngineRuntime {
     ) -> Result<()> {
         let mut pos = start_pos;
         while end_pos.saturating_sub(pos) >= 64 {
-            let chunk = (end_pos - pos).min(1024);
+            let chunk = (end_pos - pos).min(pf_max_chunk());
             if let Err(e) = self.gpu.prefill_chunk(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
@@ -3491,7 +3504,7 @@ impl InklingEngineRuntime {
             let n = r.prompt_tokens.len();
             let mut pos = 0usize;
             while n.saturating_sub(pos) >= 65 {
-                let chunk = (n - 1 - pos).min(1024);
+                let chunk = (n - 1 - pos).min(pf_max_chunk());
                 self.gpu.prefill_seq_chunk(seq_slot, &r.prompt_tokens[pos..pos + chunk], pos, r.adapter_slot)?;
                 pos += chunk;
             }
@@ -3636,11 +3649,11 @@ impl InklingEngineRuntime {
         self.prefix_cache.invalidate_all();
         self.gpu.reset_kv()?;
         let mut pos = 0usize;
-        const PF_CHUNK: usize = 512;
-        let mut next_ids = Vec::with_capacity(PF_CHUNK);
-        let mut lps = Vec::with_capacity(PF_CHUNK);
+        let pf_chunk = pf_max_chunk();
+        let mut next_ids = Vec::with_capacity(pf_chunk);
+        let mut lps = Vec::with_capacity(pf_chunk);
         while pos < n {
-            let chunk = (n - pos).min(PF_CHUNK);
+            let chunk = (n - pos).min(pf_chunk);
             next_ids.clear();
             for i in 0..chunk {
                 let nxt = if pos + i + 1 < n {
