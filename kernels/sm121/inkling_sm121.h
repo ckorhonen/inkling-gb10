@@ -275,7 +275,21 @@ typedef struct {
 
 void* inkling_runtime_create(int max_global_pages, int max_lora_slots);
 void* inkling_runtime_create_ex(int max_global_pages, int max_lora_slots, int use_pico12, int use_kv12s);
+void* inkling_runtime_create_multi_ex(int max_global_pages, int max_lora_slots, int max_seqs, int use_pico12, int use_kv12s);
 int inkling_runtime_reset_kv(void* handle);
+int inkling_runtime_reset_seq_state(void* handle, int seq_slot);
+int inkling_runtime_set_seq_block_table(void* handle, int seq_slot, const int32_t* pages_host, int num_pages);
+int inkling_runtime_prefill_seq_chunk(void* handle, int seq_slot, const int32_t* tokens_host, int count, int pos_base, int adapter_slot);
+int inkling_runtime_forward_multi_seq(
+    void* handle,
+    const int32_t* tokens_host,
+    const int32_t* seq_slots_host,
+    const int32_t* positions_host,
+    const int32_t* adapter_slots_host,
+    int B,
+    int compute_logits,
+    int32_t* out_argmax_host
+);
 int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot);
 int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot);
 int inkling_runtime_kv12s_spill_stats(void* handle, int32_t* out_max_cnt, int32_t* out_max_slots, int32_t* out_ovf_sum);

@@ -5,7 +5,6 @@ use inkling_core::config::Inkling2Config;
 use inkling_core::kv_cache::{HybridKvAllocator, SeqId};
 use inkling_core::lora_pool::{AdapterDescriptor, AdapterId, BatchLoraRouting, MultiLoraPool};
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct MultiLoraScheduler {
     pub cfg: Inkling2Config,
@@ -23,7 +22,6 @@ pub struct ScheduledStep {
     pub draft_block_size: usize,
 }
 
-#[allow(dead_code)]
 impl MultiLoraScheduler {
     pub fn new(req: &MemoryBudgetRequest) -> anyhow::Result<Self> {
         let cfg = Inkling2Config::INKLING_2_MINI;
@@ -73,6 +71,7 @@ impl MultiLoraScheduler {
     }
 
     /// Build a strictly tenant-isolated decode/verify batch across active sequences.
+    #[allow(dead_code)]
     pub fn schedule_batch(&self, seq_ids: &[SeqId], draft_block_size: usize) -> anyhow::Result<ScheduledStep> {
         let mut token_adapters: Vec<Option<AdapterId>> = Vec::with_capacity(seq_ids.len() * draft_block_size);
         for &sid in seq_ids {
@@ -90,6 +89,31 @@ impl MultiLoraScheduler {
             routing,
             draft_block_size,
         })
+    }
+
+    /// Append `n_new_tokens` to an active sequence and return its updated physical block table.
+    pub fn append_tokens(
+        &mut self,
+        seq_id: SeqId,
+        expected_adapter_id: Option<AdapterId>,
+        n_new_tokens: usize,
+    ) -> anyhow::Result<&[u32]> {
+        let st = self
+            .kv
+            .append_tokens(seq_id, expected_adapter_id, n_new_tokens)?;
+        Ok(&st.global_blocks)
+    }
+
+    /// Reset KV free lists to deterministic ascending order when no sequences are active.
+    pub fn reset_if_empty(&mut self) {
+        if self.kv.active_sequences() == 0 {
+            self.kv = HybridKvAllocator::new(
+                self.cfg,
+                self.budget.allocated_global_kv_pages as usize,
+                self.budget.page_size as usize,
+                self.budget.max_concurrent_seqs as usize,
+            );
+        }
     }
 
     /// Finish a sequence, reclaiming all global KV pages, SWA/SConv slot, and adapter lease.
@@ -149,5 +173,35 @@ mod tests {
         sched.finish_sequence(s_cr).unwrap();
         sched.kv.check_invariants().unwrap();
         sched.lora_pool.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn reset_if_empty_and_append_tokens_preserve_disjoint_pages() {
+        let req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+        let mut sched = MultiLoraScheduler::new(&req).unwrap();
+        let s1 = sched.admit_sequence(None, 128).unwrap();
+        let st1 = sched.kv.get_sequence(s1).unwrap();
+        assert_eq!(st1.swa_slot, 0);
+        assert_eq!(st1.global_blocks, vec![0]);
+
+        let s2 = sched.admit_sequence(None, 128).unwrap();
+        let st2 = sched.kv.get_sequence(s2).unwrap();
+        assert_eq!(st2.swa_slot, 1);
+        assert_eq!(st2.global_blocks, vec![1]);
+
+        let blk1 = sched.append_tokens(s1, None, 1).unwrap().to_vec();
+        assert_eq!(blk1, vec![0, 2]);
+        sched.kv.check_invariants().unwrap();
+
+        sched.finish_sequence(s1).unwrap();
+        sched.finish_sequence(s2).unwrap();
+        sched.reset_if_empty();
+
+        let s3 = sched.admit_sequence(None, 256).unwrap();
+        let st3 = sched.kv.get_sequence(s3).unwrap();
+        assert_eq!(st3.swa_slot, 0);
+        assert_eq!(st3.global_blocks, vec![0, 1]);
+        sched.finish_sequence(s3).unwrap();
+        sched.kv.check_invariants().unwrap();
     }
 }

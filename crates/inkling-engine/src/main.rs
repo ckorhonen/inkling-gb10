@@ -116,10 +116,30 @@ enum Commands {
         max_seq_len: u64,
         #[arg(long, default_value_t = 16)]
         resident_loras: u32,
+        #[arg(long, default_value_t = 8)]
+        max_concurrent_seqs: u32,
         #[arg(long, value_enum, default_value_t = CliKvDtype::Kv12s)]
         kv_dtype: CliKvDtype,
         #[arg(long, default_value_t = false)]
         ddtree: bool,
+        #[arg(long, default_value_t = false)]
+        no_pico12: bool,
+    },
+    /// Phase B: Verify exact token-for-token parity and benchmark true parallel heterogeneous Multi-LoRA
+    /// batches (base + tyche + code-review simultaneously) at C=1,2,3,4,8 on GB10.
+    BenchParallelLora {
+        #[arg(long)]
+        model_dir: PathBuf,
+        #[arg(long = "adapter", value_name = "ALIAS=PATH")]
+        adapters: Vec<String>,
+        #[arg(long, default_value_t = 64)]
+        max_new_tokens: usize,
+        #[arg(long, default_value_t = 8)]
+        max_concurrent_seqs: u32,
+        #[arg(long = "max-seq-len", default_value_t = 262_144)]
+        max_seq_len: u64,
+        #[arg(long, value_enum, default_value_t = CliKvDtype::Kv12s)]
+        kv_dtype: CliKvDtype,
         #[arg(long, default_value_t = false)]
         no_pico12: bool,
     },
@@ -472,6 +492,7 @@ fn main() -> anyhow::Result<()> {
             port,
             max_seq_len,
             resident_loras,
+            max_concurrent_seqs,
             kv_dtype,
             ddtree,
             no_pico12,
@@ -480,6 +501,7 @@ fn main() -> anyhow::Result<()> {
             req.min_global_kv_tokens = max_seq_len;
             req.max_global_kv_tokens = Some(max_seq_len);
             req.max_resident_loras = resident_loras;
+            req.max_concurrent_seqs = max_concurrent_seqs.clamp(1, 16);
             req.kv_dtype = match kv_dtype {
                 CliKvDtype::Bf16 => KvDtype::Bf16,
                 CliKvDtype::Fp8 => anyhow::bail!(
@@ -487,7 +509,7 @@ fn main() -> anyhow::Result<()> {
                 ),
                 CliKvDtype::Kv12s => KvDtype::Kv12S,
             };
-            let mut rt = InklingEngineRuntime::load_ex(&model_dir, &req, !no_pico12)?;
+            let mut rt = InklingEngineRuntime::load_multi_ex(&model_dir, &req, !no_pico12)?;
             rt.ddtree = ddtree || runtime::ddtree_env_enabled();
             let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
             if let Err(e) = rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), None, drafter_ctx_cap) {
@@ -500,6 +522,186 @@ fn main() -> anyhow::Result<()> {
                 rt.load_ilora(alias, PathBuf::from(path).as_path())?;
             }
             server::serve_http(rt, &host, port)?;
+        }
+        Commands::BenchParallelLora {
+            model_dir,
+            adapters,
+            max_new_tokens,
+            max_concurrent_seqs,
+            max_seq_len,
+            kv_dtype,
+            no_pico12,
+        } => {
+            use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
+            use runtime::ParallelLoraRequest;
+            let mut req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+            req.min_global_kv_tokens = max_seq_len;
+            req.max_global_kv_tokens = Some(max_seq_len);
+            req.max_concurrent_seqs = max_concurrent_seqs.clamp(1, 16);
+            req.max_resident_loras = 16;
+            req.kv_dtype = match kv_dtype {
+                CliKvDtype::Bf16 => KvDtype::Bf16,
+                CliKvDtype::Fp8 => anyhow::bail!("--kv-dtype fp8 is not implemented; use kv12s or bf16"),
+                CliKvDtype::Kv12s => KvDtype::Kv12S,
+            };
+            let mut rt = InklingEngineRuntime::load_multi_ex(&model_dir, &req, !no_pico12)?;
+            for spec in &adapters {
+                let (alias, path) = spec
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--adapter must be ALIAS=PATH, got {}", spec))?;
+                rt.load_ilora(alias, PathBuf::from(path).as_path())?;
+            }
+            let aliases: Vec<(String, i32)> = rt.adapter_slots.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            let prompts = [
+                "Write a concise Rust function that checks whether a string is a palindrome.",
+                "Explain why binary search runs in O(log n) time in two sentences.",
+                "Review this diff for bugs: if (ptr != NULL) { free(ptr); } use(ptr);",
+                "Given a KBO parallax fit with RMS 0.12 arcsec, summarize the next check.",
+            ];
+            let encode = |rt: &InklingEngineRuntime, user_text: &str| -> anyhow::Result<Vec<u32>> {
+                let rendered = render_chat_template(
+                    &[ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(serde_json::Value::String(user_text.to_string())),
+                        name: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    }],
+                    None,
+                    Some(ReasoningEffort::None),
+                    false,
+                );
+                let enc = rt
+                    .tokenizer
+                    .encode(rendered.as_str(), false)
+                    .map_err(|e| anyhow::anyhow!("tokenize failed: {}", e))?;
+                Ok(enc.get_ids().to_vec())
+            };
+
+            let mut specs: Vec<ParallelLoraRequest> = Vec::new();
+            specs.push(ParallelLoraRequest {
+                label: "base-0".to_string(),
+                prompt_tokens: encode(&rt, prompts[0])?,
+                adapter_slot: -1,
+                max_new_tokens,
+                ignore_eos: true,
+            });
+            for (i, (alias, slot)) in aliases.iter().enumerate() {
+                specs.push(ParallelLoraRequest {
+                    label: format!("{}-{}", alias, i),
+                    prompt_tokens: encode(&rt, prompts[(i + 1) % prompts.len()])?,
+                    adapter_slot: *slot,
+                    max_new_tokens,
+                    ignore_eos: true,
+                });
+            }
+
+            println!("=== PHASE B: PARALLEL HETEROGENEOUS MULTI-LORA PARITY & THROUGHPUT (CUDA-GRAPHED) ===");
+            let mut solo_truth: std::collections::BTreeMap<(i32, Vec<u32>), Vec<u32>> = std::collections::BTreeMap::new();
+            let mut m1_ref_tps_sum = 0.0f64;
+            let mut all_ok = true;
+            for sp in &specs {
+                // Warm up + capture M=1 forward_batch CUDA Graph, then record true M=1 reference output!
+                let _ = rt.generate_greedy_graph_stream(&sp.prompt_tokens, 4, sp.adapter_slot, true, None, &mut |_| true)?;
+                let m1_ref = rt.generate_greedy_graph_stream(&sp.prompt_tokens, sp.max_new_tokens, sp.adapter_slot, true, None, &mut |_| true)?;
+                m1_ref_tps_sum += m1_ref.decode_tps;
+                println!("  [M=1 REF  {:18}] slot={:2} {:6.2} tok/s (ttft={:.1}ms, toks={})",
+                    sp.label, sp.adapter_slot, m1_ref.decode_tps, m1_ref.ttft_ms, m1_ref.generated_tokens.len());
+                solo_truth.insert((sp.adapter_slot, sp.prompt_tokens.clone()), m1_ref.generated_tokens);
+            }
+            let m1_avg_tps = m1_ref_tps_sum / specs.len() as f64;
+
+            let mut solo_tps_sum = 0.0f64;
+            for sp in &specs {
+                // Warm up (2 calls: eager + CUDA Graph capture) before timed C=1 multi-seq run.
+                let mut w = sp.clone();
+                w.max_new_tokens = 4;
+                let _ = rt.generate_parallel_multi_lora_batch(std::slice::from_ref(&w))?;
+                let _ = rt.generate_parallel_multi_lora_batch(std::slice::from_ref(&w))?;
+                let res = rt.generate_parallel_multi_lora_batch(std::slice::from_ref(sp))?;
+                solo_tps_sum += res[0].per_seq_tps;
+                let truth = &solo_truth[&(sp.adapter_slot, sp.prompt_tokens.clone())];
+                let ok = res[0].generated_tokens == *truth;
+                if !ok {
+                    all_ok = false;
+                    let first_diff = truth.iter().zip(res[0].generated_tokens.iter()).position(|(a, b)| a != b);
+                    println!("    [DIFF] C=1 multiseq {} vs M=1 forward_batch: first_diff={:?}", sp.label, first_diff);
+                }
+                println!("  [C=1 MS   {:18}] slot={:2} {:6.2} tok/s (wall={:.1}ms, toks={}, eos={}, parity_vs_m1={})",
+                    sp.label, res[0].adapter_slot, res[0].per_seq_tps, res[0].wall_ms,
+                    res[0].generated_tokens.len(), res[0].hit_eos, ok);
+            }
+            let solo_avg_tps = solo_tps_sum / specs.len() as f64;
+
+            let mut configs: Vec<(&str, Vec<ParallelLoraRequest>)> = Vec::new();
+            if specs.len() >= 3 {
+                configs.push(("C=2 (loraA+loraB)", vec![specs[1].clone(), specs[2].clone()]));
+                configs.push(("C=3 (base+loraA+loraB)", vec![specs[0].clone(), specs[1].clone(), specs[2].clone()]));
+            } else if specs.len() == 2 {
+                configs.push(("C=2 (base+loraA)", vec![specs[0].clone(), specs[1].clone()]));
+            }
+            if max_concurrent_seqs >= 4 && specs.len() >= 2 {
+                let mut v4 = Vec::new();
+                for k in 0..4 {
+                    let mut r = specs[k % specs.len()].clone();
+                    r.label = format!("c4-{}-{}", k, r.label);
+                    v4.push(r);
+                }
+                configs.push(("C=4 (mixed)", v4));
+            }
+            if max_concurrent_seqs >= 8 && specs.len() >= 2 {
+                let mut v8 = Vec::new();
+                for k in 0..8 {
+                    let mut r = specs[k % specs.len()].clone();
+                    r.label = format!("c8-{}-{}", k, r.label);
+                    v8.push(r);
+                }
+                configs.push(("C=8 (mixed)", v8));
+            }
+
+            for (cname, batch) in configs {
+                // Warm up (2 calls: eager + CUDA Graph capture) before steady-state timing.
+                let warm_batch: Vec<ParallelLoraRequest> = batch
+                    .iter()
+                    .map(|r| {
+                        let mut w = r.clone();
+                        w.max_new_tokens = 4;
+                        w
+                    })
+                    .collect();
+                let _ = rt.generate_parallel_multi_lora_batch(&warm_batch)?;
+                let _ = rt.generate_parallel_multi_lora_batch(&warm_batch)?;
+
+                let t0 = std::time::Instant::now();
+                let outs = rt.generate_parallel_multi_lora_batch(&batch)?;
+                let wall_s = t0.elapsed().as_secs_f64().max(1e-6);
+                let total_dec_toks: usize = outs.iter().map(|o| o.generated_tokens.len().saturating_sub(1)).sum();
+                let agg_tps = total_dec_toks as f64 / wall_s;
+                let mut diffs = 0usize;
+                for (req_i, out_i) in batch.iter().zip(outs.iter()) {
+                    let truth = &solo_truth[&(req_i.adapter_slot, req_i.prompt_tokens.clone())];
+                    if out_i.generated_tokens != *truth {
+                        diffs += 1;
+                        let first_diff = truth.iter().zip(out_i.generated_tokens.iter()).position(|(a, b)| a != b);
+                        println!("    [DIFF] {} vs M=1 forward_batch: first_diff={:?}", out_i.label, first_diff);
+                    }
+                }
+                if diffs > 0 { all_ok = false; }
+                let (max_cnt, max_slots, ovf_sum) = rt.gpu.kv12s_spill_stats();
+                println!(
+                    "  [BATCH {:22}] B={} agg={:6.2} tok/s ({:.2}x vs C=1 MS {:.2} | {:.2}x vs M=1 ref {:.2}) | per_seq={:5.2} tok/s | parity_diffs={} | kv12s_spill={}/{}(ovf={})",
+                    cname, batch.len(), agg_tps,
+                    agg_tps / solo_avg_tps.max(1e-6), solo_avg_tps,
+                    agg_tps / m1_avg_tps.max(1e-6), m1_avg_tps,
+                    agg_tps / batch.len() as f64, diffs, max_cnt, max_slots, ovf_sum
+                );
+                if ovf_sum != 0 { all_ok = false; }
+            }
+            if !all_ok {
+                anyhow::bail!("Parallel Multi-LoRA parity (vs M=1 forward_batch) or KV12S overflow check FAILED");
+            }
+            println!("=== ALL PARALLEL MULTI-LORA PARITY & KV12S CHECKS PASSED (0 diffs vs M=1 forward_batch, 0 overflows) ===");
         }
         Commands::BenchSglangParity {
             model_dir,

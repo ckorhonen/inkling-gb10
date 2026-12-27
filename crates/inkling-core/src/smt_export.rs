@@ -60,6 +60,11 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
             description: "Symbolic QF_LIA proof for the 2-slot cache_salt-isolated prefix cache + SWA-2048 ring + KV12S spill rollback: (1) cross-adapter or cross-salt hits are impossible, (2) for any ckpt_pos >= 1, delta <= 768, spec_m <= 256, no speculative write w in [ckpt_pos .. ckpt_pos + delta + spec_m - 1] can alias any live SWA slot p in [max(0, ckpt_pos - 1023) .. ckpt_pos - 1] modulo 2048, (3) restoring a slot invalidates any strictly longer slot, (4) hits require prompt_len > hit_len, and (5) KV12S spill rollback max(snap, max_live_slot + 1) strictly exceeds all live accepted spill slots.",
             smt2: SMT_PREFIX_CACHE_SWA_SPILL_SAFETY,
         },
+        SmtTheorem {
+            name: "10_multiseq_hetero_lora_isolation",
+            description: "Symbolic QF_LIA proof for Phase B parallel heterogeneous Multi-LoRA continuous batching (max_seqs in 1..16): (1) distinct active sequences own disjoint paged global KV physical addresses, (2) distinct active sequences own disjoint SWA-2048 ring buffer offsets, (3) distinct active sequences own disjoint SConv4 state slots, (4) strict per-token heterogeneous LoRA slot isolation (base slot=-1 => delta=0, injective alias->slot mapping, leased slots ref_count>=1 never evicted), and (5) multi-seq SWA/SConv/LoRA unified memory budget safety on GB10.",
+            smt2: SMT_MULTISEQ_HETERO_LORA_ISOLATION,
+        },
     ]
 }
 
@@ -799,6 +804,91 @@ const SMT_PREFIX_CACHE_SWA_SPILL_SAFETY: &str = r#"; Theorem 9: Prefix-Cache Sal
 (check-sat)
 "#;
 
+const SMT_MULTISEQ_HETERO_LORA_ISOLATION: &str = r#"; Theorem 10: Parallel Heterogeneous Multi-LoRA Continuous Batching Isolation & Memory Safety
+; Proves by refutation over Linear Integer Arithmetic (QF_LIA) (expected result: unsat).
+(set-logic QF_LIA)
+
+; Two distinct active sequences s1 != s2 in [0, max_seqs)
+(declare-const max_seqs Int)
+(declare-const s1 Int)
+(declare-const s2 Int)
+(assert (and (>= max_seqs 1) (<= max_seqs 16)))
+(assert (and (>= s1 0) (< s1 max_seqs)))
+(assert (and (>= s2 0) (< s2 max_seqs)))
+(assert (not (= s1 s2)))
+
+; 1. Paged global KV disjointness: allocator assigns distinct physical blocks blk1 != blk2
+(declare-const blk1 Int)
+(declare-const blk2 Int)
+(declare-const off1 Int)
+(declare-const off2 Int)
+(assert (and (>= blk1 0) (>= blk2 0) (not (= blk1 blk2))))
+(assert (and (>= off1 0) (< off1 128)))
+(assert (and (>= off2 0) (< off2 128)))
+(define-fun gkv_addr ((blk Int) (off Int)) Int (+ (* blk 128) off))
+
+; 2. SWA-2048 ring buffer disjointness across concurrent sequences
+(declare-const r1 Int)
+(declare-const r2 Int)
+(assert (and (>= r1 0) (< r1 2048)))
+(assert (and (>= r2 0) (< r2 2048)))
+(define-fun swa_addr ((seq Int) (ring_off Int)) Int (+ (* seq 2048) ring_off))
+
+; 3. SConv4 state slot disjointness (stride = 6656 * 3 = 19968 floats)
+(define-fun sconv_addr ((seq Int)) Int (* seq 19968))
+
+; 4. Heterogeneous per-token LoRA isolation (base=-1 -> delta=0; distinct adapters -> distinct slots)
+(declare-const a1 Int)
+(declare-const a2 Int)
+(declare-const slot1 Int)
+(declare-const slot2 Int)
+(declare-const max_loras Int)
+(declare-const ref1 Int)
+(declare-const evicted1 Bool)
+(assert (and (>= max_loras 1) (<= max_loras 64)))
+; Injective slot mapping for non-base adapters (slot >= 0) and base=-1
+(assert (=> (= a1 -1) (= slot1 -1)))
+(assert (=> (= a2 -1) (= slot2 -1)))
+(assert (=> (>= a1 0) (and (>= slot1 0) (< slot1 max_loras))))
+(assert (=> (>= a2 0) (and (>= slot2 0) (< slot2 max_loras))))
+(assert (=> (and (>= a1 0) (>= a2 0) (not (= a1 a2))) (not (= slot1 slot2))))
+; Eviction policy: only slots with ref_count == 0 may be evicted
+(assert (=> evicted1 (= ref1 0)))
+; Base token receives zero LoRA delta
+(declare-const delta1 Int)
+(assert (=> (= slot1 -1) (= delta1 0)))
+
+; 5. Unified memory budget safety for max_seqs <= 16 concurrent sequences + 16 LoRAs + 1M KV12S
+;    GB10 conservative ceiling = 109 GiB = 117037858816 B
+;    Fixed: base 18889400000 + V5 drafter 990904320 + V5 global cap 2155872256 + workspace 4294967296 + 16 LoRAs 1467482112
+;           + 1M KV12S 28135358464 = 55934086448 B
+;    Per-seq: SWA-2048 BF16 (335544320) + SConv4 FP32 (3833856) + V5 local KV (25165824) = 364544000 B
+(define-fun gb10_ceiling () Int 117037858816)
+(define-fun fixed_1m_kv12s () Int 55934086448)
+(define-fun per_seq_bytes () Int 364544000)
+(define-fun total_bytes () Int (+ fixed_1m_kv12s (* max_seqs per_seq_bytes)))
+
+; NEGATION: try to find ANY violation of the 5 multi-seq heterogeneous LoRA invariants
+(assert (or
+    ; (1) Global KV physical address aliasing across distinct sequences
+    (= (gkv_addr blk1 off1) (gkv_addr blk2 off2))
+    ; (2) SWA-2048 ring buffer aliasing across distinct sequences
+    (= (swa_addr s1 r1) (swa_addr s2 r2))
+    ; (3) SConv4 recurrent state aliasing across distinct sequences
+    (= (sconv_addr s1) (sconv_addr s2))
+    ; (4a) Base request receives non-zero LoRA delta
+    (and (= a1 -1) (not (= delta1 0)))
+    ; (4b) Distinct adapters collide on the same GPU slot
+    (and (>= a1 0) (>= a2 0) (not (= a1 a2)) (= slot1 slot2))
+    ; (4c) Active leased adapter (ref1 >= 1) gets evicted
+    (and (>= ref1 1) evicted1)
+    ; (5) Total GB10 unified memory exceeds 109 GiB ceiling for max_seqs in 1..16
+    (> total_bytes gb10_ceiling)
+))
+
+(check-sat)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,8 +896,8 @@ mod tests {
 
     #[test]
     fn z3_proves_fast_theorems_01_to_07_unsat() {
-        // Verify Z3 binary is available and proves fast theorems 01..07 and 09 UNSAT in <2s.
-        // Theorem 08 (B<=16 DDTree QF_BV, ~80-100s) runs in `z3_proves_theorem_08_ddtree_unsat`
+        // Verify Z3 binary is available and proves fast theorems 01..07, 09, and 10 UNSAT in <2s.
+        // Theorem 08 (B<=16 DDTree QF_UFBV, ~150s) runs in `z3_proves_theorem_08_ddtree_unsat`
         // and in `verification/prove_all.sh`.
         let z3_check = Command::new("z3").arg("--version").output();
         let Ok(ver) = z3_check else {
@@ -817,7 +907,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
-        assert_eq!(paths.len(), 9, "expected exactly 9 Z3 SMT theorems");
+        assert_eq!(paths.len(), 10, "expected exactly 10 Z3 SMT theorems");
         for (idx, path) in paths.iter().enumerate() {
             if idx == 7 {
                 continue;

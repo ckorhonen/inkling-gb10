@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use inkling_core::budget::{plan_memory_budget, KvDtype, MemoryBudgetPlan, MemoryBudgetRequest};
 use inkling_core::config::Inkling2Config;
+use inkling_core::lora_pool::AdapterDescriptor;
 use inkling_cuda::{
     GpuRuntime, InklingDFlash2V5LayerUpload, InklingDFlash2V5Upload, InklingDFlashLayerUpload,
     InklingDFlashUpload, InklingLayerUpload,
@@ -1729,7 +1730,9 @@ pub struct InklingEngineRuntime {
     pub tokenizer: Tokenizer,
     pub digit_codec: DigitCodec,
     pub adapter_slots: BTreeMap<String, i32>,
+    pub adapter_descriptors: BTreeMap<String, AdapterDescriptor>,
     pub max_lora_slots: usize,
+    pub max_concurrent_seqs: usize,
     #[allow(dead_code)]
     pub active_inplace_slot: i32,
     pub dflash_loaded: bool,
@@ -1737,6 +1740,26 @@ pub struct InklingEngineRuntime {
     pub drafter_ctx_cap: usize,
     pub ddtree: bool,
     pub prefix_cache: PrefixCacheState,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParallelLoraRequest {
+    pub label: String,
+    pub prompt_tokens: Vec<u32>,
+    pub adapter_slot: i32,
+    pub max_new_tokens: usize,
+    pub ignore_eos: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ParallelLoraResult {
+    pub label: String,
+    pub adapter_slot: i32,
+    pub generated_tokens: Vec<u32>,
+    pub hit_eos: bool,
+    pub per_seq_tps: f64,
+    pub wall_ms: f64,
 }
 
 /// Validate a proposed adapter alias against existing registrations and capacity.
@@ -1768,6 +1791,7 @@ fn validate_new_adapter_alias(
 }
 
 /// Strict model/adapter alias resolution (unknown names fail closed with `Err`).
+#[allow(dead_code)]
 fn resolve_adapter_slot_strict(model_name: &str, existing: &BTreeMap<String, i32>) -> Result<i32> {
     if model_name == "base" || model_name == "Inkling-2-Mini" {
         return Ok(-1);
@@ -1859,6 +1883,16 @@ impl InklingEngineRuntime {
         budget_req: &MemoryBudgetRequest,
         use_pico12: bool,
     ) -> Result<Self> {
+        let mut req = budget_req.clone();
+        req.max_concurrent_seqs = 1;
+        Self::load_multi_ex(model_dir, &req, use_pico12)
+    }
+
+    pub fn load_multi_ex(
+        model_dir: &Path,
+        budget_req: &MemoryBudgetRequest,
+        use_pico12: bool,
+    ) -> Result<Self> {
         let cfg = Inkling2Config::INKLING_2_MINI;
         let budget = plan_memory_budget(&cfg, budget_req)?;
 
@@ -1881,11 +1915,12 @@ impl InklingEngineRuntime {
 
         let max_pages = (budget.allocated_global_kv_pages as i32).min(8192);
         let max_loras = budget.max_resident_loras.max(2) as i32;
+        let max_seqs = budget.max_concurrent_seqs.clamp(1, 16) as i32;
         let use_kv12s = budget.kv_dtype == KvDtype::Kv12S;
-        let mut gpu = GpuRuntime::create_ex(max_pages, max_loras, use_pico12, use_kv12s)?;
+        let mut gpu = GpuRuntime::create_multi_ex(max_pages, max_loras, max_seqs, use_pico12, use_kv12s)?;
         eprintln!(
-            "[LOAD] R12 lossless modes: PICO12={} | KV12S={} ({:?})",
-            use_pico12, use_kv12s, budget.kv_dtype
+            "[LOAD] R12 lossless modes: PICO12={} | KV12S={} ({:?}) | max_concurrent_seqs={}",
+            use_pico12, use_kv12s, budget.kv_dtype, max_seqs
         );
 
         // Upload root tensors
@@ -2022,7 +2057,9 @@ impl InklingEngineRuntime {
             tokenizer,
             digit_codec,
             adapter_slots: BTreeMap::new(),
+            adapter_descriptors: BTreeMap::new(),
             max_lora_slots: max_loras as usize,
+            max_concurrent_seqs: max_seqs as usize,
             active_inplace_slot: -1,
             dflash_loaded: false,
             drafter_kind: "none",
@@ -2289,6 +2326,7 @@ impl InklingEngineRuntime {
         }
 
         self.adapter_slots.insert(alias.to_string(), slot);
+        self.adapter_descriptors.insert(alias.to_string(), bundle.descriptor.clone());
         eprintln!(
             "[LORA] Loaded '{}' (run_id={}, {}/{} modules, {:.2} MiB) -> GPU slot {} in {:.1} ms",
             alias,
@@ -2302,6 +2340,7 @@ impl InklingEngineRuntime {
         Ok(slot)
     }
 
+    #[allow(dead_code)]
     pub fn resolve_slot(&self, model_name: &str) -> Result<i32> {
         resolve_adapter_slot_strict(model_name, &self.adapter_slots)
     }
@@ -2472,7 +2511,8 @@ impl InklingEngineRuntime {
         enable_ddtree: bool,
     ) -> Result<SpecDecodeMetrics> {
         let mut noop = |_ids: &[u32]| true;
-        let (res, verify_steps) = self.generate_speculative_core(
+        let mut never_yield = || false;
+        let (res, verify_steps, _yielded) = self.generate_speculative_core(
             prompt_tokens,
             max_new_tokens,
             adapter_slot,
@@ -2482,6 +2522,7 @@ impl InklingEngineRuntime {
             enable_ddtree,
             None,
             &mut noop,
+            &mut never_yield,
         )?;
         Ok(SpecDecodeMetrics {
             generated_tokens: res.generated_tokens,
@@ -2699,6 +2740,7 @@ impl InklingEngineRuntime {
 
     /// True token-streaming DFlash2 + SAM (+ optional DDTree) speculative decode
     /// with 0-ULP `cache_salt`-isolated prefix caching and `ignore_eos` support.
+    #[allow(dead_code)]
     pub fn generate_speculative_stream(
         &mut self,
         prompt_tokens: &[u32],
@@ -2708,8 +2750,35 @@ impl InklingEngineRuntime {
         cache_salt: Option<&str>,
         on_tokens: &mut dyn FnMut(&[u32]) -> bool,
     ) -> Result<StreamGenResult> {
+        let mut never_yield = || false;
+        let (res, _yielded) = self.generate_speculative_stream_yieldable(
+            prompt_tokens,
+            max_new_tokens,
+            adapter_slot,
+            ignore_eos,
+            cache_salt,
+            on_tokens,
+            &mut never_yield,
+        )?;
+        Ok(res)
+    }
+
+    /// Yieldable variant of `generate_speculative_stream`: if `should_yield()` returns `true`
+    /// after a committed step, stops cleanly leaving slot 0's KV/SWA/SConv intact and returns
+    /// `Some((pos, next_anchor_tok))` so the continuous-batching scheduler can promote it to C>=2!
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_speculative_stream_yieldable(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        ignore_eos: bool,
+        cache_salt: Option<&str>,
+        on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<(StreamGenResult, Option<(usize, u32)>)> {
         let enable_ddtree = self.ddtree;
-        let (res, _verify_steps) = self.generate_speculative_core(
+        let (res, _verify_steps, yielded) = self.generate_speculative_core(
             prompt_tokens,
             max_new_tokens,
             adapter_slot,
@@ -2719,8 +2788,9 @@ impl InklingEngineRuntime {
             enable_ddtree,
             cache_salt,
             on_tokens,
+            should_yield,
         )?;
-        Ok(res)
+        Ok((res, yielded))
     }
 
     /// Unified speculative decode state machine (single source of truth for streaming & non-streaming callers).
@@ -2736,7 +2806,8 @@ impl InklingEngineRuntime {
         enable_ddtree: bool,
         cache_salt: Option<&str>,
         on_tokens: &mut dyn FnMut(&[u32]) -> bool,
-    ) -> Result<(StreamGenResult, usize)> {
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<(StreamGenResult, usize, Option<(usize, u32)>)> {
         anyhow::ensure!(self.dflash_loaded, "DFlash2 drafter not loaded; call load_dflash() first");
         anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
 
@@ -2771,6 +2842,7 @@ impl InklingEngineRuntime {
                     hit_eos: false,
                 },
                 0,
+                None,
             ));
         }
 
@@ -2804,6 +2876,7 @@ impl InklingEngineRuntime {
         let sam_cap_m = if is_v5 { sam_max_m_env() } else { MAX_VERIFY_M };
         let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
         let ddtree_active = enable_ddtree && is_v5;
+        let mut yielded_state: Option<(usize, u32)> = None;
 
         let t_dec = Instant::now();
         while client_ok && out.len() < max_new_tokens && (ignore_eos || !hit_eos) {
@@ -2997,6 +3070,10 @@ impl InklingEngineRuntime {
                     client_ok = on_tokens(&step_toks[..step_n]);
                 }
                 anchor_tok = bonus_tok;
+                if client_ok && out.len() < max_new_tokens && (ignore_eos || !hit_eos) && should_yield() {
+                    yielded_state = Some((pos, anchor_tok));
+                    break;
+                }
                 continue;
             }
 
@@ -3199,6 +3276,10 @@ impl InklingEngineRuntime {
                 client_ok = on_tokens(&step_toks[..step_n]);
             }
             anchor_tok = bonus_tok;
+            if client_ok && out.len() < max_new_tokens && (ignore_eos || !hit_eos) && should_yield() {
+                yielded_state = Some((pos, anchor_tok));
+                break;
+            }
         }
 
         let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
@@ -3226,7 +3307,9 @@ impl InklingEngineRuntime {
             self.prefix_cache.invalidate_all();
             return Err(e.into());
         }
-        if use_prefix_cache {
+        if yielded_state.is_some() {
+            self.prefix_cache.invalidate_all();
+        } else if use_prefix_cache {
             self.prefix_cache.update_max_written(max_written_pos);
         }
 
@@ -3245,7 +3328,206 @@ impl InklingEngineRuntime {
                 hit_eos,
             },
             verify_steps,
+            yielded_state,
         ))
+    }
+
+    /// Phase B: Run a heterogeneous batch of concurrent queries (potentially targeting different
+    /// resident LoRA adapters + Base simultaneously) in shared `forward_multi_seq` GPU steps!
+    pub fn generate_parallel_multi_lora_batch(
+        &mut self,
+        requests: &[ParallelLoraRequest],
+    ) -> Result<Vec<ParallelLoraResult>> {
+        use crate::scheduler::MultiLoraScheduler;
+        anyhow::ensure!(!requests.is_empty(), "parallel batch must be non-empty");
+        anyhow::ensure!(
+            requests.len() <= self.max_concurrent_seqs,
+            "batch size {} exceeds max_concurrent_seqs {}",
+            requests.len(),
+            self.max_concurrent_seqs
+        );
+        self.prefix_cache.invalidate_all();
+        self.gpu.reset_kv()?;
+
+        let mut req_budget = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+        req_budget.min_global_kv_tokens = (self.budget.allocated_global_kv_pages as usize * 128) as u64;
+        req_budget.max_global_kv_tokens = Some(req_budget.min_global_kv_tokens);
+        req_budget.max_concurrent_seqs = self.max_concurrent_seqs as u32;
+        req_budget.max_resident_loras = self.max_lora_slots as u32;
+        req_budget.kv_dtype = self.budget.kv_dtype;
+        let mut sched = MultiLoraScheduler::new(&req_budget)?;
+
+        struct ActiveItem {
+            idx: usize,
+            seq_id: u64,
+            seq_slot: i32,
+            adapter_slot: i32,
+            adapter_id: Option<u32>,
+            pos: usize,
+            next_tok: u32,
+            max_new_tokens: usize,
+            ignore_eos: bool,
+            out: Vec<u32>,
+            hit_eos: bool,
+            t_start: Instant,
+        }
+
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+        let mut active: Vec<ActiveItem> = Vec::with_capacity(requests.len());
+        let mut results: Vec<Option<ParallelLoraResult>> = vec![None; requests.len()];
+
+        let make_desc = |slot: i32| -> Option<AdapterDescriptor> {
+            if slot < 0 {
+                return None;
+            }
+            Some(AdapterDescriptor {
+                id: (slot + 1) as u32,
+                name: format!("slot-{}", slot),
+                num_modules: 264,
+                attn_rank: 64,
+                ctrl_rank: 16,
+                size_bytes: Inkling2Config::DEFAULT_LORA_ADAPTER_BYTES,
+            })
+        };
+
+        for (idx, r) in requests.iter().enumerate() {
+            anyhow::ensure!(!r.prompt_tokens.is_empty(), "request {} prompt must be non-empty", r.label);
+            anyhow::ensure!(
+                r.adapter_slot >= -1 && r.adapter_slot < self.max_lora_slots as i32,
+                "invalid adapter_slot {} for request {}",
+                r.adapter_slot, r.label
+            );
+            let desc = make_desc(r.adapter_slot);
+            let adapter_id = desc.as_ref().map(|d| d.id);
+            let seq_id = sched.admit_sequence(desc, r.prompt_tokens.len())?;
+            let st = sched.kv.get_sequence(seq_id).unwrap();
+            let seq_slot = st.swa_slot as i32;
+            let pages = st.global_blocks.clone();
+            self.gpu.reset_seq_state(seq_slot)?;
+            self.gpu.set_seq_block_table(seq_slot, &pages)?;
+
+            let t_start = Instant::now();
+            let n = r.prompt_tokens.len();
+            let mut pos = 0usize;
+            while n.saturating_sub(pos) >= 65 {
+                let chunk = (n - 1 - pos).min(1024);
+                self.gpu.prefill_seq_chunk(seq_slot, &r.prompt_tokens[pos..pos + chunk], pos, r.adapter_slot)?;
+                pos += chunk;
+            }
+            while pos < n - 1 {
+                self.gpu.forward_multi_seq(
+                    &[r.prompt_tokens[pos]],
+                    &[seq_slot],
+                    &[pos],
+                    &[r.adapter_slot],
+                    false,
+                    None,
+                )?;
+                pos += 1;
+            }
+            let mut first = [0u32; 1];
+            self.gpu.forward_multi_seq(
+                &[r.prompt_tokens[n - 1]],
+                &[seq_slot],
+                &[n - 1],
+                &[r.adapter_slot],
+                true,
+                Some(&mut first),
+            )?;
+            let mut out = Vec::with_capacity(r.max_new_tokens);
+            let mut hit_eos = false;
+            if r.max_new_tokens > 0 {
+                out.push(first[0]);
+                hit_eos = !r.ignore_eos && first[0] == eos;
+            }
+            if out.len() >= r.max_new_tokens || hit_eos {
+                let wall_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                results[idx] = Some(ParallelLoraResult {
+                    label: r.label.clone(),
+                    adapter_slot: r.adapter_slot,
+                    per_seq_tps: if out.len() > 1 { (out.len() - 1) as f64 / (wall_ms / 1000.0).max(1e-6) } else { 0.0 },
+                    generated_tokens: out,
+                    hit_eos,
+                    wall_ms,
+                });
+                sched.finish_sequence(seq_id)?;
+            } else {
+                active.push(ActiveItem {
+                    idx,
+                    seq_id,
+                    seq_slot,
+                    adapter_slot: r.adapter_slot,
+                    adapter_id,
+                    pos: n,
+                    next_tok: first[0],
+                    max_new_tokens: r.max_new_tokens,
+                    ignore_eos: r.ignore_eos,
+                    out,
+                    hit_eos,
+                    t_start,
+                });
+            }
+        }
+
+        let mut toks = Vec::with_capacity(active.len());
+        let mut sslots = Vec::with_capacity(active.len());
+        let mut positions = Vec::with_capacity(active.len());
+        let mut aslots = Vec::with_capacity(active.len());
+        let mut argmax = vec![0u32; requests.len()];
+
+        while !active.is_empty() {
+            toks.clear();
+            sslots.clear();
+            positions.clear();
+            aslots.clear();
+            for item in &active {
+                let old_pages = sched.kv.get_sequence(item.seq_id).unwrap().global_blocks.len();
+                let updated = sched.append_tokens(item.seq_id, item.adapter_id, 1)?;
+                if updated.len() > old_pages {
+                    let pages_vec = updated.to_vec();
+                    self.gpu.set_seq_block_table(item.seq_slot, &pages_vec)?;
+                }
+                toks.push(item.next_tok);
+                sslots.push(item.seq_slot);
+                positions.push(item.pos);
+                aslots.push(item.adapter_slot);
+            }
+            let b = active.len();
+            self.gpu.forward_multi_seq(&toks, &sslots, &positions, &aslots, true, Some(&mut argmax[..b]))?;
+
+            let mut still_active = Vec::with_capacity(b);
+            for (i, mut item) in active.into_iter().enumerate() {
+                let tok = argmax[i];
+                item.out.push(tok);
+                item.pos += 1;
+                item.next_tok = tok;
+                if !item.ignore_eos && tok == eos {
+                    item.hit_eos = true;
+                }
+                if item.out.len() >= item.max_new_tokens || item.hit_eos {
+                    let wall_ms = item.t_start.elapsed().as_secs_f64() * 1000.0;
+                    results[item.idx] = Some(ParallelLoraResult {
+                        label: requests[item.idx].label.clone(),
+                        adapter_slot: item.adapter_slot,
+                        per_seq_tps: if item.out.len() > 1 {
+                            (item.out.len() - 1) as f64 / (wall_ms / 1000.0).max(1e-6)
+                        } else {
+                            0.0
+                        },
+                        generated_tokens: item.out,
+                        hit_eos: item.hit_eos,
+                        wall_ms,
+                    });
+                    sched.finish_sequence(item.seq_id)?;
+                } else {
+                    still_active.push(item);
+                }
+            }
+            active = still_active;
+        }
+        sched.kv.check_invariants().map_err(|e| anyhow::anyhow!(e))?;
+        self.gpu.check_kv12s_overflow()?;
+        Ok(results.into_iter().map(|o| o.expect("all requests finished")).collect())
     }
 
     /// Compute exact teacher-forced prompt token logprobs (`out[0] = None`, `out[i] = ln P(tok[i] | tok[..i])`).

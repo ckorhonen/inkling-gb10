@@ -312,6 +312,100 @@ void launch_snap_kv12s_spill_cnt_all8(
     int n_ptrs,
     cudaStream_t stream);
 
+// Phase B: Heterogeneous Multi-LoRA SGMV & Multi-Seq forward declarations
+void launch_multi_lora_hetero_sgmv(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* y,
+    const void* const* a_ptrs,
+    const void* const* b_ptrs,
+    const float* scales,
+    const int32_t* ranks,
+    const int32_t* token_slots,
+    float* mid,
+    int M, int K, int N, int max_R,
+    cudaStream_t stream);
+__global__ void multiseq_sconv4_step_kernel(
+    const __nv_bfloat16* __restrict__ cur,
+    const __nv_bfloat16* __restrict__ w_stat,
+    const float* __restrict__ dyn_taps,
+    float* __restrict__ st_base,
+    size_t st_seq_stride,
+    size_t ch_off,
+    const int32_t* __restrict__ d_seq_slots,
+    __nv_bfloat16* __restrict__ dst,
+    int B, int C, int n_heads, float inv_sqrt_scale);
+__global__ void multiseq_sconv4_residual_add_kernel(
+    const __nv_bfloat16* __restrict__ cur,
+    const __nv_bfloat16* __restrict__ w_stat,
+    const float* __restrict__ dyn_taps,
+    float* __restrict__ st_base,
+    size_t st_seq_stride,
+    size_t ch_off,
+    const int32_t* __restrict__ d_seq_slots,
+    float* __restrict__ res_cur_f32,
+    int add_a,
+    int B, int C, int n_heads, float inv_sqrt_scale);
+__global__ void multiseq_head_scale_l2_clip_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ scale,
+    float threshold,
+    const int32_t* __restrict__ d_seq_pos,
+    int apply_log_tau,
+    int B, int n_heads, int dim);
+__global__ void multiseq_compute_rel_bias_kernel(
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    const __nv_bfloat16* __restrict__ sinks,
+    const int32_t* __restrict__ d_seq_pos,
+    float* __restrict__ rel_bias,
+    int B);
+__global__ void multiseq_write_kv_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_cur,
+    const __nv_bfloat16* __restrict__ v_cur,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    size_t swa_seq_stride,
+    const int32_t* __restrict__ d_seq_slots,
+    const int32_t* __restrict__ d_seq_pos,
+    int is_swa,
+    int B);
+__global__ void multiseq_write_kv12s_kernel(
+    const __nv_bfloat16* __restrict__ k_cur,
+    const __nv_bfloat16* __restrict__ v_cur,
+    Kv12sHead* __restrict__ k_heads,
+    Kv12sSpill* __restrict__ k_spill_pool,
+    int32_t* __restrict__ k_spill_cnt,
+    int32_t* __restrict__ k_spill_overflow,
+    Kv12sHead* __restrict__ v_heads,
+    Kv12sSpill* __restrict__ v_spill_pool,
+    int32_t* __restrict__ v_spill_cnt,
+    int32_t* __restrict__ v_spill_overflow,
+    int max_spill_slots,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    const int32_t* __restrict__ d_seq_slots,
+    const int32_t* __restrict__ d_seq_pos,
+    int B);
+void launch_multiseq_attn_bf16_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const int32_t* d_seq_block_tables, int max_global_pages, size_t swa_seq_stride,
+    const int32_t* d_seq_slots, const int32_t* d_seq_pos,
+    int is_swa, int max_splits, int B,
+    float* partial_out, float* partial_m, float* partial_l,
+    cudaStream_t stream);
+void launch_multiseq_attn_kv12s_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
+    const int32_t* d_seq_block_tables, int max_global_pages,
+    const int32_t* d_seq_slots, const int32_t* d_seq_pos,
+    int max_splits, int B,
+    float* partial_out, float* partial_m, float* partial_l,
+    cudaStream_t stream);
+
 // Forward declarations from sibling .cu files
 void launch_dense_gemm_bf16(
     const __nv_bfloat16* x,
@@ -1058,8 +1152,22 @@ struct InklingRuntimeHandle {
     float* d_scales;
     int32_t* d_token_slot;
 
-    // KV Cache & SConv4 state (1 active sequence context for direct verification & single-stream bench,
-    // extensible to multi-seq via HybridKvAllocator offsets!)
+    // Phase B: Multi-sequence concurrent pools & heterogeneous LoRA device pointer tables
+    int max_seqs;
+    int32_t* d_seq_block_tables;      // [max_seqs, max_global_pages]
+    int32_t* d_ms_seq_slots;          // [16]
+    int32_t* d_ms_seq_pos;            // [16]
+    int32_t* d_ms_token_slots;        // [16]
+    void** d_attn_a_tbl[24][5];       // each [max_lora_slots]
+    void** d_attn_b_tbl[24][5];       // each [max_lora_slots]
+    void** d_ctrl_a_tbl[12][4][3];    // each [max_lora_slots]
+    void** d_ctrl_b_tbl[12][4][3];    // each [max_lora_slots]
+    float* d_lora_attn_scales;        // [max_lora_slots]
+    float* d_lora_ctrl_scales;        // [max_lora_slots]
+    int32_t* d_lora_attn_ranks;       // [max_lora_slots]
+    int32_t* d_lora_ctrl_ranks;       // [max_lora_slots]
+
+    // KV Cache & SConv4 state (max_seqs concurrent sequences; slot 0 serves C=1 fast path!)
     int max_global_pages;
     int max_kv12_spill_slots;
     int use_pico12;
@@ -1217,6 +1325,9 @@ struct InklingRuntimeHandle {
     inkling::TreeVerifyMeta* d_tree_meta;
     std::map<std::tuple<int, int, int, int, int>, cudaGraphExec_t> tree_graph_cache;
     int last_tree_M;
+    // Phase B.1: CUDA Graph cache for heterogeneous multi-seq decode keyed by
+    // (B, split_bucket, has_any_lora, compute_logits)
+    std::map<std::tuple<int, int, int, int>, cudaGraphExec_t> multiseq_graph_cache;
 };
 
 static void* gpu_alloc_copy(const void* host_ptr, size_t nbytes, cudaStream_t stream) {
@@ -1509,7 +1620,10 @@ static void run_visit(
 
 using namespace inkling;
 
-extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_slots, int use_pico12, int use_kv12s) {
+extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_lora_slots, int max_seqs, int use_pico12, int use_kv12s) {
+    if (max_seqs < 1) max_seqs = 1;
+    if (max_seqs > 16) max_seqs = 16;
+    if (max_lora_slots < 1) max_lora_slots = 1;
     // Value-initialize: cleanly zeroes all POD fields AND properly constructs std::map graph_cache!
     auto* rt = new InklingRuntimeHandle{};
     cudaStreamCreate(&rt->stream);
@@ -1519,10 +1633,31 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     rt->pf_scratch = nullptr;
     rt->max_global_pages = max_global_pages;
     rt->max_lora_slots = max_lora_slots;
+    rt->max_seqs = max_seqs;
     rt->use_pico12 = (use_pico12 != 0) ? 1 : 0;
     rt->use_kv12s = (use_kv12s != 0) ? 1 : 0;
     rt->inplace_merged_slot = -1;
     rt->lora_slots = new LoraSlotGpu[max_lora_slots]();
+
+    // Phase B: Allocate zero-initialized heterogeneous LoRA device pointer/scale/rank tables
+    for (int l = 0; l < 24; ++l) {
+        for (int p = 0; p < 5; ++p) {
+            rt->d_attn_a_tbl[l][p] = static_cast<void**>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(void*), rt->stream));
+            rt->d_attn_b_tbl[l][p] = static_cast<void**>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(void*), rt->stream));
+        }
+    }
+    for (int i = 0; i < 12; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            for (int p = 0; p < 3; ++p) {
+                rt->d_ctrl_a_tbl[i][c][p] = static_cast<void**>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(void*), rt->stream));
+                rt->d_ctrl_b_tbl[i][c][p] = static_cast<void**>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(void*), rt->stream));
+            }
+        }
+    }
+    rt->d_lora_attn_scales = static_cast<float*>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(float), rt->stream));
+    rt->d_lora_ctrl_scales = static_cast<float*>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(float), rt->stream));
+    rt->d_lora_attn_ranks = static_cast<int32_t*>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(int32_t), rt->stream));
+    rt->d_lora_ctrl_ranks = static_cast<int32_t*>(gpu_alloc_copy(nullptr, (size_t)max_lora_slots * sizeof(int32_t), rt->stream));
 
     // Allocate KV & SConv pools (BF16 or compact 1/32-spill KV12S matching budget.rs 26,832 B/tok!)
     size_t total_heads = (size_t)max_global_pages * RT_PAGE_SIZE * RT_KV_HEADS;
@@ -1555,14 +1690,22 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     std::vector<int32_t> h_bt(max_global_pages);
     for (int i = 0; i < max_global_pages; ++i) h_bt[i] = i;
     rt->d_block_table = static_cast<int32_t*>(gpu_alloc_copy(h_bt.data(), max_global_pages * sizeof(int32_t), rt->stream));
+    rt->d_seq_block_tables = static_cast<int32_t*>(gpu_alloc_copy(nullptr, (size_t)max_seqs * max_global_pages * sizeof(int32_t), rt->stream));
+    for (int s = 0; s < max_seqs; ++s) {
+        cudaMemcpyAsync(rt->d_seq_block_tables + (size_t)s * max_global_pages, h_bt.data(),
+            (size_t)max_global_pages * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    }
+    rt->d_ms_seq_slots = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
+    rt->d_ms_seq_pos = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
+    rt->d_ms_token_slots = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
 
-    size_t swa_bytes = (size_t)RT_SWA_RING * RT_KV_DIM * sizeof(__nv_bfloat16);
+    size_t swa_bytes = (size_t)max_seqs * RT_SWA_RING * RT_KV_DIM * sizeof(__nv_bfloat16);
     for (int l = 0; l < RT_LOCAL_VISITS; ++l) {
         cudaMalloc(&rt->swa_k_ring[l], swa_bytes);
         cudaMalloc(&rt->swa_v_ring[l], swa_bytes);
     }
     for (int v = 0; v < RT_VISITS; ++v) {
-        rt->sconv_state[v] = static_cast<float*>(gpu_alloc_copy(nullptr, RT_SCONV_CH * 3 * sizeof(float), rt->stream));
+        rt->sconv_state[v] = static_cast<float*>(gpu_alloc_copy(nullptr, (size_t)max_seqs * RT_SCONV_CH * 3 * sizeof(float), rt->stream));
     }
 
     // Scratchpads
@@ -1738,14 +1881,18 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     return rt;
 }
 
+extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_slots, int use_pico12, int use_kv12s) {
+    return inkling_runtime_create_multi_ex(max_global_pages, max_lora_slots, 1, use_pico12, use_kv12s);
+}
+
 extern "C" void* inkling_runtime_create(int max_global_pages, int max_lora_slots) {
-    return inkling_runtime_create_ex(max_global_pages, max_lora_slots, 1, 0);
+    return inkling_runtime_create_multi_ex(max_global_pages, max_lora_slots, 1, 1, 0);
 }
 
 extern "C" int inkling_runtime_reset_kv(void* handle) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     for (int v = 0; v < RT_VISITS; ++v) {
-        cudaMemsetAsync(rt->sconv_state[v], 0, RT_SCONV_CH * 3 * sizeof(float), rt->stream);
+        cudaMemsetAsync(rt->sconv_state[v], 0, (size_t)rt->max_seqs * RT_SCONV_CH * 3 * sizeof(float), rt->stream);
     }
     if (rt->use_kv12s) {
         for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
@@ -1765,6 +1912,38 @@ extern "C" int inkling_runtime_reset_kv(void* handle) {
     }
     cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
     return (sync_err == cudaSuccess) ? 0 : static_cast<int>(sync_err);
+}
+
+extern "C" int inkling_runtime_reset_seq_state(void* handle, int seq_slot) {
+    if (!handle) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (seq_slot < 0 || seq_slot >= rt->max_seqs) return -1;
+    size_t st_stride = (size_t)RT_SCONV_CH * 3;
+    for (int v = 0; v < RT_VISITS; ++v) {
+        cudaMemsetAsync(rt->sconv_state[v] + (size_t)seq_slot * st_stride, 0, st_stride * sizeof(float), rt->stream);
+    }
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    return (sync_err == cudaSuccess) ? 0 : static_cast<int>(sync_err);
+}
+
+extern "C" int inkling_runtime_set_seq_block_table(void* handle, int seq_slot, const int32_t* pages_host, int num_pages) {
+    if (!handle || (!pages_host && num_pages > 0)) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (seq_slot < 0 || seq_slot >= rt->max_seqs) return -1;
+    if (num_pages < 0 || num_pages > rt->max_global_pages) return -2;
+    if (num_pages > 0) {
+        for (int i = 0; i < num_pages; ++i) {
+            if (pages_host[i] < 0 || pages_host[i] >= rt->max_global_pages) return -2;
+        }
+        cudaError_t err = cudaMemcpyAsync(
+            rt->d_seq_block_tables + (size_t)seq_slot * rt->max_global_pages,
+            pages_host,
+            (size_t)num_pages * sizeof(int32_t),
+            cudaMemcpyHostToDevice,
+            rt->stream);
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    return 0;
 }
 
 extern "C" int inkling_runtime_check_kv12s_overflow(void* handle) {
@@ -2114,6 +2293,12 @@ extern "C" int inkling_runtime_upload_lora_module(
         ls.attn_scale = scale;
         ls.attn_a[phys_layer][sub_idx] = da;
         ls.attn_b[phys_layer][sub_idx] = db;
+        void* pa = da;
+        void* pb = db;
+        cudaMemcpy(rt->d_attn_a_tbl[phys_layer][sub_idx] + slot, &pa, sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(rt->d_attn_b_tbl[phys_layer][sub_idx] + slot, &pb, sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(rt->d_lora_attn_scales + slot, &scale, sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(rt->d_lora_attn_ranks + slot, &rank, sizeof(int32_t), cudaMemcpyHostToDevice);
     } else {
         ls.ctrl_rank = rank;
         ls.ctrl_scale = scale;
@@ -2122,6 +2307,12 @@ extern "C" int inkling_runtime_upload_lora_module(
         int p = sub_idx % 3;
         ls.ctrl_a[core_i][c][p] = da;
         ls.ctrl_b[core_i][c][p] = db;
+        void* pa = da;
+        void* pb = db;
+        cudaMemcpy(rt->d_ctrl_a_tbl[core_i][c][p] + slot, &pa, sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(rt->d_ctrl_b_tbl[core_i][c][p] + slot, &pb, sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(rt->d_lora_ctrl_scales + slot, &scale, sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(rt->d_lora_ctrl_ranks + slot, &rank, sizeof(int32_t), cudaMemcpyHostToDevice);
     }
     return 0;
 }
@@ -2274,12 +2465,38 @@ extern "C" void inkling_runtime_destroy(void* handle) {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     }
     rt->tree_graph_cache.clear();
+    for (auto& kv : rt->multiseq_graph_cache) {
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    }
+    rt->multiseq_graph_cache.clear();
     if (rt->d_b_ctrl_out) cudaFree(rt->d_b_ctrl_out);
     if (rt->d_tree_meta) cudaFree(rt->d_tree_meta);
     if (rt->d_sconv_ckpt_buf) cudaFree(rt->d_sconv_ckpt_buf);
     if (rt->d_kv12s_spill_ckpt_buf) cudaFree(rt->d_kv12s_spill_ckpt_buf);
     if (rt->d_kv12_any_ovf) cudaFree(rt->d_kv12_any_ovf);
     if (rt->h_kv12_any_ovf) cudaFreeHost(rt->h_kv12_any_ovf);
+    if (rt->d_seq_block_tables) cudaFree(rt->d_seq_block_tables);
+    if (rt->d_ms_seq_slots) cudaFree(rt->d_ms_seq_slots);
+    if (rt->d_ms_seq_pos) cudaFree(rt->d_ms_seq_pos);
+    if (rt->d_ms_token_slots) cudaFree(rt->d_ms_token_slots);
+    for (int l = 0; l < 24; ++l) {
+        for (int p = 0; p < 5; ++p) {
+            if (rt->d_attn_a_tbl[l][p]) cudaFree(rt->d_attn_a_tbl[l][p]);
+            if (rt->d_attn_b_tbl[l][p]) cudaFree(rt->d_attn_b_tbl[l][p]);
+        }
+    }
+    for (int i = 0; i < 12; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            for (int p = 0; p < 3; ++p) {
+                if (rt->d_ctrl_a_tbl[i][c][p]) cudaFree(rt->d_ctrl_a_tbl[i][c][p]);
+                if (rt->d_ctrl_b_tbl[i][c][p]) cudaFree(rt->d_ctrl_b_tbl[i][c][p]);
+            }
+        }
+    }
+    if (rt->d_lora_attn_scales) cudaFree(rt->d_lora_attn_scales);
+    if (rt->d_lora_ctrl_scales) cudaFree(rt->d_lora_ctrl_scales);
+    if (rt->d_lora_attn_ranks) cudaFree(rt->d_lora_attn_ranks);
+    if (rt->d_lora_ctrl_ranks) cudaFree(rt->d_lora_ctrl_ranks);
     for (int p = 0; p < RT_PHYS_LAYERS; ++p) {
         if (rt->layers[p].has_pal4) {
             scalepal4_destroy(&rt->layers[p].w13_pal4);
@@ -3580,7 +3797,7 @@ static void pf_run_loop_control(
 static void pf_run_visit(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int pos_base, int visit, int phys, int pass_idx,
-    int active_slot, int& num_blocks
+    int active_slot, int seq_slot, int use_seq_bt, int& num_blocks
 ) {
     const auto& L = rt->layers[phys];
     const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
@@ -3655,7 +3872,10 @@ static void pf_run_visit(
     }
 
     // 5. Causal SConv4 on K & V (no rollback history needed during prefill!)
-    float* st_visit = rt->sconv_state[visit];
+    float* st_visit = rt->sconv_state[visit] + (size_t)seq_slot * RT_SCONV_CH * 3;
+    const int32_t* bt = use_seq_bt
+        ? (rt->d_seq_block_tables + (size_t)seq_slot * rt->max_global_pages)
+        : rt->d_block_table;
     if (is_global) {
         pf_cublas_gemm_bf16(rt->cublas, bx_k, L.k_sconv_proj, pf->d_dyn_bf16, M, 32, RT_HIDDEN, 1.0f, 0.0f);
         bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(pf->d_dyn_bf16, pf->d_dyn_f32, M * 32);
@@ -3699,27 +3919,28 @@ static void pf_run_visit(
                 rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
                 rt->global_v_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
                 rt->max_kv12_spill_slots,
-                rt->d_block_table, rt->d_b_pos_base, M);
+                bt, rt->d_b_pos_base, M);
             launch_pf_attn_kv12s(
                 pf->d_q, pf->d_rel_bias,
                 rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
                 rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
-                rt->d_block_table, pos_base, M, pf->d_attn_out, rt->stream);
+                bt, pos_base, M, pf->d_attn_out, rt->stream);
         } else {
             batch_write_kv_kernel<<<dim3((RT_KV_DIM + 255) / 256, M), 256, 0, rt->stream>>>(
                 pf->d_k_conv, pf->d_v_conv, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
-                rt->d_block_table, rt->d_b_pos_base, 0, M);
+                bt, rt->d_b_pos_base, 0, M);
             launch_pf_attn_bf16(
                 pf->d_q, pf->d_rel_bias, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
-                rt->d_block_table, pos_base, 0, M, pf->d_attn_out, rt->stream);
+                bt, pos_base, 0, M, pf->d_attn_out, rt->stream);
         }
     } else {
         int l_slot = (visit / 6) * 5 + (visit % 6);
+        size_t swa_seq_off = (size_t)seq_slot * RT_SWA_RING * RT_KV_DIM;
         batch_write_kv_kernel<<<dim3((RT_KV_DIM + 255) / 256, M), 256, 0, rt->stream>>>(
-            pf->d_k_conv, pf->d_v_conv, rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+            pf->d_k_conv, pf->d_v_conv, rt->swa_k_ring[l_slot] + swa_seq_off, rt->swa_v_ring[l_slot] + swa_seq_off,
             nullptr, rt->d_b_pos_base, 1, M);
         launch_pf_attn_bf16(
-            pf->d_q, pf->d_rel_bias, rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+            pf->d_q, pf->d_rel_bias, rt->swa_k_ring[l_slot] + swa_seq_off, rt->swa_v_ring[l_slot] + swa_seq_off,
             nullptr, pos_base, 1, M, pf->d_attn_out, rt->stream);
     }
 
@@ -3779,10 +4000,13 @@ static int prefill_chunk_impl(
     int adapter_slot,
     int inject_dflash_ctx,
     const int32_t* next_tokens_host,
-    float* out_logprobs_host
+    float* out_logprobs_host,
+    int seq_slot = 0,
+    int use_seq_bt = 0
 ) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (count < 1 || count > PF_MAX) return -1;
+    if (seq_slot < 0 || seq_slot >= rt->max_seqs) return -1;
     if (pos_base + count > rt->max_global_pages * RT_PAGE_SIZE) return -2;
 
     if (!rt->pf_scratch) {
@@ -3807,7 +4031,7 @@ static int prefill_chunk_impl(
     int num_blocks = 0;
     int visit = 0;
     for (int il = 0; il < 6; ++il) {
-        pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, num_blocks);
+        pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, seq_slot, use_seq_bt, num_blocks);
     }
 
     cudaMemcpyAsync(pf->d_prelude, pf->d_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
@@ -3833,12 +4057,12 @@ static int prefill_chunk_impl(
                     pf->d_bank, pf->d_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
                     bank_n, 4, M, RT_HIDDEN);
             }
-            pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, num_blocks);
+            pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, seq_slot, use_seq_bt, num_blocks);
         }
     }
 
     for (int il = 18; il < 24; ++il) {
-        pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, num_blocks);
+        pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, seq_slot, use_seq_bt, num_blocks);
     }
 
     if (inject_dflash_ctx && rt->dflash) {
@@ -3905,6 +4129,480 @@ static int prefill_chunk_impl(
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
         if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
         if (*rt->h_kv12_any_ovf != 0) return -20;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_runtime_prefill_seq_chunk(
+    void* handle,
+    int seq_slot,
+    const int32_t* tokens_host,
+    int count,
+    int pos_base,
+    int adapter_slot
+) {
+    return prefill_chunk_impl(handle, tokens_host, count, pos_base, adapter_slot, 0, nullptr, nullptr, seq_slot, 1);
+}
+
+namespace inkling {
+
+static void multiseq_run_loop_control(
+    InklingRuntimeHandle* rt,
+    int B, int phys_layer, int ctrl_idx, bool has_any_lora,
+    const float* cur_f32, const float* msg_f32, float* out_f32
+) {
+    const auto& L = rt->layers[phys_layer];
+    int core_i = phys_layer - 6;
+
+    batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, B), 256, 0, rt->stream>>>(cur_f32, msg_f32, rt->d_b_ctrl_in, B);
+    launch_batch_loop_ctrl_down_1warp(rt->d_b_ctrl_in, L.ctrl_down[ctrl_idx], rt->d_b_ctrl_mid, B, rt->stream);
+    if (has_any_lora) {
+        launch_multi_lora_hetero_sgmv(
+            rt->d_b_ctrl_in, rt->d_b_ctrl_mid,
+            rt->d_ctrl_a_tbl[core_i][ctrl_idx][0], rt->d_ctrl_b_tbl[core_i][ctrl_idx][0],
+            rt->d_lora_ctrl_scales, rt->d_lora_ctrl_ranks, rt->d_ms_token_slots,
+            rt->d_b_lora_mid, B, 4608, 64, 16, rt->stream);
+        launch_dense_gemm_bf16(rt->d_b_ctrl_mid, L.ctrl_forget[ctrl_idx], rt->d_b_ctrl_f, B, RT_HIDDEN, 64, 1, rt->stream);
+        launch_multi_lora_hetero_sgmv(
+            rt->d_b_ctrl_mid, rt->d_b_ctrl_f,
+            rt->d_ctrl_a_tbl[core_i][ctrl_idx][1], rt->d_ctrl_b_tbl[core_i][ctrl_idx][1],
+            rt->d_lora_ctrl_scales, rt->d_lora_ctrl_ranks, rt->d_ms_token_slots,
+            rt->d_b_lora_mid, B, 64, RT_HIDDEN, 16, rt->stream);
+        launch_dense_gemm_bf16(rt->d_b_ctrl_mid, L.ctrl_gain[ctrl_idx], rt->d_b_ctrl_g, B, RT_HIDDEN, 64, 1, rt->stream);
+        launch_multi_lora_hetero_sgmv(
+            rt->d_b_ctrl_mid, rt->d_b_ctrl_g,
+            rt->d_ctrl_a_tbl[core_i][ctrl_idx][2], rt->d_ctrl_b_tbl[core_i][ctrl_idx][2],
+            rt->d_lora_ctrl_scales, rt->d_lora_ctrl_ranks, rt->d_ms_token_slots,
+            rt->d_b_lora_mid, B, 64, RT_HIDDEN, 16, rt->stream);
+        int n = B * RT_HIDDEN;
+        apply_loop_control_f32_kernel<<<(n + 255) / 256, 256, 0, rt->stream>>>(
+            cur_f32, msg_f32, rt->d_b_ctrl_f, rt->d_b_ctrl_g, out_f32, n);
+    } else {
+        launch_batch_fused_loop_ctrl_fg_apply(
+            rt->d_b_ctrl_mid, L.ctrl_forget[ctrl_idx], L.ctrl_gain[ctrl_idx],
+            cur_f32, msg_f32, out_f32, B, rt->stream);
+    }
+}
+
+static void multiseq_run_visit(
+    InklingRuntimeHandle* rt,
+    int B, int visit, int phys, int pass_idx,
+    int max_global_splits, bool has_any_lora,
+    int& num_blocks
+) {
+    const auto& L = rt->layers[phys];
+    bool is_global = L.is_global;
+    constexpr size_t st_seq_stride = (size_t)RT_SCONV_CH * 3;
+    constexpr size_t swa_seq_stride = (size_t)RT_SWA_RING * RT_KV_DIM;
+    const float inv_s5 = 1.0f / sqrtf(5.0f);
+    const float inv_s3 = 1.0f / 3.0f;
+
+    // 1. Attention Residuals DepthMix + Loop Control + RMSNorm
+    const __nv_bfloat16* bx_k = rt->d_b_norm_q;
+    const __nv_bfloat16* bx_v = rt->d_b_norm_q;
+    if (phys > 0 && !is_global && pass_idx == 0) {
+        batch_depth_mix_rmsnorm_bf16_kernel<<<B, 256, 0, rt->stream>>>(
+            rt->d_b_blocks, rt->d_b_cur, rt->attn_res_attn_q[phys - 1], L.attn_norm,
+            rt->d_b_norm_q, num_blocks, B, RT_HIDDEN);
+    } else {
+        float* inp_q = rt->d_b_cur;
+        float* inp_k = rt->d_b_cur;
+        float* inp_v = rt->d_b_cur;
+        if (phys > 0) {
+            int q_cnt = is_global ? 3 : 1;
+            batch_depth_mix_kernel<<<dim3(q_cnt, B), 256, 0, rt->stream>>>(
+                rt->d_b_blocks, rt->d_b_cur, rt->attn_res_attn_q[phys - 1], rt->d_b_mixed,
+                num_blocks, q_cnt, B, RT_HIDDEN);
+            inp_q = rt->d_b_mixed;
+            inp_k = is_global ? (rt->d_b_mixed + (size_t)B * RT_HIDDEN) : rt->d_b_mixed;
+            inp_v = is_global ? (rt->d_b_mixed + (size_t)2 * B * RT_HIDDEN) : rt->d_b_mixed;
+        }
+        if (pass_idx > 0 && !has_any_lora) {
+            const float* m0 = rt->d_b_msgs;
+            const float* m1 = rt->d_b_msgs + (size_t)B * RT_HIDDEN;
+            const float* m2 = rt->d_b_msgs + (size_t)2 * B * RT_HIDDEN;
+            float* o0 = rt->d_b_ctrl_out;
+            float* o1 = rt->d_b_ctrl_out + (size_t)B * RT_HIDDEN;
+            float* o2 = rt->d_b_ctrl_out + (size_t)2 * B * RT_HIDDEN;
+            batch_concat_two_rmsnorm_bf16_3way_kernel<<<dim3(2, B, 3), 256, 0, rt->stream>>>(
+                inp_q, inp_k, inp_v, m0, m1, m2, rt->d_b_ctrl_in, B);
+            launch_batch_loop_ctrl_down_1warp_3way(
+                rt->d_b_ctrl_in, L.ctrl_down[0], L.ctrl_down[1], L.ctrl_down[2], rt->d_b_ctrl_mid, B, rt->stream);
+            launch_batch_fused_loop_ctrl_fg_apply_3way(
+                rt->d_b_ctrl_mid,
+                L.ctrl_forget[0], L.ctrl_forget[1], L.ctrl_forget[2],
+                L.ctrl_gain[0], L.ctrl_gain[1], L.ctrl_gain[2],
+                inp_q, inp_k, inp_v, m0, m1, m2, rt->d_b_ctrl_out, B, rt->stream);
+            const __nv_bfloat16* g0 = is_global ? L.q_input_norm : L.attn_norm;
+            const __nv_bfloat16* g1 = is_global ? L.k_input_norm : L.attn_norm;
+            const __nv_bfloat16* g2 = is_global ? L.v_input_norm : L.attn_norm;
+            batch_rms_norm_f32_to_bf16_3way_kernel<<<dim3(B, 3), 256, 0, rt->stream>>>(
+                o0, o1, o2, g0, g1, g2, rt->d_b_norm_q, rt->d_b_norm_k, rt->d_b_norm_v, B, RT_HIDDEN);
+            bx_k = rt->d_b_norm_k;
+            bx_v = rt->d_b_norm_v;
+        } else {
+            if (pass_idx > 0) {
+                float* c_q = rt->d_b_mixed;
+                float* c_k = rt->d_b_mixed + (size_t)B * RT_HIDDEN;
+                float* c_v = rt->d_b_mixed + (size_t)2 * B * RT_HIDDEN;
+                multiseq_run_loop_control(rt, B, phys, 1, has_any_lora, inp_k, rt->d_b_msgs + (size_t)B * RT_HIDDEN, c_k);
+                multiseq_run_loop_control(rt, B, phys, 2, has_any_lora, inp_v, rt->d_b_msgs + (size_t)2 * B * RT_HIDDEN, c_v);
+                multiseq_run_loop_control(rt, B, phys, 0, has_any_lora, inp_q, rt->d_b_msgs, c_q);
+                inp_q = c_q; inp_k = c_k; inp_v = c_v;
+            }
+            if (!is_global) {
+                batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(inp_q, L.attn_norm, rt->d_b_norm_q, B, RT_HIDDEN);
+                if (pass_idx > 0) {
+                    batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(inp_k, L.attn_norm, rt->d_b_norm_k, B, RT_HIDDEN);
+                    batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(inp_v, L.attn_norm, rt->d_b_norm_v, B, RT_HIDDEN);
+                    bx_k = rt->d_b_norm_k;
+                    bx_v = rt->d_b_norm_v;
+                }
+            } else {
+                batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(inp_q, L.q_input_norm, rt->d_b_norm_q, B, RT_HIDDEN);
+                batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(inp_k, L.k_input_norm, rt->d_b_norm_k, B, RT_HIDDEN);
+                batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(inp_v, L.v_input_norm, rt->d_b_norm_v, B, RT_HIDDEN);
+                bx_k = rt->d_b_norm_k;
+                bx_v = rt->d_b_norm_v;
+            }
+        }
+    }
+
+    // 2. Shared base 6-proj dense GEMM (reads immutable base weights ONCE across all B concurrent tenants!)
+    bool use_p12 = (rt->use_pico12 != 0 && rt->inplace_merged_slot < 0);
+    if (use_p12) {
+        launch_batch_fused_attn_6proj_pico12(
+            rt->d_b_norm_q, bx_k, bx_v,
+            L.wq_p12, L.wk_p12, L.wv_p12, L.wr_p12, L.gate_attn_p12, L.attn_sink_proj,
+            rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_r, rt->d_b_gate, rt->d_b_sinks,
+            B, rt->stream);
+    } else {
+        launch_batch_fused_attn_6proj(
+            rt->d_b_norm_q, bx_k, bx_v,
+            L.wq, L.wk, L.wv, L.wr, L.gate_attn, L.attn_sink_proj,
+            rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_r, rt->d_b_gate, rt->d_b_sinks,
+            B, rt->stream);
+    }
+
+    // Heterogeneous per-token Multi-LoRA SGMV (Base = -1 no-op, each tenant routes strictly to its own slot!)
+    if (has_any_lora) {
+        launch_multi_lora_hetero_sgmv(rt->d_b_norm_q, rt->d_b_q, rt->d_attn_a_tbl[phys][0], rt->d_attn_b_tbl[phys][0],
+            rt->d_lora_attn_scales, rt->d_lora_attn_ranks, rt->d_ms_token_slots, rt->d_b_lora_mid, B, RT_HIDDEN, RT_Q_DIM, 64, rt->stream);
+        launch_multi_lora_hetero_sgmv(bx_k, rt->d_b_k, rt->d_attn_a_tbl[phys][1], rt->d_attn_b_tbl[phys][1],
+            rt->d_lora_attn_scales, rt->d_lora_attn_ranks, rt->d_ms_token_slots, rt->d_b_lora_mid, B, RT_HIDDEN, RT_KV_DIM, 64, rt->stream);
+        launch_multi_lora_hetero_sgmv(bx_v, rt->d_b_v, rt->d_attn_a_tbl[phys][2], rt->d_attn_b_tbl[phys][2],
+            rt->d_lora_attn_scales, rt->d_lora_attn_ranks, rt->d_ms_token_slots, rt->d_b_lora_mid, B, RT_HIDDEN, RT_KV_DIM, 64, rt->stream);
+        launch_multi_lora_hetero_sgmv(rt->d_b_norm_q, rt->d_b_gate, rt->d_attn_a_tbl[phys][3], rt->d_attn_b_tbl[phys][3],
+            rt->d_lora_attn_scales, rt->d_lora_attn_ranks, rt->d_ms_token_slots, rt->d_b_lora_mid, B, RT_HIDDEN, RT_Q_DIM, 64, rt->stream);
+    }
+
+    // 3. Per-sequence SConv4, L2-Clip, RelBias, KV Write & Split Attention
+    float* st_visit = rt->sconv_state[visit];
+    if (is_global) {
+        launch_dense_gemm_bf16(bx_k, L.k_sconv_proj, rt->d_b_dyn_bf16, B, 32, RT_HIDDEN, 1, rt->stream);
+        bf16_to_f32_kernel<<<(B * 32 + 31) / 32, 32, 0, rt->stream>>>(rt->d_b_dyn_bf16, rt->d_b_dyn_f32, B * 32);
+        multiseq_sconv4_step_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
+            rt->d_b_k, L.k_sconv, rt->d_b_dyn_f32, st_visit, st_seq_stride, 0, rt->d_ms_seq_slots, rt->d_b_k_conv, B, RT_KV_DIM, RT_KV_HEADS, inv_s3);
+
+        launch_dense_gemm_bf16(bx_v, L.v_sconv_proj, rt->d_b_dyn_bf16, B, 32, RT_HIDDEN, 1, rt->stream);
+        bf16_to_f32_kernel<<<(B * 32 + 31) / 32, 32, 0, rt->stream>>>(rt->d_b_dyn_bf16, rt->d_b_dyn_f32, B * 32);
+        multiseq_sconv4_step_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
+            rt->d_b_v, L.v_sconv, rt->d_b_dyn_f32, st_visit, st_seq_stride, RT_KV_DIM * 3, rt->d_ms_seq_slots, rt->d_b_v_conv, B, RT_KV_DIM, RT_KV_HEADS, inv_s3);
+
+        multiseq_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_q, L.q_l2_clip, RT_QK_CLIP, rt->d_ms_seq_pos, 1, B, RT_Q_HEADS, RT_HEAD_DIM);
+        multiseq_head_scale_l2_clip_kernel<<<dim3(RT_KV_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_k_conv, nullptr, RT_QK_CLIP, rt->d_ms_seq_pos, 0, B, RT_KV_HEADS, RT_HEAD_DIM);
+        batch_head_rmsnorm_no_gamma_kernel<<<dim3(RT_KV_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_v_conv, B, RT_KV_HEADS, RT_HEAD_DIM);
+        multiseq_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, B), 32, 0, rt->stream>>>(
+            rt->d_b_r, L.rel_l2_clip, RT_REL_CLIP, rt->d_ms_seq_pos, 1, B, RT_Q_HEADS, RT_D_REL);
+        multiseq_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_ms_seq_pos, rt->d_b_rel_bias, B);
+
+        int g_slot = visit / 6;
+        if (rt->use_kv12s) {
+            multiseq_write_kv12s_kernel<<<dim3(8, B), 64, 0, rt->stream>>>(
+                rt->d_b_k_conv, rt->d_b_v_conv,
+                rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
+                rt->global_k_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
+                rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
+                rt->global_v_kv12_spill_cnt[g_slot], rt->d_kv12_any_ovf,
+                rt->max_kv12_spill_slots,
+                rt->d_seq_block_tables, rt->max_global_pages,
+                rt->d_ms_seq_slots, rt->d_ms_seq_pos, B);
+            launch_multiseq_attn_kv12s_stage1(
+                rt->d_b_q, rt->d_b_rel_bias,
+                rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
+                rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
+                rt->d_seq_block_tables, rt->max_global_pages,
+                rt->d_ms_seq_slots, rt->d_ms_seq_pos,
+                max_global_splits, B,
+                rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, rt->stream);
+        } else {
+            multiseq_write_kv_bf16_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
+                rt->d_b_k_conv, rt->d_b_v_conv, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
+                rt->d_seq_block_tables, rt->max_global_pages, swa_seq_stride,
+                rt->d_ms_seq_slots, rt->d_ms_seq_pos, 0, B);
+            launch_multiseq_attn_bf16_stage1(
+                rt->d_b_q, rt->d_b_rel_bias, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
+                rt->d_seq_block_tables, rt->max_global_pages, swa_seq_stride,
+                rt->d_ms_seq_slots, rt->d_ms_seq_pos, 0, max_global_splits, B,
+                rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, rt->stream);
+        }
+        batch_causal_attn_split_stage2<<<dim3(24, B), 128, 0, rt->stream>>>(
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, max_global_splits, rt->d_b_attn_out, rt->d_b_gate);
+    } else {
+        int l_slot = (visit / 6) * 5 + (visit % 6);
+        multiseq_sconv4_step_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
+            rt->d_b_k, L.k_sconv, nullptr, st_visit, st_seq_stride, 0, rt->d_ms_seq_slots, rt->d_b_k_conv, B, RT_KV_DIM, RT_KV_HEADS, inv_s5);
+        multiseq_sconv4_step_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
+            rt->d_b_v, L.v_sconv, nullptr, st_visit, st_seq_stride, RT_KV_DIM * 3, rt->d_ms_seq_slots, rt->d_b_v_conv, B, RT_KV_DIM, RT_KV_HEADS, inv_s5);
+        multiseq_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_q, L.q_l2_clip, RT_QK_CLIP, rt->d_ms_seq_pos, 0, B, RT_Q_HEADS, RT_HEAD_DIM);
+        multiseq_head_scale_l2_clip_kernel<<<dim3(RT_KV_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_k_conv, nullptr, RT_QK_CLIP, rt->d_ms_seq_pos, 0, B, RT_KV_HEADS, RT_HEAD_DIM);
+        batch_head_rmsnorm_no_gamma_kernel<<<dim3(RT_KV_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_v_conv, B, RT_KV_HEADS, RT_HEAD_DIM);
+        multiseq_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, B), 32, 0, rt->stream>>>(
+            rt->d_b_r, L.rel_l2_clip, RT_REL_CLIP, rt->d_ms_seq_pos, 0, B, RT_Q_HEADS, RT_D_REL);
+        multiseq_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, B), 128, 0, rt->stream>>>(
+            rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_ms_seq_pos, rt->d_b_rel_bias, B);
+        multiseq_write_kv_bf16_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
+            rt->d_b_k_conv, rt->d_b_v_conv, rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+            nullptr, rt->max_global_pages, swa_seq_stride,
+            rt->d_ms_seq_slots, rt->d_ms_seq_pos, 1, B);
+        launch_multiseq_attn_bf16_stage1(
+            rt->d_b_q, rt->d_b_rel_bias, rt->swa_k_ring[l_slot], rt->swa_v_ring[l_slot],
+            nullptr, rt->max_global_pages, swa_seq_stride,
+            rt->d_ms_seq_slots, rt->d_ms_seq_pos, 1, 8, B,
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, rt->stream);
+        batch_causal_attn_split_stage2<<<dim3(24, B), 128, 0, rt->stream>>>(
+            rt->d_b_partial_out, rt->d_b_partial_m, rt->d_b_partial_l, 8, rt->d_b_attn_out, rt->d_b_gate);
+    }
+
+    // 4. Shared Wo + Heterogeneous LoRA O + Per-seq Post-Attn SConv4 & Residual
+    if (use_p12) {
+        launch_batch_dense_gemm_pico12(rt->d_b_attn_out, L.wo_p12, rt->d_b_wo_out, B, rt->stream);
+    } else {
+        launch_dense_gemm_bf16(rt->d_b_attn_out, L.wo, rt->d_b_wo_out, B, RT_HIDDEN, RT_Q_DIM, 1, rt->stream);
+    }
+    if (has_any_lora) {
+        launch_multi_lora_hetero_sgmv(rt->d_b_attn_out, rt->d_b_wo_out, rt->d_attn_a_tbl[phys][4], rt->d_attn_b_tbl[phys][4],
+            rt->d_lora_attn_scales, rt->d_lora_attn_ranks, rt->d_ms_token_slots, rt->d_b_lora_mid, B, RT_Q_DIM, RT_HIDDEN, 64, rt->stream);
+    }
+    int attn_add_a = 1;
+    if (phys % 6 == 0) {
+        batch_rms_norm_f32_to_f32_kernel<<<B, 256, 0, rt->stream>>>(
+            rt->d_b_cur, rt->d_b_blocks + (size_t)num_blocks * B * RT_HIDDEN, B, RT_HIDDEN);
+        num_blocks++;
+        attn_add_a = 0;
+    }
+    multiseq_sconv4_residual_add_kernel<<<dim3((RT_HIDDEN + 255) / 256, B), 256, 0, rt->stream>>>(
+        rt->d_b_wo_out, L.attn_sconv, nullptr, st_visit, st_seq_stride, (2 * RT_KV_DIM) * 3,
+        rt->d_ms_seq_slots, rt->d_b_cur, attn_add_a, B, RT_HIDDEN, 1, inv_s5);
+
+    // 5. Shared MoE FFN across ALL B concurrent tenants (1 weight read!)
+    if (pass_idx == 0) {
+        batch_depth_mix_rmsnorm_bf16_kernel<<<B, 256, 0, rt->stream>>>(
+            rt->d_b_blocks, rt->d_b_cur, rt->attn_res_mlp_q[phys], L.mlp_norm,
+            rt->d_b_norm_q, num_blocks, B, RT_HIDDEN);
+    } else {
+        batch_depth_mix_kernel<<<dim3(1, B), 256, 0, rt->stream>>>(
+            rt->d_b_blocks, rt->d_b_cur, rt->attn_res_mlp_q[phys], rt->d_b_mixed,
+            num_blocks, 1, B, RT_HIDDEN);
+        multiseq_run_loop_control(rt, B, phys, 3, has_any_lora, rt->d_b_mixed, rt->d_b_msgs + (size_t)3 * B * RT_HIDDEN, rt->d_b_mixed + (size_t)B * RT_HIDDEN);
+        batch_rms_norm_f32_to_bf16_kernel<<<B, 256, 0, rt->stream>>>(rt->d_b_mixed + (size_t)B * RT_HIDDEN, L.mlp_norm, rt->d_b_norm_q, B, RT_HIDDEN);
+    }
+
+    batch_moe_router_logits_kernel<<<dim3(32, B), 128, 0, rt->stream>>>(
+        rt->d_b_norm_q, L.mlp_gate_w, L.mlp_gate_bias, rt->d_b_router_sig, rt->d_b_router_sel, B);
+    batch_moe_router_select_top8_kernel<<<B, 32, 0, rt->stream>>>(
+        rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, B);
+
+    if (L.is_mxfp8) {
+        if (L.has_ep3) {
+            inkling_cuda_mxfp8_moe_layer_exppal3(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.w13_scale,
+                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.w2_scale,
+                rt->d_b_moe_out, B, rt->stream);
+        } else {
+            inkling_cuda_mxfp8_moe_layer(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+                rt->d_b_moe_out, B, rt->stream);
+        }
+    } else {
+        if (L.has_pal4) {
+            inkling_cuda_nvfp4_moe_layer_pal4(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, B, rt->stream);
+        } else {
+            inkling_cuda_nvfp4_moe_layer(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_scale, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_scale, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, B, 2, rt->stream);
+        }
+    }
+    multiseq_sconv4_residual_add_kernel<<<dim3((RT_HIDDEN + 255) / 256, B), 256, 0, rt->stream>>>(
+        rt->d_b_moe_out, L.mlp_sconv, nullptr, st_visit, st_seq_stride, (2 * RT_KV_DIM + RT_HIDDEN) * 3,
+        rt->d_ms_seq_slots, rt->d_b_cur, 1, B, RT_HIDDEN, 1, inv_s5);
+}
+
+} // namespace inkling
+
+namespace inkling {
+
+static void emit_multiseq_48visit_body(
+    InklingRuntimeHandle* rt,
+    int B,
+    int max_global_splits,
+    bool has_any_lora,
+    bool do_logits
+) {
+    size_t b_hid_bytes = (size_t)B * RT_HIDDEN * sizeof(float);
+    batch_embed_rmsnorm_f32_kernel<<<B, 256, 0, rt->stream>>>(rt->embed, rt->embed_norm, rt->d_b_toks, rt->d_b_cur, B);
+
+    int num_blocks = 0;
+    int visit = 0;
+    for (int il = 0; il < 6; ++il) {
+        multiseq_run_visit(rt, B, visit++, il, 0, max_global_splits, has_any_lora, num_blocks);
+    }
+
+    cudaMemcpyAsync(rt->d_b_prelude, rt->d_b_cur, b_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    int prelude_nblk = num_blocks;
+    cudaMemcpyAsync(rt->d_b_prelude_blk, rt->d_b_blocks, (size_t)prelude_nblk * b_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+
+    for (int pass = 0; pass < 3; ++pass) {
+        int bank_n = 0;
+        if (pass > 0) {
+            bank_n = num_blocks - (prelude_nblk + 1);
+            if (bank_n > 0) {
+                cudaMemcpyAsync(rt->d_b_bank, rt->d_b_blocks + (size_t)(prelude_nblk + 1) * B * RT_HIDDEN,
+                    (size_t)bank_n * b_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            }
+            cudaMemcpyAsync(rt->d_b_bank_out, rt->d_b_cur, b_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_cur, rt->d_b_prelude, b_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            cudaMemcpyAsync(rt->d_b_blocks, rt->d_b_prelude_blk, (size_t)prelude_nblk * b_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+            num_blocks = prelude_nblk;
+        }
+        for (int ip = 6; ip < 18; ++ip) {
+            if (pass > 0) {
+                batch_depth_mix_kernel<<<dim3(4, B), 256, 0, rt->stream>>>(
+                    rt->d_b_bank, rt->d_b_bank_out, rt->loop_msg_q[ip - 6], rt->d_b_msgs,
+                    bank_n, 4, B, RT_HIDDEN);
+            }
+            multiseq_run_visit(rt, B, visit++, ip, pass, max_global_splits, has_any_lora, num_blocks);
+        }
+    }
+
+    for (int il = 18; il < 24; ++il) {
+        multiseq_run_visit(rt, B, visit++, il, 0, max_global_splits, has_any_lora, num_blocks);
+    }
+
+    if (do_logits) {
+        batch_depth_mix_rmsnorm_bf16_kernel<<<B, 256, 0, rt->stream>>>(
+            rt->d_b_blocks, rt->d_b_cur, rt->attn_res_output_q, rt->final_norm,
+            rt->d_b_norm_q, num_blocks, B, RT_HIDDEN);
+        if (rt->use_cert_i4 && rt->unembed_i4_q) {
+            launch_batch_certified_lm_head_argmax_i4(
+                rt->d_b_norm_q, rt->unembed,
+                rt->unembed_i4_q, rt->unembed_i4_sc, rt->unembed_i4_rt, rt->unembed_i4_nv,
+                rt->d_b_logits, rt->d_b_cert_max_lb,
+                rt->d_b_cert_cands, rt->d_b_cert_cnt,
+                rt->d_b_cert_part_v, rt->d_b_cert_part_id,
+                rt->d_b_cert_done_cnt, rt->d_b_argmax_out,
+                B, rt->stream);
+        } else {
+            launch_batch_certified_lm_head_argmax(
+                rt->d_b_norm_q, rt->unembed,
+                rt->unembed_i6_q, rt->unembed_i6_sc, rt->unembed_i6_rt, rt->unembed_i6_nv,
+                rt->d_b_logits, rt->d_b_cert_max_lb,
+                rt->d_b_cert_cands, rt->d_b_cert_cnt,
+                rt->d_b_cert_part_v, rt->d_b_cert_part_id,
+                rt->d_b_cert_done_cnt, rt->d_b_argmax_out,
+                B, rt->stream);
+        }
+    }
+}
+
+} // namespace inkling
+
+extern "C" int inkling_runtime_forward_multi_seq(
+    void* handle,
+    const int32_t* tokens_host,
+    const int32_t* seq_slots_host,
+    const int32_t* positions_host,
+    const int32_t* adapter_slots_host,
+    int B,
+    int compute_logits,
+    int32_t* out_argmax_host
+) {
+    if (!handle || !tokens_host || !seq_slots_host || !positions_host || !adapter_slots_host) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (B < 1 || B > rt->max_seqs || B > 16) return -1;
+    int max_tok_pos = rt->max_global_pages * RT_PAGE_SIZE;
+    bool has_any_lora = false;
+    int max_global_splits = 6;
+    for (int b = 0; b < B; ++b) {
+        if (seq_slots_host[b] < 0 || seq_slots_host[b] >= rt->max_seqs) return -1;
+        if (positions_host[b] < 0 || positions_host[b] >= max_tok_pos) return -2;
+        if (adapter_slots_host[b] < -1 || adapter_slots_host[b] >= rt->max_lora_slots) return -1;
+        if (adapter_slots_host[b] >= 0) has_any_lora = true;
+        int sp = (positions_host[b] < 1024) ? 6 : ((positions_host[b] < 16384) ? 24 : 48);
+        if (sp > max_global_splits) max_global_splits = sp;
+    }
+
+    int split_bucket = (max_global_splits <= 6) ? 0 : ((max_global_splits <= 24) ? 1 : 2);
+    bool do_logits = (compute_logits && out_argmax_host);
+
+    cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaMemcpyAsync(rt->d_ms_seq_slots, seq_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaMemcpyAsync(rt->d_ms_seq_pos, positions_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaMemcpyAsync(rt->d_ms_token_slots, adapter_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+
+    // Phase B.1: 100% CUDA-Graphed 48-visit heterogeneous multi-seq decode!
+    // All dynamic per-token inputs reside in device memory (d_b_toks, d_ms_seq_slots,
+    // d_ms_seq_pos, d_ms_token_slots, d_seq_block_tables), so one graph serves every
+    // adapter mix and sequence position inside the split bucket.
+    auto key = std::make_tuple(B, split_bucket, has_any_lora ? 1 : 0, do_logits ? 1 : 0);
+    auto it = rt->multiseq_graph_cache.find(key);
+    if (it == rt->multiseq_graph_cache.end()) {
+        inkling::emit_multiseq_48visit_body(rt, B, max_global_splits, has_any_lora, do_logits);
+        cudaStreamSynchronize(rt->stream);
+        rt->multiseq_graph_cache[key] = nullptr;
+    } else if (it->second == nullptr) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
+        inkling::emit_multiseq_48visit_body(rt, B, max_global_splits, has_any_lora, do_logits);
+        cudaError_t cap_err = cudaStreamEndCapture(rt->stream, &graph);
+        if (cap_err == cudaSuccess && graph != nullptr) {
+            cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            cudaGraphDestroy(graph);
+            it->second = exec;
+            cudaGraphLaunch(exec, rt->stream);
+        } else {
+            fprintf(stderr, "[MULTISEQ] Warning: CUDA Graph capture failed (err=%d) for B=%d bucket=%d lora=%d logits=%d; running eager\n",
+                static_cast<int>(cap_err), B, split_bucket, has_any_lora ? 1 : 0, do_logits ? 1 : 0);
+            inkling::emit_multiseq_48visit_body(rt, B, max_global_splits, has_any_lora, do_logits);
+        }
+    } else {
+        cudaGraphLaunch(it->second, rt->stream);
+    }
+
+    if (do_logits) {
+        cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
+            cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        }
+        cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+        if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+        if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }

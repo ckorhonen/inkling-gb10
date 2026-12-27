@@ -222,13 +222,46 @@ extern "C" {
     ) -> i32;
     #[allow(dead_code)]
     fn inkling_runtime_create(max_global_pages: i32, max_lora_slots: i32) -> *mut c_void;
+    #[allow(dead_code)]
     fn inkling_runtime_create_ex(
         max_global_pages: i32,
         max_lora_slots: i32,
         use_pico12: i32,
         use_kv12s: i32,
     ) -> *mut c_void;
+    fn inkling_runtime_create_multi_ex(
+        max_global_pages: i32,
+        max_lora_slots: i32,
+        max_seqs: i32,
+        use_pico12: i32,
+        use_kv12s: i32,
+    ) -> *mut c_void;
     fn inkling_runtime_reset_kv(handle: *mut c_void) -> i32;
+    fn inkling_runtime_reset_seq_state(handle: *mut c_void, seq_slot: i32) -> i32;
+    fn inkling_runtime_set_seq_block_table(
+        handle: *mut c_void,
+        seq_slot: i32,
+        pages_host: *const i32,
+        num_pages: i32,
+    ) -> i32;
+    fn inkling_runtime_prefill_seq_chunk(
+        handle: *mut c_void,
+        seq_slot: i32,
+        tokens_host: *const i32,
+        count: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+    ) -> i32;
+    fn inkling_runtime_forward_multi_seq(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        seq_slots_host: *const i32,
+        positions_host: *const i32,
+        adapter_slots_host: *const i32,
+        b: i32,
+        compute_logits: i32,
+        out_argmax_host: *mut i32,
+    ) -> i32;
     fn inkling_runtime_save_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
     fn inkling_runtime_restore_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
     fn inkling_runtime_kv12s_spill_stats(
@@ -410,12 +443,23 @@ impl GpuRuntime {
         use_pico12: bool,
         use_kv12s: bool,
     ) -> Result<Self, CudaError> {
+        Self::create_multi_ex(max_global_pages, max_lora_slots, 1, use_pico12, use_kv12s)
+    }
+
+    pub fn create_multi_ex(
+        max_global_pages: i32,
+        max_lora_slots: i32,
+        max_seqs: i32,
+        use_pico12: bool,
+        use_kv12s: bool,
+    ) -> Result<Self, CudaError> {
         #[cfg(has_cuda_sm121)]
         {
             let h = unsafe {
-                inkling_runtime_create_ex(
+                inkling_runtime_create_multi_ex(
                     max_global_pages,
                     max_lora_slots,
+                    max_seqs,
                     if use_pico12 { 1 } else { 0 },
                     if use_kv12s { 1 } else { 0 },
                 )
@@ -427,7 +471,126 @@ impl GpuRuntime {
         }
         #[cfg(not(has_cuda_sm121))]
         {
-            let _ = (max_global_pages, max_lora_slots, use_pico12, use_kv12s);
+            let _ = (max_global_pages, max_lora_slots, max_seqs, use_pico12, use_kv12s);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn reset_seq_state(&mut self, seq_slot: i32) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_reset_seq_state(self.handle, seq_slot) };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = seq_slot;
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn set_seq_block_table(&mut self, seq_slot: i32, pages: &[u32]) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let pages_i32: Vec<i32> = pages.iter().map(|&p| p as i32).collect();
+            let rc = unsafe {
+                inkling_runtime_set_seq_block_table(
+                    self.handle,
+                    seq_slot,
+                    pages_i32.as_ptr(),
+                    pages_i32.len() as i32,
+                )
+            };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slot, pages);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn prefill_seq_chunk(
+        &mut self,
+        seq_slot: i32,
+        tokens: &[u32],
+        pos_base: usize,
+        adapter_slot: i32,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let count = tokens.len();
+            assert!((1..=1024).contains(&count));
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let rc = unsafe {
+                inkling_runtime_prefill_seq_chunk(
+                    self.handle,
+                    seq_slot,
+                    toks_i32.as_ptr(),
+                    count as i32,
+                    pos_base as i32,
+                    adapter_slot,
+                )
+            };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slot, tokens, pos_base, adapter_slot);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// Phase B: Execute ONE heterogeneous multi-sequence step (`1 <= B <= max_seqs`) sharing a
+    /// single read of immutable base weights while routing each token to its own sequence KV/SWA/SConv
+    /// state and per-token LoRA adapter slot (`-1` = base).
+    pub fn forward_multi_seq(
+        &mut self,
+        tokens: &[u32],
+        seq_slots: &[i32],
+        positions: &[usize],
+        adapter_slots: &[i32],
+        compute_logits: bool,
+        out_argmax: Option<&mut [u32]>,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let b = tokens.len();
+            assert!((1..=16).contains(&b));
+            assert_eq!(seq_slots.len(), b);
+            assert_eq!(positions.len(), b);
+            assert_eq!(adapter_slots.len(), b);
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+            let mut arg_i32 = [0i32; 16];
+            let arg_ptr = if compute_logits && out_argmax.is_some() {
+                arg_i32.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            let rc = unsafe {
+                inkling_runtime_forward_multi_seq(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    seq_slots.as_ptr(),
+                    pos_i32.as_ptr(),
+                    adapter_slots.as_ptr(),
+                    b as i32,
+                    if compute_logits { 1 } else { 0 },
+                    arg_ptr,
+                )
+            };
+            map_cuda_rc(rc)?;
+            if let Some(dst) = out_argmax {
+                for i in 0..b {
+                    dst[i] = arg_i32[i] as u32;
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tokens, seq_slots, positions, adapter_slots, compute_logits, out_argmax);
             Err(CudaError::NotAvailable)
         }
     }

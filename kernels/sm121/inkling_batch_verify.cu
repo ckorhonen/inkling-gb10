@@ -5412,4 +5412,519 @@ void launch_log_softmax_softcap_targets(
     log_softmax_softcap_targets_kernel<<<B, 256, 0, stream>>>(logits, target_ids, out_lp, B, V);
 }
 
+// ===========================================================================
+// Phase B: Multi-Sequence Heterogeneous Continuous-Batching Kernels (B <= 16)
+//   Each item `b in [0..B)` owns its own `seq_slot = d_seq_slots[b]`,
+//   `cur_pos = d_seq_pos[b]`, SWA-2048 ring, SConv4 state, and paged block table!
+//   Every sequence uses the EXACT solo M=1 global split count (6/24/48) so
+//   heterogeneous-length mixed-LoRA batches achieve bit-exact parity vs solo M=1.
+// ===========================================================================
+__global__ void multiseq_sconv4_step_kernel(
+    const __nv_bfloat16* __restrict__ cur,       // [B, C]
+    const __nv_bfloat16* __restrict__ w_stat,    // [C, 4]
+    const float* __restrict__ dyn_taps,          // [B, n_heads, 4] or nullptr
+    float* __restrict__ st_base,                 // [max_seqs, st_seq_stride]
+    size_t st_seq_stride,
+    size_t ch_off,                               // channel offset (in floats) inside visit state
+    const int32_t* __restrict__ d_seq_slots,     // [B]
+    __nv_bfloat16* __restrict__ dst,             // [B, C]
+    int B, int C, int n_heads, float inv_sqrt_scale
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+
+    int seq = d_seq_slots[b];
+    float* state = st_base + (size_t)seq * st_seq_stride + ch_off;
+
+    float w0 = __bfloat162float(w_stat[c * 4 + 0]);
+    float w1 = __bfloat162float(w_stat[c * 4 + 1]);
+    float w2 = __bfloat162float(w_stat[c * 4 + 2]);
+    float w3 = __bfloat162float(w_stat[c * 4 + 3]);
+
+    float h0 = state[c * 3 + 0];
+    float h1 = state[c * 3 + 1];
+    float h2 = state[c * 3 + 2];
+    int h = (n_heads > 1) ? (c / (C / n_heads)) : 0;
+
+    float x3 = __bfloat162float(cur[(size_t)b * C + c]);
+    float y = h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3;
+    if (dyn_taps != nullptr) {
+        const float* d = dyn_taps + ((size_t)b * n_heads + h) * 4;
+        y += x3 * d[0] + h2 * d[1] + h1 * d[2] + h0 * d[3];
+    }
+    dst[(size_t)b * C + c] = __float2bfloat16((x3 + y) * inv_sqrt_scale);
+    state[c * 3 + 0] = h1;
+    state[c * 3 + 1] = h2;
+    state[c * 3 + 2] = x3;
+}
+
+__global__ void multiseq_sconv4_residual_add_kernel(
+    const __nv_bfloat16* __restrict__ cur,       // [B, C]
+    const __nv_bfloat16* __restrict__ w_stat,    // [C, 4]
+    const float* __restrict__ dyn_taps,          // [B, n_heads, 4] or nullptr
+    float* __restrict__ st_base,                 // [max_seqs, st_seq_stride]
+    size_t st_seq_stride,
+    size_t ch_off,
+    const int32_t* __restrict__ d_seq_slots,     // [B]
+    float* __restrict__ res_cur_f32,             // [B, C]
+    int add_a,
+    int B, int C, int n_heads, float inv_sqrt_scale
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+
+    int seq = d_seq_slots[b];
+    float* state = st_base + (size_t)seq * st_seq_stride + ch_off;
+
+    float w0 = __bfloat162float(w_stat[c * 4 + 0]);
+    float w1 = __bfloat162float(w_stat[c * 4 + 1]);
+    float w2 = __bfloat162float(w_stat[c * 4 + 2]);
+    float w3 = __bfloat162float(w_stat[c * 4 + 3]);
+
+    float h0 = state[c * 3 + 0];
+    float h1 = state[c * 3 + 1];
+    float h2 = state[c * 3 + 2];
+    int h = (n_heads > 1) ? (c / (C / n_heads)) : 0;
+
+    size_t idx = (size_t)b * C + c;
+    float x3 = __bfloat162float(cur[idx]);
+    float y = h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3;
+    if (dyn_taps != nullptr) {
+        const float* d = dyn_taps + ((size_t)b * n_heads + h) * 4;
+        y += x3 * d[0] + h2 * d[1] + h1 * d[2] + h0 * d[3];
+    }
+    float out_bf16_f = __bfloat162float(__float2bfloat16((x3 + y) * inv_sqrt_scale));
+    res_cur_f32[idx] = add_a ? (res_cur_f32[idx] + out_bf16_f) : out_bf16_f;
+    state[c * 3 + 0] = h1;
+    state[c * 3 + 1] = h2;
+    state[c * 3 + 2] = x3;
+}
+
+__global__ void multiseq_head_scale_l2_clip_kernel(
+    __nv_bfloat16* __restrict__ x,           // [B, n_heads, dim]
+    const __nv_bfloat16* __restrict__ scale, // [n_heads, dim] or nullptr
+    float threshold,
+    const int32_t* __restrict__ d_seq_pos,   // [B]
+    int apply_log_tau,
+    int B, int n_heads, int dim
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    int tid = threadIdx.x;
+    if (h >= n_heads || b >= B) return;
+
+    __nv_bfloat16* row = x + ((size_t)b * n_heads + h) * dim;
+    const __nv_bfloat16* srow = scale ? (scale + h * dim) : nullptr;
+
+    __shared__ float s_sq[4];
+    float sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        if (srow) v *= __bfloat162float(srow[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = b_warp_sum(sq);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+
+    __shared__ float s_mult;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_sq[w];
+        float norm = sqrtf(tot);
+        float clip_s = (norm > threshold) ? (threshold / norm) : 1.0f;
+        float tau = 1.0f;
+        if (apply_log_tau) {
+            int pos = d_seq_pos[b];
+            float ratio = ((float)(pos + 1)) / B_LOG_FLOOR;
+            if (ratio > 1.0f) tau = 1.0f + B_LOG_ALPHA * logf(ratio);
+        }
+        s_mult = clip_s * tau;
+    }
+    __syncthreads();
+
+    float mult = s_mult;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        if (srow) v *= __bfloat162float(srow[i]);
+        row[i] = __float2bfloat16(v * mult);
+    }
+}
+
+__global__ void multiseq_compute_rel_bias_kernel(
+    const __nv_bfloat16* __restrict__ r_cur,    // [B, 24, 16]
+    const __nv_bfloat16* __restrict__ rel_proj, // [16, 1024]
+    const __nv_bfloat16* __restrict__ sinks,    // [B, 24]
+    const int32_t* __restrict__ d_seq_pos,      // [B]
+    float* __restrict__ rel_bias,               // [B, 24, 1025]
+    int B
+) {
+    int h = blockIdx.y;
+    int b = blockIdx.z;
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= B_Q_HEADS || b >= B || d >= 1025) return;
+
+    int max_dist = min(d_seq_pos[b] + 1, 1025);
+    if (d >= max_dist && d != 1024) return;
+
+    float sink_val = __bfloat162float(sinks[b * B_Q_HEADS + h]);
+    size_t out_off = ((size_t)b * B_Q_HEADS + h) * 1025 + d;
+    if (d == 1024) {
+        rel_bias[out_off] = -sink_val;
+        return;
+    }
+    float acc = 0.0f;
+    const __nv_bfloat16* rh = r_cur + ((size_t)b * B_Q_HEADS + h) * B_D_REL;
+    #pragma unroll
+    for (int k = 0; k < B_D_REL; ++k) {
+        acc = fmaf(__bfloat162float(rh[k]), __bfloat162float(rel_proj[k * B_REL_EXT + d]), acc);
+    }
+    rel_bias[out_off] = acc - sink_val;
+}
+
+__global__ void multiseq_write_kv_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_cur,          // [B, 1024]
+    const __nv_bfloat16* __restrict__ v_cur,          // [B, 1024]
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ d_seq_block_tables,   // [max_seqs, max_global_pages]
+    int max_global_pages,
+    size_t swa_seq_stride,                            // RT_SWA_RING * RT_KV_DIM (elements)
+    const int32_t* __restrict__ d_seq_slots,          // [B]
+    const int32_t* __restrict__ d_seq_pos,            // [B]
+    int is_swa,
+    int B
+) {
+    int b = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B || i >= B_KV_DIM) return;
+    int seq = d_seq_slots[b];
+    int pos = d_seq_pos[b];
+    size_t dst_slot;
+    if (is_swa) {
+        dst_slot = (size_t)seq * swa_seq_stride / B_KV_DIM + (size_t)(pos & B_SWA_MASK);
+    } else {
+        const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
+        int phys_blk = bt[pos >> 7];
+        dst_slot = ((size_t)phys_blk << 7) | (size_t)(pos & 127);
+    }
+    k_cache[dst_slot * B_KV_DIM + i] = k_cur[(size_t)b * B_KV_DIM + i];
+    v_cache[dst_slot * B_KV_DIM + i] = v_cur[(size_t)b * B_KV_DIM + i];
+}
+
+__global__ void multiseq_write_kv12s_kernel(
+    const __nv_bfloat16* __restrict__ k_cur,          // [B, 8, 128]
+    const __nv_bfloat16* __restrict__ v_cur,          // [B, 8, 128]
+    Kv12sHead* __restrict__ k_heads,
+    Kv12sSpill* __restrict__ k_spill_pool,
+    int32_t* __restrict__ k_spill_cnt,
+    int32_t* __restrict__ k_spill_overflow,
+    Kv12sHead* __restrict__ v_heads,
+    Kv12sSpill* __restrict__ v_spill_pool,
+    int32_t* __restrict__ v_spill_cnt,
+    int32_t* __restrict__ v_spill_overflow,
+    int max_spill_slots,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    const int32_t* __restrict__ d_seq_slots,
+    const int32_t* __restrict__ d_seq_pos,
+    int B
+) {
+    int kvh = blockIdx.x;
+    int b = blockIdx.y;
+    if (b >= B) return;
+    int is_v = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int seq = d_seq_slots[b];
+    int pos = d_seq_pos[b];
+    const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
+    size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+    size_t head_idx = slot * B_KV_HEADS + kvh;
+
+    const __nv_bfloat16* src = (is_v ? v_cur : k_cur) + ((size_t)b * B_KV_HEADS + kvh) * B_HEAD_DIM;
+    uint2 bits = *reinterpret_cast<const uint2*>(src + lane * 4);
+    if (is_v) kv12s_pack4_warp(bits, v_heads[head_idx], v_spill_pool, v_spill_cnt, v_spill_overflow, max_spill_slots);
+    else kv12s_pack4_warp(bits, k_heads[head_idx], k_spill_pool, k_spill_cnt, k_spill_overflow, max_spill_slots);
+}
+
+__device__ __forceinline__ int multiseq_splits_for_pos(int pos, int is_swa) {
+    if (is_swa) return 8;
+    return (pos < 1024) ? 6 : ((pos < 16384) ? 24 : 48);
+}
+
+__global__ __launch_bounds__(96, 4) void multiseq_attn_bf16_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,              // [B, 24, 128]
+    const float* __restrict__ rel_bias,               // [B, 24, 1025]
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    size_t swa_seq_stride,
+    const int32_t* __restrict__ d_seq_slots,
+    const int32_t* __restrict__ d_seq_pos,
+    int is_swa,
+    int max_splits,
+    int B,
+    float* __restrict__ partial_out,                  // [B, 24, max_splits, 128]
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l
+) {
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int b = blockIdx.z;
+    if (b >= B) return;
+    int warp_id = threadIdx.x >> 5; // 0..2 (3 GQA Q-heads per KV head)
+    int lane = threadIdx.x & 31;
+    int qh = kvh * 3 + warp_id;
+
+    int cur_pos = d_seq_pos[b];
+    int seq = d_seq_slots[b];
+    int seq_splits = multiseq_splits_for_pos(cur_pos, is_swa);
+    size_t base = ((size_t)b * B_Q_HEADS + qh) * max_splits + split;
+    if (split >= seq_splits) {
+        if (lane == 0) {
+            partial_m[base] = -INFINITY;
+            partial_l[base] = 0.0f;
+        }
+        return;
+    }
+
+    int win_start = is_swa ? max(0, cur_pos + 1 - B_SWA_WIN) : 0;
+    int win_end = cur_pos + 1;
+    int num_pages = (win_end + 127) >> 7;
+    int first_page = win_start >> 7;
+    int p0 = first_page + ((split - (first_page % seq_splits) + seq_splits) % seq_splits);
+
+    float inv_sqrt_d = rsqrtf((float)B_HEAD_DIM);
+    uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)b * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
+    float2 qa = __bfloat1622float2(qb[0]);
+    float2 qc = __bfloat1622float2(qb[1]);
+    float q0 = qa.x * inv_sqrt_d;
+    float q1 = qa.y * inv_sqrt_d;
+    float q2 = qc.x * inv_sqrt_d;
+    float q3 = qc.y * inv_sqrt_d;
+
+    const int32_t* bt = is_swa ? nullptr : (d_seq_block_tables + (size_t)seq * max_global_pages);
+    size_t swa_base_slot = is_swa ? ((size_t)seq * swa_seq_stride / B_KV_DIM) : 0;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m_run = -INFINITY, l_run = 0.0f;
+
+    __shared__ uint4 s_k[16][16];
+    __shared__ uint4 s_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    // Fixed 128-token page-strided splits + 32-lane warp allreduce: 0-ULP exact match to batch_causal_attn_split_stage1!
+    for (int page = p0; page < num_pages; page += seq_splits) {
+        int p_start = max(win_start, page << 7);
+        int p_end = min(win_end, (page + 1) << 7);
+        if (p_start >= p_end) continue;
+        for (int t_base = p_start; t_base < p_end; t_base += 16) {
+            int tile_len = min(16, p_end - t_base);
+            int total_vec = tile_len * 16; // 16 uint4s = 128 BF16 per KV row
+            for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+                bool is_v = idx >= total_vec;
+                int idx2 = is_v ? (idx - total_vec) : idx;
+                int ti = idx2 >> 4;
+                int vi = idx2 & 15;
+                int pos = t_base + ti;
+                size_t slot = is_swa
+                    ? (swa_base_slot + (size_t)(pos & B_SWA_MASK))
+                    : (((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127));
+                const __nv_bfloat16* base_ptr = (is_v ? v_cache : k_cache) + (slot * B_KV_HEADS + kvh) * B_HEAD_DIM;
+                const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
+                uint4 val = is_swa ? __ldg(src) : ld_stream_evict_first_u4(src, l2_pol);
+                if (is_v) s_v[ti][vi] = val;
+                else s_k[ti][vi] = val;
+            }
+            __syncthreads();
+
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                int dist = cur_pos - pos;
+                if (!is_swa || dist < 1024) {
+                    int r_idx = (dist < 1024) ? dist : 1024;
+                    uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                    uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                    const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                    float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                    float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                    float dot = fmaf(q0, ka.x, fmaf(q1, ka.y, fmaf(q2, kc.x, q3 * kc.y)));
+                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)b * B_Q_HEADS + qh) * 1025 + r_idx];
+
+                    float new_m = fmaxf(m_run, score);
+                    float exp_old = (m_run == -INFINITY) ? 0.0f : __expf(m_run - new_m);
+                    float exp_cur = __expf(score - new_m);
+                    o0 = fmaf(o0, exp_old, exp_cur * va.x);
+                    o1 = fmaf(o1, exp_old, exp_cur * va.y);
+                    o2 = fmaf(o2, exp_old, exp_cur * vc.x);
+                    o3 = fmaf(o3, exp_old, exp_cur * vc.y);
+                    l_run = fmaf(l_run, exp_old, exp_cur);
+                    m_run = new_m;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    float* dst = partial_out + base * B_HEAD_DIM + lane * 4;
+    dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    if (lane == 0) {
+        partial_m[base] = m_run;
+        partial_l[base] = l_run;
+    }
+}
+
+__global__ __launch_bounds__(96, 4) void multiseq_attn_kv12s_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,              // [B, 24, 128]
+    const float* __restrict__ rel_bias,               // [B, 24, 1025]
+    const Kv12sHead* __restrict__ k_heads,
+    const Kv12sSpill* __restrict__ k_spills,
+    const Kv12sHead* __restrict__ v_heads,
+    const Kv12sSpill* __restrict__ v_spills,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    const int32_t* __restrict__ d_seq_slots,
+    const int32_t* __restrict__ d_seq_pos,
+    int max_splits,
+    int B,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l
+) {
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int b = blockIdx.z;
+    if (b >= B) return;
+    int warp_id = threadIdx.x >> 5; // 0..2 (3 GQA Q-heads per KV head)
+    int lane = threadIdx.x & 31;
+    int qh = kvh * 3 + warp_id;
+
+    int cur_pos = d_seq_pos[b];
+    int seq = d_seq_slots[b];
+    int seq_splits = multiseq_splits_for_pos(cur_pos, 0);
+    size_t base = ((size_t)b * B_Q_HEADS + qh) * max_splits + split;
+    if (split >= seq_splits) {
+        if (lane == 0) {
+            partial_m[base] = -INFINITY;
+            partial_l[base] = 0.0f;
+        }
+        return;
+    }
+
+    int win_end = cur_pos + 1;
+    int num_pages = (win_end + 127) >> 7;
+    int p0 = split;
+
+    float inv_sqrt_d = rsqrtf((float)B_HEAD_DIM);
+    uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)b * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
+    float2 qa = __bfloat1622float2(qb[0]);
+    float2 qc = __bfloat1622float2(qb[1]);
+    float q0 = qa.x * inv_sqrt_d;
+    float q1 = qa.y * inv_sqrt_d;
+    float q2 = qc.x * inv_sqrt_d;
+    float q3 = qc.y * inv_sqrt_d;
+
+    const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float m_run = -INFINITY, l_run = 0.0f;
+
+    __shared__ uint4 s_k[16][16];
+    __shared__ uint4 s_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    // Fixed 128-token page-strided splits + 32-lane warp allreduce: 0-ULP exact match to batch_causal_attn_kv12s_stage1!
+    for (int page = p0; page < num_pages; page += seq_splits) {
+        int p_start = page << 7;
+        int p_end = min(win_end, (page + 1) << 7);
+        for (int t_base = p_start; t_base < p_end; t_base += 16) {
+            int tile_len = min(16, p_end - t_base);
+            int num_warps = blockDim.x >> 5;
+            int total_heads = 2 * tile_len;
+            for (int h_idx = warp_id; h_idx < total_heads; h_idx += num_warps) {
+                bool is_v = h_idx >= tile_len;
+                int ti = is_v ? (h_idx - tile_len) : h_idx;
+                int pos = t_base + ti;
+                size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+                size_t head_idx = slot * B_KV_HEADS + kvh;
+                if (is_v) {
+                    kv12s_decode_head_warp_smem(v_heads, v_spills, head_idx, s_v[ti], l2_pol);
+                } else {
+                    kv12s_decode_head_warp_smem(k_heads, k_spills, head_idx, s_k[ti], l2_pol);
+                }
+            }
+            __syncthreads();
+
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                int dist = cur_pos - pos;
+                int r_idx = (dist < 1024) ? dist : 1024;
+                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                float dot = fmaf(q0, ka.x, fmaf(q1, ka.y, fmaf(q2, kc.x, q3 * kc.y)));
+                float score = b_warp_allreduce(dot) + rel_bias[((size_t)b * B_Q_HEADS + qh) * 1025 + r_idx];
+
+                float new_m = fmaxf(m_run, score);
+                float exp_old = (m_run == -INFINITY) ? 0.0f : __expf(m_run - new_m);
+                float exp_cur = __expf(score - new_m);
+                o0 = fmaf(o0, exp_old, exp_cur * va.x);
+                o1 = fmaf(o1, exp_old, exp_cur * va.y);
+                o2 = fmaf(o2, exp_old, exp_cur * vc.x);
+                o3 = fmaf(o3, exp_old, exp_cur * vc.y);
+                l_run = fmaf(l_run, exp_old, exp_cur);
+                m_run = new_m;
+            }
+            __syncthreads();
+        }
+    }
+
+    float* dst = partial_out + base * B_HEAD_DIM + lane * 4;
+    dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    if (lane == 0) {
+        partial_m[base] = m_run;
+        partial_l[base] = l_run;
+    }
+}
+
+void launch_multiseq_attn_bf16_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const int32_t* d_seq_block_tables, int max_global_pages, size_t swa_seq_stride,
+    const int32_t* d_seq_slots, const int32_t* d_seq_pos,
+    int is_swa, int max_splits, int B,
+    float* partial_out, float* partial_m, float* partial_l,
+    cudaStream_t stream
+) {
+    dim3 grid(B_KV_HEADS, max_splits, B);
+    multiseq_attn_bf16_stage1_kernel<<<grid, 96, 0, stream>>>(
+        q, rel_bias, k_cache, v_cache, d_seq_block_tables, max_global_pages, swa_seq_stride,
+        d_seq_slots, d_seq_pos, is_swa, max_splits, B, partial_out, partial_m, partial_l);
+}
+
+void launch_multiseq_attn_kv12s_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
+    const int32_t* d_seq_block_tables, int max_global_pages,
+    const int32_t* d_seq_slots, const int32_t* d_seq_pos,
+    int max_splits, int B,
+    float* partial_out, float* partial_m, float* partial_l,
+    cudaStream_t stream
+) {
+    dim3 grid(B_KV_HEADS, max_splits, B);
+    multiseq_attn_kv12s_stage1_kernel<<<grid, 96, 0, stream>>>(
+        q, rel_bias, k_heads, k_spills, v_heads, v_spills, d_seq_block_tables, max_global_pages,
+        d_seq_slots, d_seq_pos, max_splits, B, partial_out, partial_m, partial_l);
+}
+
 } // namespace inkling
