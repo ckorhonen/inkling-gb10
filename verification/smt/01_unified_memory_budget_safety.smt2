@@ -29,8 +29,8 @@
 (assert (or (= vision_bytes 0) (= vision_bytes 636520000)))
 ; Drafter weights: disabled (0), legacy MTP (607 MiB), DFlash2 FP8 (480 MiB), or DFlash2 BF16 (945 MiB)
 (assert (or (= drafter_bytes 0) (= drafter_bytes 636500000) (= drafter_bytes 503316480) (= drafter_bytes 990904320)))
-; Drafter KV: disabled (0), V5 BF16/Kv12S (24 MiB/seq + 2056 MiB cap), V5 FP8 (12 MiB/seq + 1028 MiB cap), or legacy BF16/FP8
-(assert (or (= drafter_kv_per_seq 0) (= drafter_kv_per_seq 25165824) (= drafter_kv_per_seq 12582912) (= drafter_kv_per_seq 41943040) (= drafter_kv_per_seq 20971520)))
+; Drafter KV: disabled (0), V5 SWA-4096 BF16/Kv12S (48 MiB/seq), V5 SWA-4096 FP8 (24 MiB/seq), legacy V5 (24/12 MiB/seq), or legacy MTP (40/20 MiB/seq)
+(assert (or (= drafter_kv_per_seq 0) (= drafter_kv_per_seq 50331648) (= drafter_kv_per_seq 25165824) (= drafter_kv_per_seq 12582912) (= drafter_kv_per_seq 41943040) (= drafter_kv_per_seq 20971520)))
 (assert (or (= drafter_global_kv_cap 0) (= drafter_global_kv_cap 2155872256) (= drafter_global_kv_cap 1077936128) (= drafter_global_kv_cap 671088640) (= drafter_global_kv_cap 335544320)))
 (assert (=> (= drafter_bytes 0) (and (= drafter_kv_per_seq 0) (= drafter_global_kv_cap 0))))
 (assert (and (>= workspace_bytes 0) (<= workspace_bytes U64_MAX)))

@@ -3169,21 +3169,16 @@ impl InklingEngineRuntime {
             } else if let Some(gm) = tree_graft_m {
                 gm
             } else if let Some(tree) = tree_opt.as_ref() {
-                let tn = tree.node_count.min(MAX_SAM_VERIFY_M);
-                draft_block[..tn].copy_from_slice(&tree.tokens[..tn]);
+                let (prim_toks, prim_probs, prim_len) = extract_tree_primary_path(tree);
+                let tn = prim_len.max(1).min(MAX_SAM_VERIFY_M);
+                draft_block[..tn].copy_from_slice(&prim_toks[..tn]);
                 if enable_sam && sam_cap_m > MAX_VERIFY_M && tn == 8 {
                     let mut neural8 = [anchor_tok; 8];
-                    neural8.copy_from_slice(&tree.tokens[..8]);
-                    let mut lin_probs = [0.0f32; 7];
-                    for i in 0..7 {
-                        let par_p = if tree.probs[i].is_finite() { tree.probs[i].max(1e-6) } else { 1.0 };
-                        let cur_p = if tree.probs[i + 1].is_finite() { tree.probs[i + 1] } else { 0.0 };
-                        lin_probs[i] = (cur_p / par_p).clamp(0.0, 1.0);
-                    }
+                    neural8.copy_from_slice(&prim_toks[..8]);
                     if let Some((ext_draft, ext_len, ext_probs)) = sam.extend_neural_draft_16_with_digits(
                         &history,
                         &neural8,
-                        Some(&lin_probs),
+                        Some(&prim_probs),
                         None,
                         vcap_calibrated_enabled(),
                         Some(&self.digit_codec),
@@ -4338,6 +4333,31 @@ mod tests {
         let mut bsam = RollingSuffixMatcher::new();
         bsam.sync_before_query(&bp);
         assert!(bsam.match_repeating_record_16(&bp, 799, &dc, 64).is_none());
+    }
+
+    #[test]
+    fn extract_tree_primary_path_skips_sibling_branches_on_fallback() {
+        let mut tree = inkling_cuda::DFlashTreeDraft {
+            tokens: [0; 16],
+            parent: [-1; 16],
+            depth: [0; 16],
+            anc_mask: [0; 16],
+            probs: [0.0; 16],
+            node_count: 4,
+            mean_margin: 0.5,
+        };
+        // Branching tree: anchor(10) -> A(20, p=0, prob=0.7), B(30, p=0, prob=0.2), C(40, p=1, prob=0.6)
+        tree.tokens[..4].copy_from_slice(&[10, 20, 30, 40]);
+        tree.parent[..4].copy_from_slice(&[-1, 0, 0, 1]);
+        tree.depth[..4].copy_from_slice(&[0, 1, 1, 2]);
+        tree.anc_mask[..4].copy_from_slice(&[0b0001, 0b0011, 0b0101, 0b1011]);
+        tree.probs[..4].copy_from_slice(&[1.0, 0.7, 0.2, 0.6]);
+
+        let (pt, pp, plen) = super::extract_tree_primary_path(&tree);
+        assert_eq!(plen, 3);
+        assert_eq!(&pt[..3], &[10, 20, 40]);
+        assert!((pp[0] - 0.7).abs() < 1e-5);
+        assert!((pp[1] - (0.6 / 0.7)).abs() < 1e-5);
     }
 
     #[test]

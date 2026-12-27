@@ -1374,6 +1374,8 @@ struct InklingRuntimeHandle {
     inkling::TreeVerifyMeta* d_tree_meta;
     std::map<std::tuple<int, int, int, int, int>, cudaGraphExec_t> tree_graph_cache;
     int last_tree_M;
+    int32_t last_tree_pos_base;
+    int8_t last_tree_parent[16];
     // Phase B.1: CUDA Graph cache for heterogeneous multi-seq decode keyed by
     // (B, split_bucket, has_any_lora, compute_logits)
     std::map<std::tuple<int, int, int, int>, cudaGraphExec_t> multiseq_graph_cache;
@@ -1918,6 +1920,8 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     rt->dflash = nullptr;
     rt->last_batch_M = 0;
     rt->last_tree_M = 0;
+    rt->last_tree_pos_base = -1;
+    memset(rt->last_tree_parent, -1, sizeof(rt->last_tree_parent));
     rt->last_pos_base = 0;
 
     // R18: Disabled 12 MiB L2 persistence pinning on d_b_partial_out (only 0.56 MiB used at M=8, splits=6).
@@ -3720,6 +3724,13 @@ extern "C" int inkling_runtime_dflash_draft_tree(
     int n = inkling::dflash_draft_tree_v5_ex(
         rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, max_nodes, &out, rt->stream);
     if (n < 1) return n;
+    int cap = max_nodes;
+    if (cap < 1) cap = 1;
+    if (cap > 16) cap = 16;
+    if (n > cap || out.tokens[0] != anchor_tok ||
+        out.parent[0] != -1 || out.depth[0] != 0 || out.anc_mask[0] != 1) {
+        return -4;
+    }
     memcpy(out_tokens16, out.tokens, sizeof(out.tokens));
     memcpy(out_parent16, out.parent, sizeof(out.parent));
     memcpy(out_depth16, out.depth, sizeof(out.depth));
@@ -3743,24 +3754,26 @@ extern "C" int inkling_runtime_forward_tree(
 ) {
     if (!handle || !tokens_host || !parent16_host || !depth16_host || !anc_mask16_host) return -1;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
-    if (M < 1 || M > InklingRuntimeHandle::MAX_BM) return -1;
-    if (parent16_host[0] != -1 || depth16_host[0] != 0) return -1;
+    rt->last_tree_M = 0;
+    rt->last_tree_pos_base = -1;
+    if (M < 1 || M > 16) return -1;
+    if (parent16_host[0] != -1 || depth16_host[0] != 0 || anc_mask16_host[0] != 1u) return -1;
     int max_depth = 0;
     for (int m = 1; m < M; ++m) {
         int p = (int)parent16_host[m];
         int d = (int)depth16_host[m];
-        if (p < 0 || p >= m || d < 1 || d > 7) return -1;
+        if (p < 0 || p >= m || d != (int)depth16_host[p] + 1 || d > 7) return -1;
+        uint16_t expected_mask = static_cast<uint16_t>(anc_mask16_host[p] | (1u << m));
+        if (anc_mask16_host[m] != expected_mask) return -1;
         if (d > max_depth) max_depth = d;
     }
-    if (pos_base < 0 || pos_base + max_depth + 1 > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (pos_base < 0 || (int64_t)pos_base + (int64_t)max_depth + 1 > (int64_t)rt->max_global_pages * RT_PAGE_SIZE) return -2;
 
     inkling::TreeVerifyMeta meta{};
     memcpy(meta.parent, parent16_host, 16 * sizeof(int8_t));
     memcpy(meta.depth, depth16_host, 16 * sizeof(int8_t));
     memcpy(meta.anc_mask, anc_mask16_host, 16 * sizeof(uint16_t));
 
-    rt->last_tree_M = M;
-    rt->last_pos_base = pos_base;
     int split_bucket = (pos_base < 1024) ? 0 : ((pos_base < 16384) ? 1 : 2);
     int global_splits = (split_bucket == 0) ? 6 : ((split_bucket == 1) ? 24 : 48);
     int swa_splits = 8;
@@ -3810,7 +3823,13 @@ extern "C" int inkling_runtime_forward_tree(
         if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
         if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
     }
-    return static_cast<int>(cudaGetLastError());
+    cudaError_t last_err = cudaGetLastError();
+    if (last_err != cudaSuccess) return static_cast<int>(last_err);
+    rt->last_tree_M = M;
+    rt->last_tree_pos_base = pos_base;
+    rt->last_pos_base = pos_base;
+    memcpy(rt->last_tree_parent, parent16_host, 16 * sizeof(int8_t));
+    return 0;
 }
 
 extern "C" int inkling_runtime_commit_tree_state(
@@ -3824,14 +3843,19 @@ extern "C" int inkling_runtime_commit_tree_state(
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     int M = rt->last_tree_M;
     if (accepted_len < 1 || accepted_len > 8 || M < 1 || accepted_len > M) return -1;
-    if (pos_base < 0 || pos_base + accepted_len > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (pos_base != rt->last_tree_pos_base) return -1;
+    if (pos_base < 0 || (int64_t)pos_base + (int64_t)accepted_len > (int64_t)rt->max_global_pages * RT_PAGE_SIZE) return -2;
     if (win_path_host[0] != 0) return -1;
 
     inkling::TreeWinPath wp{};
     for (int a = 0; a < accepted_len; ++a) {
         if (win_path_host[a] < 0 || win_path_host[a] >= M) return -1;
+        if (a > 0 && rt->last_tree_parent[win_path_host[a]] != win_path_host[a - 1]) return -1;
         wp.nodes[a] = win_path_host[a];
     }
+    // Consume pending verified tree so stale metadata can never be committed twice.
+    rt->last_tree_M = 0;
+    rt->last_tree_pos_base = -1;
 
     cudaMemcpyAsync(rt->d_b_pos_base, &pos_base, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
 

@@ -546,6 +546,7 @@ constexpr int D5_KV_DIM = 1024;
 constexpr int D5_CONV_G = 144;       // 2304 / 16
 constexpr int D5_CONV_PROJ = 576;    // 2 * 2 * 144
 constexpr int D5_SWA_WIN = 2048;
+constexpr int D5_SWA_RING = 4096; // 2x logical window for alias-free prefix-cache restore (Theorem 09)
 constexpr int D5_SEL_RANK = 256;
 constexpr int D5_SEL_TOPK = 16;
 constexpr int D5_CODEBOOK_VOCAB = 201024;
@@ -2854,7 +2855,7 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
         const auto& S = up->layers[l];
         L.is_global = (l == 1 || l == 3);
         L.rope_theta = L.is_global ? 1000000.0f : 10000.0f;
-        L.kv_cap = L.is_global ? ctx_cap : (ctx_cap < D5_SWA_WIN ? ctx_cap : D5_SWA_WIN);
+        L.kv_cap = L.is_global ? ctx_cap : D5_SWA_RING;
 
         L.input_ln     = static_cast<__nv_bfloat16*>(df_alloc_copy(S.input_ln, D5_HIDDEN * 2, stream));
         L.post_attn_ln = static_cast<__nv_bfloat16*>(df_alloc_copy(S.post_attn_ln, D5_HIDDEN * 2, stream));
@@ -3487,7 +3488,10 @@ int dflash_draft_tree_v5(
     df->h_v5_state->anchor_tok = anchor_tok;
     df->h_v5_state->anchor_pos = anchor_pos;
     cudaError_t st_err = cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
-    if (st_err != cudaSuccess) return static_cast<int>(st_err);
+    if (st_err != cudaSuccess) {
+        df->last_conf_valid = false;
+        return -100 - static_cast<int>(st_err);
+    }
 
     int g_splits = (anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16);
     int s_splits = (anchor_pos <= 256) ? 2 : 4;
@@ -3514,7 +3518,11 @@ int dflash_draft_tree_v5(
         ge.g_splits == g_splits &&
         ge.s_splits == s_splits &&
         (!t_emb || (ge.target_embed == t_emb && ge.target_embed_norm == t_emb_norm))) {
-        cudaGraphLaunch(ge.exec, stream);
+        cudaError_t launch_err = cudaGraphLaunch(ge.exec, stream);
+        if (launch_err != cudaSuccess) {
+            df->last_conf_valid = false;
+            return -100 - static_cast<int>(launch_err);
+        }
     } else {
         if (!t_emb || !t_emb_norm) return -2;
         if (cap_st == cudaStreamCaptureStatusNone) {
@@ -3539,7 +3547,11 @@ int dflash_draft_tree_v5(
                         ge.target_embed_norm = t_emb_norm;
                         ge.g_splits = g_splits;
                         ge.s_splits = s_splits;
-                        cudaGraphLaunch(ge.exec, stream);
+                        cudaError_t launch_err = cudaGraphLaunch(ge.exec, stream);
+                        if (launch_err != cudaSuccess) {
+                            df->last_conf_valid = false;
+                            return -100 - static_cast<int>(launch_err);
+                        }
                     } else {
                         cudaGetLastError();
                         d5_emit_draft_graph_body(df, t_emb, t_emb_norm, g_splits, s_splits, stream);
@@ -3560,11 +3572,11 @@ int dflash_draft_tree_v5(
 
     if (!df->d_v5_tree_out && cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput)) != cudaSuccess) {
         df->last_conf_valid = false;
-        return 0;
+        return -10;
     }
     if (!df->h_v5_tree_out && cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput)) != cudaSuccess) {
         df->last_conf_valid = false;
-        return 0;
+        return -11;
     }
 
     // Build best-first DDTree immediately in the same stream using (v5_topk_ids, v5_topk_vals, v5_h_proj)
@@ -3573,15 +3585,26 @@ int dflash_draft_tree_v5(
         df->v5_topk_ids, df->v5_topk_vals,
         df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
         df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp());
+    cudaError_t build_err = cudaGetLastError();
+    if (build_err != cudaSuccess) {
+        df->last_conf_valid = false;
+        return -100 - static_cast<int>(build_err);
+    }
 
     cudaError_t cpy_err = cudaMemcpyAsync(df->h_v5_tree_out, df->d_v5_tree_out, sizeof(D5TreeDraftOutput), cudaMemcpyDeviceToHost, stream);
     cudaError_t sync_err = (cpy_err == cudaSuccess) ? cudaStreamSynchronize(stream) : cpy_err;
     if (sync_err != cudaSuccess) {
         fprintf(stderr, "[DFLASH2-V5] ERROR: tree draft sync/copy failed: %s\n", cudaGetErrorString(sync_err));
         df->last_conf_valid = false;
-        return 0;
+        return -100 - static_cast<int>(sync_err);
     }
     memcpy(out_host, df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
+    if (out_host->node_count < 1 || out_host->node_count > cap ||
+        out_host->tokens[0] != anchor_tok ||
+        out_host->parent[0] != -1 || out_host->depth[0] != 0 || out_host->anc_mask[0] != 1) {
+        df->last_conf_valid = false;
+        return -4;
+    }
     return out_host->node_count;
 }
 

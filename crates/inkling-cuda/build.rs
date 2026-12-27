@@ -40,6 +40,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_l2.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_pico12_kv12.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_scalepal4.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_exppal3.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_prefill.cuh").display());
     for f in &cu_files {
         println!("cargo:rerun-if-changed={}", kernels_dir.join(f).display());

@@ -186,8 +186,11 @@ impl Inkling2Config {
     /// Number of layers in `DFlash2DraftModel`.
     pub const DFLASH2_NUM_LAYERS: usize = 5;
 
-    /// Drafter sliding window size (tokens per sequence).
+    /// Drafter sliding window size (logical tokens per sequence).
     pub const DFLASH2_SLIDING_WINDOW_SIZE: usize = 2048;
+
+    /// Drafter physical SWA ring capacity (`2 * DFLASH2_SLIDING_WINDOW_SIZE`, alias-free prefix restore).
+    pub const DFLASH2_V5_SWA_PHYSICAL_RING_SLOTS: usize = 4096;
 
     /// Global drafter KV pool cap (legacy 3-layer DFlash2, tokens).
     pub const DFLASH2_GLOBAL_KV_CAP_TOKENS: usize = 32_768;

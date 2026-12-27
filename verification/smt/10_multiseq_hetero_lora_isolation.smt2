@@ -56,10 +56,10 @@
 ;    GB10 conservative ceiling = 109 GiB = 117037858816 B
 ;    Fixed: base 18889400000 + V5 drafter 990904320 + V5 global cap 2155872256 + workspace 4294967296 + 16 LoRAs 1467482112
 ;           + 1M KV12S 28135358464 = 55934086448 B
-;    Per-seq: SWA-2048 BF16 (335544320) + SConv4 FP32 (3833856) + V5 local KV (25165824) = 364544000 B
+;    Per-seq: SWA-2048 BF16 (335544320) + SConv4 FP32 (3833856) + V5 local SWA-4096 KV (50331648) = 389709824 B
 (define-fun gb10_ceiling () Int 117037858816)
 (define-fun fixed_1m_kv12s () Int 55934086448)
-(define-fun per_seq_bytes () Int 364544000)
+(define-fun per_seq_bytes () Int 389709824)
 (define-fun total_bytes () Int (+ fixed_1m_kv12s (* max_seqs per_seq_bytes)))
 
 ; NEGATION: try to find ANY violation of the 5 multi-seq heterogeneous LoRA invariants

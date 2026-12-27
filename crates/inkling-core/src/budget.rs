@@ -193,17 +193,17 @@ pub fn bytes_per_global_kv_token(cfg: &Inkling2Config, dtype: KvDtype) -> Option
     }
 }
 
-/// Compute exact `DFlash2DraftModel` (V5) sliding-window KV bytes per concurrent sequence:
-/// `3 local SWA layers * 2048 window * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
-/// = `25,165,824 B` (`24 MiB/seq` in BF16/Kv12S) or `12,582,912 B` (`12 MiB/seq` in FP8).
+/// Compute exact `DFlash2DraftModel` (V5) sliding-window physical ring bytes per concurrent sequence:
+/// `3 local SWA layers * 4096 ring slots * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
+/// = `50,331,648 B` (`48 MiB/seq` in BF16/Kv12S) or `25,165,824 B` (`24 MiB/seq` in FP8).
 pub fn drafter_kv_bytes_per_seq(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
     let layers = Inkling2Config::DFLASH2_V5_LOCAL_LAYERS as u64;
-    let win = Inkling2Config::DFLASH2_SLIDING_WINDOW_SIZE as u64;
+    let ring = Inkling2Config::DFLASH2_V5_SWA_PHYSICAL_RING_SLOTS as u64;
     let per_tok = 2u64
         .checked_mul(cfg.num_kv_heads as u64)?
         .checked_mul(cfg.head_dim as u64)?
         .checked_mul(dtype.bytes_per_elem())?;
-    layers.checked_mul(win)?.checked_mul(per_tok)
+    layers.checked_mul(ring)?.checked_mul(per_tok)
 }
 
 /// Compute exact bounded global drafter KV pool cap for 5-layer `DFlash2DraftModel` (V5):
@@ -468,11 +468,11 @@ mod tests {
         // Saves nearly 6 GiB at 1M context while keeping 100% bit-exact BF16 math!
         assert!(plan_bf16.global_kv_bytes - plan_kv12s.global_kv_bytes > 5 * 1024 * 1024 * 1024);
 
-        // Drafter footprint (945 MiB BF16) + V5 drafter KV (32 * 24 MiB local + 2056 MiB global = 2824 MiB) accounted for
+        // Drafter footprint (945 MiB BF16) + V5 drafter KV (32 * 48 MiB local SWA-4096 ring + 2056 MiB global = 3592 MiB) accounted for
         assert_eq!(plan_kv12s.drafter_bytes, Inkling2Config::DFLASH2_BF16_WEIGHT_BYTES);
         assert_eq!(
             plan_kv12s.drafter_kv_bytes,
-            32 * (24 * 1024 * 1024) + 2056 * 1024 * 1024
+            32 * (48 * 1024 * 1024) + 2056 * 1024 * 1024
         );
         assert_eq!(
             plan_kv12s.total_allocated_bytes + plan_kv12s.unallocated_margin_bytes,

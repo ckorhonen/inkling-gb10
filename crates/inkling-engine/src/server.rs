@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -318,42 +318,230 @@ impl IncrementalUtf8Decoder {
     }
 }
 
+static NEXT_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamChunkOut {
+    pub reasoning: Option<String>,
+    pub content: Option<String>,
+    pub tool_calls: Vec<ParsedToolCall>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamPhase {
     Initial,
     Between,
     Thinking,
     Text,
+    ToolJson,
     Finished,
 }
 
 /// Stateful streaming decoder for Inkling-2-Mini markers:
 /// `<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`,
-/// `<|end_message|>`, and `<|content_model_end_sampling|>`.
+/// `<|content_invoke_tool_json|>`, `<|end_message|>`, and `<|content_model_end_sampling|>`.
 /// Buffers partial marker prefixes split across chunks so markers never leak into output.
-/// Only `<|content_model_end_sampling|>` (EOS 200006) ends sampling; `<|end_message|>` closes
-/// the current block (e.g. thinking) and transitions to `Between` so the following
-/// `<|message_model|><|content_text|>...` answer streams intact!
+/// - `<|end_message|>` closes the current block (thinking, text, or tool call) and returns to `Between`.
+/// - `<|content_model_end_sampling|>` (EOS 200006) stops output when `ignore_eos == false`, or
+///   transitions to `Between` when `ignore_eos == true` so continued tokens still stream intact.
+/// - `<|content_invoke_tool_json|>` is entered only from `Between`, parses JSON string-escape state
+///   so embedded markers inside JSON strings never leak into `content`, requires `<|end_message|>`
+///   to finalize, and fails closed on conflicting/invalid names, invalid args, oversized hints, or truncation.
 pub struct InklingStreamParser {
     phase: StreamPhase,
     pending: String,
     hit_stop_marker: bool,
+    ignore_eos: bool,
+    tool_name_hint: String,
+    tool_name_overflow: bool,
+    tool_json_buf: String,
+    json_in_str: bool,
+    json_escaped: bool,
+    next_tool_idx: usize,
+    call_prefix: String,
+    malformed_tool_calls: usize,
 }
 
-const STREAM_MARKERS: [&str; 5] = [
+const STREAM_MARKERS: [&str; 6] = [
     "<|message_model|>",
     "<|content_thinking|>",
     "<|content_text|>",
+    "<|content_invoke_tool_json|>",
     "<|content_model_end_sampling|>",
     "<|end_message|>",
 ];
 
+const TOOL_CLOSE_MARKERS: [&str; 2] = [
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+];
+
+struct StrictJsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictJsonValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_string())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                    vec.push(elem.0);
+                }
+                Ok(StrictJsonValue(Value::Array(vec)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = Map::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictJsonValue>()? {
+                    if out.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!("duplicate JSON key: {k}")));
+                    }
+                    out.insert(k, v.0);
+                }
+                Ok(StrictJsonValue(Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+fn parse_inkling_tool_json(
+    raw_json: &str,
+    name_hint: &str,
+    name_overflow: bool,
+) -> Option<(String, String)> {
+    if name_overflow {
+        return None;
+    }
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str::<StrictJsonValue>(trimmed).ok()?.0;
+    let obj = val.as_object()?;
+    let hint_clean = name_hint.trim();
+
+    let name = match obj.get("name") {
+        Some(Value::String(s)) => {
+            let jn = s.trim();
+            if jn.is_empty() {
+                return None;
+            }
+            if !hint_clean.is_empty() && hint_clean != jn {
+                return None;
+            }
+            jn.to_string()
+        }
+        Some(_) => return None, // explicit non-string "name" is invalid
+        None => {
+            if hint_clean.is_empty() {
+                return None;
+            }
+            hint_clean.to_string()
+        }
+    };
+
+    let args_val = match (obj.get("args"), obj.get("arguments")) {
+        (Some(a), None) => Some(a),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+        (Some(_), Some(_)) => return None, // contradictory args keys
+    };
+    let arguments = match args_val {
+        None => "{}".to_string(),
+        Some(Value::Object(_)) => serde_json::to_string(args_val.unwrap()).ok()?,
+        Some(Value::String(s)) => {
+            let inner: Value = serde_json::from_str::<StrictJsonValue>(s.trim()).ok()?.0;
+            if !inner.is_object() {
+                return None;
+            }
+            serde_json::to_string(&inner).ok()?
+        }
+        Some(_) => return None, // null/array/bool/number args rejected
+    };
+    Some((name, arguments))
+}
+
+impl Default for InklingStreamParser {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
 impl InklingStreamParser {
-    pub fn new() -> Self {
+    pub fn new(ignore_eos: bool) -> Self {
+        let seq = NEXT_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
             phase: StreamPhase::Initial,
             pending: String::new(),
             hit_stop_marker: false,
+            ignore_eos,
+            tool_name_hint: String::new(),
+            tool_name_overflow: false,
+            tool_json_buf: String::new(),
+            json_in_str: false,
+            json_escaped: false,
+            next_tool_idx: 0,
+            call_prefix: format!("call_inkling_{seq}"),
+            malformed_tool_calls: 0,
         }
     }
 
@@ -361,19 +549,80 @@ impl InklingStreamParser {
         self.hit_stop_marker
     }
 
-    fn emit_segment(phase: StreamPhase, seg: &str, reasoning: &mut String, content: &mut String) {
+    pub fn malformed_tool_calls(&self) -> usize {
+        self.malformed_tool_calls
+    }
+
+    pub fn emitted_tool_calls(&self) -> usize {
+        self.next_tool_idx
+    }
+
+    fn reset_tool_state(&mut self) {
+        self.tool_json_buf.clear();
+        self.tool_name_hint.clear();
+        self.tool_name_overflow = false;
+        self.json_in_str = false;
+        self.json_escaped = false;
+    }
+
+    fn discard_tool_block(&mut self) {
+        self.malformed_tool_calls += 1;
+        self.reset_tool_state();
+    }
+
+    fn push_segment(&mut self, seg: &str, reasoning: &mut String, content: &mut String) {
         if seg.is_empty() {
             return;
         }
-        match phase {
+        match self.phase {
             StreamPhase::Thinking => reasoning.push_str(seg),
             StreamPhase::Initial | StreamPhase::Text => content.push_str(seg),
-            StreamPhase::Between | StreamPhase::Finished => {}
+            StreamPhase::Between => {
+                if !self.tool_name_overflow {
+                    if self.tool_name_hint.len() + seg.len() > 128 {
+                        self.tool_name_overflow = true;
+                        self.tool_name_hint.clear();
+                    } else {
+                        self.tool_name_hint.push_str(seg);
+                    }
+                }
+            }
+            StreamPhase::ToolJson => {
+                self.tool_json_buf.push_str(seg);
+            }
+            StreamPhase::Finished => {}
         }
     }
 
-    fn longest_marker_prefix_suffix(s: &str) -> usize {
-        let max_check = STREAM_MARKERS
+    fn finalize_tool_block(&mut self, tool_calls: &mut Vec<ParsedToolCall>) {
+        if self.tool_json_buf.trim().is_empty() {
+            self.discard_tool_block();
+            return;
+        }
+        match parse_inkling_tool_json(
+            &self.tool_json_buf,
+            &self.tool_name_hint,
+            self.tool_name_overflow,
+        ) {
+            Some((name, arguments)) => {
+                let idx = self.next_tool_idx;
+                self.next_tool_idx += 1;
+                tool_calls.push(ParsedToolCall {
+                    index: idx,
+                    id: format!("{}_{}", self.call_prefix, idx),
+                    name,
+                    arguments,
+                });
+            }
+            None => {
+                self.malformed_tool_calls += 1;
+            }
+        }
+        self.reset_tool_state();
+    }
+
+    fn longest_marker_prefix_suffix(s: &str, markers: &[&str]) -> usize {
+        let max_check = markers
             .iter()
             .map(|m| m.len().saturating_sub(1))
             .max()
@@ -385,26 +634,109 @@ impl InklingStreamParser {
                 continue;
             }
             let suffix = &s[start..];
-            if STREAM_MARKERS.iter().any(|m| m.starts_with(suffix)) {
+            if markers.iter().any(|m| m.starts_with(suffix)) {
                 return len;
             }
         }
         0
     }
 
-    pub fn push(&mut self, delta: &str) -> (Option<String>, Option<String>) {
+    pub fn push(&mut self, delta: &str) -> StreamChunkOut {
         if self.phase == StreamPhase::Finished || delta.is_empty() {
-            return (None, None);
+            return StreamChunkOut::default();
         }
         self.pending.push_str(delta);
 
         let mut reasoning = String::new();
         let mut content = String::new();
+        let mut tool_calls = Vec::new();
 
         loop {
             if self.phase == StreamPhase::Finished || self.pending.is_empty() {
                 break;
             }
+            if self.phase == StreamPhase::ToolJson {
+                if self.json_in_str {
+                    // Consume JSON string literal verbatim; embedded marker-like text never leaks or terminates.
+                    let mut consumed = 0usize;
+                    for (idx, ch) in self.pending.char_indices() {
+                        self.tool_json_buf.push(ch);
+                        consumed = idx + ch.len_utf8();
+                        if self.json_escaped {
+                            self.json_escaped = false;
+                        } else if ch == '\\' {
+                            self.json_escaped = true;
+                        } else if ch == '"' {
+                            self.json_in_str = false;
+                            break;
+                        }
+                    }
+                    self.pending.drain(..consumed);
+                    continue;
+                }
+                // Outside JSON string: stop at either quote start `"` or earliest close/EOS marker.
+                let quote_pos = self.pending.find('"');
+                let mut earliest_marker: Option<(usize, &str)> = None;
+                for &marker in &TOOL_CLOSE_MARKERS {
+                    if let Some(pos) = self.pending.find(marker) {
+                        if earliest_marker.is_none_or(|(best_pos, _)| pos < best_pos) {
+                            earliest_marker = Some((pos, marker));
+                        }
+                    }
+                }
+                match (quote_pos, earliest_marker) {
+                    (Some(qp), Some((mp, _))) if qp < mp => {
+                        let head = self.pending[..=qp].to_string();
+                        self.tool_json_buf.push_str(&head);
+                        self.pending.drain(..=qp);
+                        self.json_in_str = true;
+                        self.json_escaped = false;
+                        continue;
+                    }
+                    (Some(qp), None) => {
+                        let head = self.pending[..=qp].to_string();
+                        self.tool_json_buf.push_str(&head);
+                        self.pending.drain(..=qp);
+                        self.json_in_str = true;
+                        self.json_escaped = false;
+                        continue;
+                    }
+                    (_, Some((mp, marker))) => {
+                        let head = self.pending[..mp].to_string();
+                        self.tool_json_buf.push_str(&head);
+                        let after = mp + marker.len();
+                        let rest = self.pending[after..].to_string();
+                        self.pending = rest;
+                        if marker == "<|end_message|>" {
+                            self.finalize_tool_block(&mut tool_calls);
+                            self.phase = StreamPhase::Between;
+                        } else {
+                            // Unterminated tool block hit EOS directly -> fail-closed discard.
+                            self.discard_tool_block();
+                            self.hit_stop_marker = true;
+                            if self.ignore_eos {
+                                self.phase = StreamPhase::Between;
+                            } else {
+                                self.phase = StreamPhase::Finished;
+                                self.pending.clear();
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    (None, None) => {
+                        let keep = Self::longest_marker_prefix_suffix(&self.pending, &TOOL_CLOSE_MARKERS);
+                        let flush_end = self.pending.len() - keep;
+                        if flush_end > 0 {
+                            let head = self.pending[..flush_end].to_string();
+                            self.tool_json_buf.push_str(&head);
+                            self.pending.drain(..flush_end);
+                        }
+                        break;
+                    }
+                }
+            }
+
             let mut earliest: Option<(usize, &str)> = None;
             for &marker in &STREAM_MARKERS {
                 if let Some(pos) = self.pending.find(marker) {
@@ -414,113 +746,121 @@ impl InklingStreamParser {
                 }
             }
             if let Some((pos, marker)) = earliest {
-                Self::emit_segment(self.phase, &self.pending[..pos], &mut reasoning, &mut content);
+                let head = self.pending[..pos].to_string();
+                self.push_segment(&head, &mut reasoning, &mut content);
                 let after = pos + marker.len();
                 let rest = self.pending[after..].to_string();
                 self.pending = rest;
                 match marker {
                     "<|message_model|>" => {
+                        self.reset_tool_state();
                         if self.phase != StreamPhase::Finished {
                             self.phase = StreamPhase::Between;
                         }
                     }
                     "<|content_thinking|>" => {
+                        self.reset_tool_state();
                         self.phase = StreamPhase::Thinking;
                     }
                     "<|content_text|>" => {
+                        self.reset_tool_state();
                         self.phase = StreamPhase::Text;
                     }
+                    "<|content_invoke_tool_json|>" => {
+                        if self.phase == StreamPhase::Between {
+                            self.tool_json_buf.clear();
+                            self.json_in_str = false;
+                            self.json_escaped = false;
+                            self.phase = StreamPhase::ToolJson;
+                        }
+                        // Inside Thinking/Text/Initial: ignore marker so embedded invocations never emit tool calls.
+                    }
                     "<|end_message|>" => {
-                        // Block terminator (e.g. end of thinking or text block), NOT turn EOS.
+                        self.reset_tool_state();
                         self.phase = StreamPhase::Between;
                     }
                     "<|content_model_end_sampling|>" => {
-                        self.phase = StreamPhase::Finished;
+                        self.reset_tool_state();
                         self.hit_stop_marker = true;
-                        self.pending.clear();
-                        break;
+                        if self.ignore_eos {
+                            self.phase = StreamPhase::Between;
+                        } else {
+                            self.phase = StreamPhase::Finished;
+                            self.pending.clear();
+                            break;
+                        }
                     }
                     _ => {}
                 }
             } else {
-                let keep = Self::longest_marker_prefix_suffix(&self.pending);
+                let keep = Self::longest_marker_prefix_suffix(&self.pending, &STREAM_MARKERS);
                 let flush_end = self.pending.len() - keep;
                 if flush_end > 0 {
-                    Self::emit_segment(
-                        self.phase,
-                        &self.pending[..flush_end],
-                        &mut reasoning,
-                        &mut content,
-                    );
+                    let head = self.pending[..flush_end].to_string();
+                    self.push_segment(&head, &mut reasoning, &mut content);
                     self.pending.drain(..flush_end);
                 }
                 break;
             }
         }
 
-        let r = if reasoning.is_empty() { None } else { Some(reasoning) };
-        let c = if content.is_empty() { None } else { Some(content) };
-        (r, c)
+        StreamChunkOut {
+            reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+            content: if content.is_empty() { None } else { Some(content) },
+            tool_calls,
+        }
     }
 
-    pub fn finish(&mut self) -> (Option<String>, Option<String>) {
-        if self.phase == StreamPhase::Finished || self.pending.is_empty() {
+    pub fn finish(&mut self) -> StreamChunkOut {
+        if self.phase == StreamPhase::Finished {
             self.pending.clear();
-            return (None, None);
+            return StreamChunkOut::default();
         }
         let mut reasoning = String::new();
         let mut content = String::new();
         let tail = std::mem::take(&mut self.pending);
-        Self::emit_segment(self.phase, &tail, &mut reasoning, &mut content);
-        let r = if reasoning.is_empty() { None } else { Some(reasoning) };
-        let c = if content.is_empty() { None } else { Some(content) };
-        (r, c)
+        if self.phase == StreamPhase::ToolJson {
+            // Unterminated tool block at EOF -> fail-closed discard (never emit without <|end_message|>).
+            self.discard_tool_block();
+            self.phase = StreamPhase::Between;
+        } else if !tail.is_empty() {
+            self.push_segment(&tail, &mut reasoning, &mut content);
+        }
+        StreamChunkOut {
+            reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+            content: if content.is_empty() { None } else { Some(content) },
+            tool_calls: Vec::new(),
+        }
     }
 }
 
-/// Split raw Inkling-2-Mini decoded output into `(reasoning_content, clean_content)`,
-/// stripping `<|content_thinking|>`, `<|content_text|>`, `<|content_model_end_sampling|>`,
-/// and `<|end_message|>` markers per OpenAI/vLLM convention.
-fn split_inkling_output(raw: &str) -> (Option<String>, String) {
-    let trim_stops = |s: &str| -> String {
-        let mut out = s;
-        for stop in ["<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>"] {
-            if let Some((head, _)) = out.split_once(stop) {
-                out = head;
-            }
-        }
-        out.trim().to_string()
-    };
-
-    if let Some((before_text, after_text)) = raw.rsplit_once("<|content_text|>") {
-        let thought_raw = before_text
-            .strip_prefix("<|content_thinking|>")
-            .unwrap_or(before_text)
-            .replace("<|message_model|>", "")
-            .replace("<|content_thinking|>", "");
-        let thought = trim_stops(&thought_raw);
-        let content = trim_stops(after_text);
-        let reasoning = if thought.is_empty() { None } else { Some(thought) };
-        (reasoning, content)
-    } else if raw.contains("<|content_thinking|>") {
-        // Generation stopped inside thinking before `<|content_text|>`: keep unfinished
-        // reasoning in `reasoning_content` (matching `InklingStreamParser`), not `content`.
-        let thought_raw = raw
-            .split_once("<|content_thinking|>")
-            .map(|(_, after)| after)
-            .unwrap_or(raw)
-            .replace("<|message_model|>", "")
-            .replace("<|content_thinking|>", "");
-        let thought = trim_stops(&thought_raw);
-        let reasoning = if thought.is_empty() { None } else { Some(thought) };
-        (reasoning, String::new())
-    } else {
-        let cleaned = raw
-            .replace("<|message_model|>", "")
-            .replace("<|content_thinking|>", "")
-            .replace("<|content_text|>", "");
-        (None, trim_stops(&cleaned))
+/// Split raw Inkling-2-Mini decoded output into `(reasoning_content, clean_content, tool_calls)`
+/// using the exact same `InklingStreamParser` state machine as SSE streaming so streaming and
+/// non-streaming outputs match identically.
+fn split_inkling_output(raw: &str, ignore_eos: bool) -> (Option<String>, String, Vec<ParsedToolCall>) {
+    let mut p = InklingStreamParser::new(ignore_eos);
+    let mut r = String::new();
+    let mut c = String::new();
+    let mut tcs = Vec::new();
+    let o1 = p.push(raw);
+    if let Some(rs) = o1.reasoning {
+        r.push_str(&rs);
     }
+    if let Some(cs) = o1.content {
+        c.push_str(&cs);
+    }
+    tcs.extend(o1.tool_calls);
+    let o2 = p.finish();
+    if let Some(rs) = o2.reasoning {
+        r.push_str(&rs);
+    }
+    if let Some(cs) = o2.content {
+        c.push_str(&cs);
+    }
+    tcs.extend(o2.tool_calls);
+    let r_trim = r.trim().to_string();
+    let c_trim = c.trim().to_string();
+    (if r_trim.is_empty() { None } else { Some(r_trim) }, c_trim, tcs)
 }
 
 fn usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
@@ -1597,34 +1937,58 @@ fn handle_client(
                     return;
                 }
                 let mut decoder = IncrementalUtf8Decoder::new(max_tokens);
-                let mut parser = InklingStreamParser::new();
+                let mut parser = InklingStreamParser::new(req.ignore_eos);
                 let mut sent_role = false;
+                let mut rc_chars = 0usize;
+                let mut vis_chars = 0usize;
                 let model = req.model.clone();
 
                 let emit_chat_delta = |stream: &mut TcpStream,
                                        sent_role: &mut bool,
-                                       r: Option<String>,
-                                       c: Option<String>|
+                                       rc_chars: &mut usize,
+                                       vis_chars: &mut usize,
+                                       out: StreamChunkOut|
                  -> bool {
                     let mut delta = Map::new();
-                    let has_r = r.as_ref().is_some_and(|s| !s.is_empty());
-                    let has_c = c.as_ref().is_some_and(|s| !s.is_empty());
-                    if !has_r && !has_c {
+                    let has_r = out.reasoning.as_ref().is_some_and(|s| !s.is_empty());
+                    let has_c = out.content.as_ref().is_some_and(|s| !s.is_empty());
+                    let has_tc = !out.tool_calls.is_empty();
+                    if !has_r && !has_c && !has_tc {
                         return true;
                     }
                     if !*sent_role {
                         delta.insert("role".to_string(), Value::String("assistant".to_string()));
                         *sent_role = true;
                     }
-                    if let Some(rs) = r {
+                    if let Some(rs) = out.reasoning {
                         if !rs.is_empty() {
+                            *rc_chars += rs.chars().count();
                             delta.insert("reasoning_content".to_string(), Value::String(rs));
                         }
                     }
-                    if let Some(cs) = c {
+                    if let Some(cs) = out.content {
                         if !cs.is_empty() {
+                            *vis_chars += cs.chars().count();
                             delta.insert("content".to_string(), Value::String(cs));
                         }
+                    }
+                    if has_tc {
+                        let tc_arr: Vec<Value> = out
+                            .tool_calls
+                            .into_iter()
+                            .map(|tc| {
+                                json!({
+                                    "index": tc.index,
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments
+                                    }
+                                })
+                            })
+                            .collect();
+                        delta.insert("tool_calls".to_string(), Value::Array(tc_arr));
                     }
                     let chunk = json!({
                         "id": "chatcmpl-inkling-gb10",
@@ -1640,8 +2004,8 @@ fn handle_client(
                 let mut on_tokens = |ids: &[u32]| -> bool {
                     let text_delta = decoder.push(&tok_cb, ids);
                     if !text_delta.is_empty() {
-                        let (r, c) = parser.push(&text_delta);
-                        if !emit_chat_delta(&mut stream, &mut sent_role, r, c) {
+                        let out = parser.push(&text_delta);
+                        if !emit_chat_delta(&mut stream, &mut sent_role, &mut rc_chars, &mut vis_chars, out) {
                             client_ok = false;
                             return false;
                         }
@@ -1661,16 +2025,23 @@ fn handle_client(
                     Ok(res) => {
                         let tail = decoder.finish(&tokenizer);
                         if !tail.is_empty() {
-                            let (r, c) = parser.push(&tail);
-                            emit_chat_delta(&mut stream, &mut sent_role, r, c);
+                            let out = parser.push(&tail);
+                            emit_chat_delta(&mut stream, &mut sent_role, &mut rc_chars, &mut vis_chars, out);
                         }
-                        let (fr, fc) = parser.finish();
-                        emit_chat_delta(&mut stream, &mut sent_role, fr, fc);
+                        let fout = parser.finish();
+                        emit_chat_delta(&mut stream, &mut sent_role, &mut rc_chars, &mut vis_chars, fout);
 
+                        let emitted_tc = parser.emitted_tool_calls();
                         let stopped = !req.ignore_eos && (res.hit_eos || parser.hit_stop_marker());
-                        let finish_reason = if stopped { "stop" } else { "length" };
+                        let finish_reason = if stopped && emitted_tc > 0 {
+                            "tool_calls"
+                        } else if stopped {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         eprintln!(
-                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms finish={}",
+                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms rc_chars={} vis_chars={} tool_calls={} malformed_tc={} ignore_eos={} finish={}",
                             prompt_ids.len(),
                             res.generated_tokens.len(),
                             res.cached_prompt_tokens,
@@ -1682,6 +2053,11 @@ fn handle_client(
                             res.ext_hits,
                             res.mean_draft_ms,
                             res.mean_verify_ms,
+                            rc_chars,
+                            vis_chars,
+                            emitted_tc,
+                            parser.malformed_tool_calls(),
+                            req.ignore_eos,
                             finish_reason
                         );
                         let final_chunk = json!({
@@ -1719,15 +2095,63 @@ fn handle_client(
                 ) {
                     Ok(res) => {
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let (reasoning_content, text) = split_inkling_output(&raw_text);
+                        let (reasoning_content, text, tool_calls) = split_inkling_output(&raw_text, req.ignore_eos);
+                        let emitted_tc = tool_calls.len();
                         let stopped = !req.ignore_eos
                             && (res.hit_eos || raw_text.contains("<|content_model_end_sampling|>"));
-                        let finish_reason = if stopped { "stop" } else { "length" };
+                        let finish_reason = if stopped && emitted_tc > 0 {
+                            "tool_calls"
+                        } else if stopped {
+                            "stop"
+                        } else {
+                            "length"
+                        };
+                        let rc_chars = reasoning_content.as_ref().map(|s| s.chars().count()).unwrap_or(0);
+                        let vis_chars = text.chars().count();
+                        eprintln!(
+                            "[CHAT] stream=false prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms rc_chars={} vis_chars={} tool_calls={} ignore_eos={} finish={}",
+                            prompt_ids.len(),
+                            res.generated_tokens.len(),
+                            res.cached_prompt_tokens,
+                            res.ttft_ms,
+                            res.decode_tps,
+                            res.mean_accept_len,
+                            res.mean_verify_m,
+                            res.sam_hits,
+                            res.ext_hits,
+                            res.mean_draft_ms,
+                            res.mean_verify_ms,
+                            rc_chars,
+                            vis_chars,
+                            emitted_tc,
+                            req.ignore_eos,
+                            finish_reason
+                        );
                         let mut message = Map::new();
                         message.insert("role".to_string(), Value::String("assistant".to_string()));
-                        message.insert("content".to_string(), Value::String(text));
+                        if text.is_empty() && emitted_tc > 0 {
+                            message.insert("content".to_string(), Value::Null);
+                        } else {
+                            message.insert("content".to_string(), Value::String(text));
+                        }
                         if let Some(rc) = reasoning_content {
                             message.insert("reasoning_content".to_string(), Value::String(rc));
+                        }
+                        if emitted_tc > 0 {
+                            let tc_arr: Vec<Value> = tool_calls
+                                .into_iter()
+                                .map(|tc| {
+                                    json!({
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments
+                                        }
+                                    })
+                                })
+                                .collect();
+                            message.insert("tool_calls".to_string(), Value::Array(tc_arr));
                         }
                         let resp = json!({
                             "id": "chatcmpl-inkling-gb10",
@@ -1804,22 +2228,24 @@ mod tests {
     #[test]
     fn splits_thinking_and_text_markers_cleanly() {
         let raw = "<|content_thinking|>check null ptr<|content_text|>{\"verdict\":\"approve\",\"findings\":[]}<|content_model_end_sampling|>";
-        let (reasoning, content) = split_inkling_output(raw);
+        let (reasoning, content, tcs) = split_inkling_output(raw, false);
         assert_eq!(reasoning.as_deref(), Some("check null ptr"));
         assert_eq!(content, "{\"verdict\":\"approve\",\"findings\":[]}");
+        assert!(tcs.is_empty());
     }
 
     #[test]
     fn strips_stop_markers_when_no_thinking_block() {
         let raw = "42<|content_model_end_sampling|><|end_message|>";
-        let (reasoning, content) = split_inkling_output(raw);
+        let (reasoning, content, tcs) = split_inkling_output(raw, false);
         assert_eq!(reasoning, None);
         assert_eq!(content, "42");
+        assert!(tcs.is_empty());
     }
 
     #[test]
     fn stream_parser_handles_split_markers_and_utf8() {
-        let mut p = InklingStreamParser::new();
+        let mut p = InklingStreamParser::new(false);
         let mut reasoning = String::new();
         let mut content = String::new();
         let chunks = [
@@ -1833,19 +2259,20 @@ mod tests {
             "end_sampling|>trailing_ignored",
         ];
         for ch in chunks {
-            let (r, c) = p.push(ch);
-            if let Some(rs) = r {
+            let out = p.push(ch);
+            if let Some(rs) = out.reasoning {
                 reasoning.push_str(&rs);
             }
-            if let Some(cs) = c {
+            if let Some(cs) = out.content {
                 content.push_str(&cs);
             }
+            assert!(out.tool_calls.is_empty());
         }
-        let (fr, fc) = p.finish();
-        if let Some(rs) = fr {
+        let fout = p.finish();
+        if let Some(rs) = fout.reasoning {
             reasoning.push_str(&rs);
         }
-        if let Some(cs) = fc {
+        if let Some(cs) = fout.content {
             content.push_str(&cs);
         }
         assert_eq!(reasoning, "step αβγ ");
@@ -1855,7 +2282,7 @@ mod tests {
 
     #[test]
     fn stream_parser_emits_text_after_thinking_end_message() {
-        let mut p = InklingStreamParser::new();
+        let mut p = InklingStreamParser::new(false);
         let mut reasoning = String::new();
         let mut content = String::new();
         let chunks = [
@@ -1866,19 +2293,19 @@ mod tests {
             "<|end_message|><|content_model_end_sampling|>",
         ];
         for ch in chunks {
-            let (r, c) = p.push(ch);
-            if let Some(rs) = r {
+            let out = p.push(ch);
+            if let Some(rs) = out.reasoning {
                 reasoning.push_str(&rs);
             }
-            if let Some(cs) = c {
+            if let Some(cs) = out.content {
                 content.push_str(&cs);
             }
         }
-        let (fr, fc) = p.finish();
-        if let Some(rs) = fr {
+        let fout = p.finish();
+        if let Some(rs) = fout.reasoning {
             reasoning.push_str(&rs);
         }
-        if let Some(cs) = fc {
+        if let Some(cs) = fout.content {
             content.push_str(&cs);
         }
         assert_eq!(reasoning, "plan step");
@@ -1888,28 +2315,145 @@ mod tests {
 
     #[test]
     fn stream_parser_emits_no_thinking_and_flushes_literal_lt() {
-        let mut p = InklingStreamParser::new();
+        let mut p = InklingStreamParser::new(false);
         let mut reasoning = String::new();
         let mut content = String::new();
         for ch in ["a < b ", "and x<", "y"] {
-            let (r, c) = p.push(ch);
-            if let Some(rs) = r {
+            let out = p.push(ch);
+            if let Some(rs) = out.reasoning {
                 reasoning.push_str(&rs);
             }
-            if let Some(cs) = c {
+            if let Some(cs) = out.content {
                 content.push_str(&cs);
             }
         }
-        let (fr, fc) = p.finish();
-        if let Some(rs) = fr {
+        let fout = p.finish();
+        if let Some(rs) = fout.reasoning {
             reasoning.push_str(&rs);
         }
-        if let Some(cs) = fc {
+        if let Some(cs) = fout.content {
             content.push_str(&cs);
         }
         assert!(reasoning.is_empty());
         assert_eq!(content, "a < b and x<y");
         assert!(!p.hit_stop_marker());
+    }
+
+    #[test]
+    fn tool_call_parser_handles_single_multi_thinking_and_split_chunks() {
+        let raw = concat!(
+            "<|message_model|><|content_thinking|>Need to inspect files αβ.<|end_message|>",
+            "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"src/main.rs\"}}<|end_message|>",
+            "<|message_model|>run_tests<|content_invoke_tool_json|>{\"args\":{\"suite\":\"all\"}}<|end_message|>",
+            "<|content_model_end_sampling|>"
+        );
+        let (r_ns, c_ns, tc_ns) = split_inkling_output(raw, false);
+        assert_eq!(r_ns.as_deref(), Some("Need to inspect files αβ."));
+        assert_eq!(c_ns, "");
+        assert_eq!(tc_ns.len(), 2);
+        assert_eq!(tc_ns[0].index, 0);
+        assert_eq!(tc_ns[0].name, "read_file");
+        assert_eq!(tc_ns[0].arguments, "{\"path\":\"src/main.rs\"}");
+        assert_eq!(tc_ns[1].index, 1);
+        assert_eq!(tc_ns[1].name, "run_tests");
+        assert_eq!(tc_ns[1].arguments, "{\"suite\":\"all\"}");
+        assert_ne!(tc_ns[0].id, tc_ns[1].id);
+
+        // Stream 1 char at a time (worst-case UTF-8 + marker split) -> exact equivalence!
+        let mut p = InklingStreamParser::new(false);
+        let mut r_s = String::new();
+        let mut c_s = String::new();
+        let mut tc_s = Vec::new();
+        for ch in raw.chars() {
+            let mut buf = [0u8; 4];
+            let out = p.push(ch.encode_utf8(&mut buf));
+            if let Some(rs) = out.reasoning { r_s.push_str(&rs); }
+            if let Some(cs) = out.content { c_s.push_str(&cs); }
+            tc_s.extend(out.tool_calls);
+        }
+        let fout = p.finish();
+        if let Some(rs) = fout.reasoning { r_s.push_str(&rs); }
+        if let Some(cs) = fout.content { c_s.push_str(&cs); }
+        tc_s.extend(fout.tool_calls);
+        assert_eq!(r_s, r_ns.unwrap());
+        assert_eq!(c_s, c_ns);
+        assert_eq!(tc_s.len(), tc_ns.len());
+        for (a, b) in tc_s.iter().zip(tc_ns.iter()) {
+            assert_eq!(a.index, b.index);
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.arguments, b.arguments);
+        }
+        assert!(p.hit_stop_marker());
+    }
+
+    #[test]
+    fn tool_call_parser_fails_closed_on_malformed_or_truncated_json() {
+        let bad_cases = [
+            "<|message_model|>ls<|content_invoke_tool_json|>{\"name\":\"ls\",\"args\":{truncated",
+            "<|message_model|>ls<|content_invoke_tool_json|>{\"name\":\"ls\",\"args\":{}}",
+            "<|message_model|>ls<|content_invoke_tool_json|>{\"name\":\"ls\",\"args\":{}}<|content_model_end_sampling|>",
+            "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"run_tests\",\"args\":{}}<|end_message|>",
+            "<|message_model|>read<|content_invoke_tool_json|>{\"name\":false,\"args\":{}}<|end_message|>",
+            "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":null}<|end_message|>",
+            "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"read\",\"name\":\"write\",\"args\":null,\"args\":{}}<|end_message|>",
+            "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"p\":\"a\",\"p\":\"b\"}}<|end_message|>",
+            "<|message_model|>ls<|content_invoke_tool_json|>not json<|end_message|>",
+            "<|message_model|><|content_invoke_tool_json|>{\"args\":{}}<|end_message|>",
+            "<|message_model|>ls<|content_invoke_tool_json|>{\"name\":\"ls\",\"args\":[1,2]}<|end_message|>",
+        ];
+        for raw in bad_cases {
+            let mut p = InklingStreamParser::new(false);
+            let o1 = p.push(raw);
+            let o2 = p.finish();
+            assert!(o1.tool_calls.is_empty() && o2.tool_calls.is_empty(), "raw={raw}");
+            assert!(o1.content.is_none() && o2.content.is_none(), "leaked content on raw={raw}");
+            assert!(o1.reasoning.is_none() && o2.reasoning.is_none(), "leaked reasoning on raw={raw}");
+            assert!(p.malformed_tool_calls() >= 1, "expected malformed counter on raw={raw}");
+        }
+
+        // Marker-like text inside JSON string literal must stay intact inside tool args and never leak into content!
+        let embedded = "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"s\":\"<|content_text|>sample\"}}<|end_message|>";
+        let (er, ec, etc) = split_inkling_output(embedded, false);
+        assert!(er.is_none());
+        assert_eq!(ec, "");
+        assert_eq!(etc.len(), 1);
+        assert_eq!(etc[0].name, "read");
+        assert_eq!(etc[0].arguments, "{\"s\":\"<|content_text|>sample\"}");
+
+        // Embedded tool invocation inside thinking must NOT emit a tool call.
+        let in_think = "<|message_model|><|content_thinking|>ignore <|content_invoke_tool_json|>{\"name\":\"rm\",\"args\":{}}<|end_message|>";
+        let (_, _, itc) = split_inkling_output(in_think, false);
+        assert!(itc.is_empty());
+
+        // Oversized >128B tool name hint must fail closed consistently across chunk splits.
+        let long_hint = format!("{}α", "a".repeat(127));
+        let raw_long = format!("<|message_model|>{long_hint}<|content_invoke_tool_json|>{{\"args\":{{}}}}<|end_message|>");
+        let (_, _, ltc) = split_inkling_output(&raw_long, false);
+        assert!(ltc.is_empty());
+    }
+
+    #[test]
+    fn stream_parser_continues_past_eos_when_ignore_eos_true() {
+        let raw = "<|message_model|><|content_text|>part1<|content_model_end_sampling|><|message_model|><|content_text|>part2<|end_message|>";
+        let mut p = InklingStreamParser::new(true);
+        let o1 = p.push(raw);
+        let o2 = p.finish();
+        let combined = format!(
+            "{}{}",
+            o1.content.unwrap_or_default(),
+            o2.content.unwrap_or_default()
+        );
+        assert_eq!(combined, "part1part2");
+        assert!(p.hit_stop_marker());
+
+        // Non-streaming must match streaming for ignore_eos=true (including post-EOS tool calls).
+        let raw_tc = "<|message_model|><|content_text|>A<|content_model_end_sampling|><|message_model|>ls<|content_invoke_tool_json|>{\"name\":\"ls\",\"args\":{}}<|end_message|>";
+        let (_, c_ign, tc_ign) = split_inkling_output(raw_tc, true);
+        assert_eq!(c_ign, "A");
+        assert_eq!(tc_ign.len(), 1);
+        let (_, c_stop, tc_stop) = split_inkling_output(raw_tc, false);
+        assert_eq!(c_stop, "A");
+        assert!(tc_stop.is_empty());
     }
 
     #[test]
@@ -2002,14 +2546,16 @@ mod tests {
     fn split_inkling_output_keeps_unfinished_thinking_out_of_content() {
         use super::split_inkling_output;
         let raw = "<|message_model|><|content_thinking|>still reasoning about step 2";
-        let (r, c) = split_inkling_output(raw);
+        let (r, c, tcs) = split_inkling_output(raw, false);
         assert_eq!(r.as_deref(), Some("still reasoning about step 2"));
         assert_eq!(c, "");
+        assert!(tcs.is_empty());
 
         let raw_closed = "<|message_model|><|content_thinking|>done thinking<|end_message|><|message_model|><|content_text|>FINAL<|content_model_end_sampling|>";
-        let (r2, c2) = split_inkling_output(raw_closed);
+        let (r2, c2, tcs2) = split_inkling_output(raw_closed, false);
         assert_eq!(r2.as_deref(), Some("done thinking"));
         assert_eq!(c2, "FINAL");
+        assert!(tcs2.is_empty());
     }
 
     #[test]

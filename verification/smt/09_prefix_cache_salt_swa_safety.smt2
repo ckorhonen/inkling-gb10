@@ -47,6 +47,23 @@
        (= p (+ (* 2048 qp) rp)) (>= rp 0) (< rp 2048)
        (= w (+ (* 2048 qw) rw)) (>= rw 0) (< rw 2048)))
 
+; 2b. V5 Drafter SWA-4096 physical ring (logical window 2048) non-aliasing with speculative overhang M <= 256
+(declare-const dp Int)
+(declare-const dw Int)
+(declare-const qdp Int)
+(declare-const rdp Int)
+(declare-const qdw Int)
+(declare-const rdw Int)
+
+(define-fun draft_swa_domain () Bool
+  (and (>= ckpt_pos 1)
+       (>= delta 0) (<= delta 768)
+       (>= spec_m 1) (<= spec_m 256)
+       (>= dp 0) (>= dp (- ckpt_pos 2047)) (<= dp (- ckpt_pos 1))
+       (>= dw ckpt_pos) (<= dw (+ ckpt_pos delta spec_m -1))
+       (= dp (+ (* 4096 qdp) rdp)) (>= rdp 0) (< rdp 4096)
+       (= dw (+ (* 4096 qdw) rdw)) (>= rdw 0) (< rdw 4096)))
+
 ; 3. Restoring slot r invalidates any strictly longer slot o
 (declare-const len_r Int)
 (declare-const len_o Int)
@@ -72,6 +89,8 @@
     (and hit_ok (not same_salt))
     ; (2) Speculative write aliases a live SWA slot in the 2048-slot ring
     (and swa_domain (= rp rw))
+    ; (2b) Speculative write aliases a live V5 drafter SWA slot in the 4096-slot physical ring
+    (and draft_swa_domain (= rdp rdw))
     ; (3) Longer slot survives restore of shorter slot
     (and o_valid_after (> len_o len_r))
     ; (4) Hit allowed without strictly longer prompt

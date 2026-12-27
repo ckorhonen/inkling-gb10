@@ -1107,12 +1107,13 @@ impl GpuRuntime {
             let mut anc_mask = [0u16; 16];
             let mut probs = [0.0f32; 16];
             let mut mean_margin = 0.0f32;
+            let cap = max_nodes.clamp(1, 16) as i32;
             let n = unsafe {
                 inkling_runtime_dflash_draft_tree(
                     self.handle,
                     anchor_tok as i32,
                     anchor_pos as i32,
-                    max_nodes.clamp(1, 16) as i32,
+                    cap,
                     toks_i32.as_mut_ptr(),
                     parent.as_mut_ptr(),
                     depth.as_mut_ptr(),
@@ -1121,8 +1122,11 @@ impl GpuRuntime {
                     &mut mean_margin,
                 )
             };
-            if n < 1 {
-                return Err(CudaError::Runtime(n));
+            if n < 1 || n > cap {
+                return Err(CudaError::Runtime(if n < 0 { n } else { -4 }));
+            }
+            if toks_i32[0] != anchor_tok as i32 || parent[0] != -1 || depth[0] != 0 || anc_mask[0] != 1 {
+                return Err(CudaError::Runtime(-4));
             }
             let mut tokens = [0u32; 16];
             for i in 0..16 {
@@ -1134,7 +1138,7 @@ impl GpuRuntime {
                 depth,
                 anc_mask,
                 probs,
-                node_count: (n as usize).min(16),
+                node_count: n as usize,
                 mean_margin,
             })
         }
