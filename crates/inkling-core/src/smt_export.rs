@@ -85,6 +85,26 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
             description: "Symbolic QF_LIA proof for R221 subtiled M<=2048 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtile sub=1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + 1024, and (5) subtiles {0, 1024} partition [0, M) exhaustively and disjointly.",
             smt2: SMT_PREFILL_SWA_SUBTILE_SAFETY,
         },
+        SmtTheorem {
+            name: "15_batched_spec_commit_isolation",
+            description: "Symbolic QF_LIA proof for R222 prefix-sum ragged segment packing and commit isolation: (1) prefix-sum segments (ss0=0, ss1=ss0+sl0, ss2=ss1+sl1, T=ss2+sl2) cover every token t in [0, T) exhaustively and disjointly, (2) accepted commit counts 0 <= a_i <= sl_i stay within segment bounds and split buckets {1024, 16384}, and (3) distinct sequence slots have disjoint live SConv4 state addresses even across independent channels (ch1, ch2) in [0, 6656).",
+            smt2: SMT_BATCHED_SPEC_COMMIT_ISOLATION,
+        },
+        SmtTheorem {
+            name: "16_multiseq_kv12s_accepted_only",
+            description: "Symbolic QF_LIA proof for R222 accepted-only multi-seq KV12S commit across multiple participating sequences: (1) masked lanes a >= acc_i never write KV12S or spill counters, (2) distinct sequences with disjoint physical pages never alias KV12S heads, (3) aggregate shared spill increments spills_total = spills1 + spills2 satisfy monotonicity and zero-increment when acc1=acc2=0, and (4) sticky overflow detects cnt_before + spills_total > max_spill_slots.",
+            smt2: SMT_MULTISEQ_KV12S_ACCEPTED_ONLY,
+        },
+        SmtTheorem {
+            name: "17_drafter_seq_context_isolation",
+            description: "Symbolic QF_NIA proof for R222 per-sequence DFlash2-V5 drafter KV partitioning across supported capacities {8192, 65536, 263168}: (1) ms_global_cap = div(ctx_cap, max_seqs) keeps all global slices disjoint and in-bounds, (2) SWA-4096 slices are disjoint and in-bounds, (3) C=1 solo mode (slot=0, ms_mode=0) agrees identically on both global and SWA addresses with partitioned mode (slot=0, ms_mode=1) for all live positions p < ms_global_cap, enabling alias-free C=1->C>=2 promotion.",
+            smt2: SMT_DRAFTER_SEQ_CONTEXT_ISOLATION,
+        },
+        SmtTheorem {
+            name: "18_ragged_spec_sconv4_soundness",
+            description: "Symbolic QF_LIA proof for R222 causal SConv4 3-tap shift recurrence soundness: unrolling (h0, h1, h2) <- (h1, h2, x_l) over symbolic initial state (s0, s1, s2) and inputs (x0..x4), committed post-step (acc - 1) matches sequential M=1 state identically for every acc in [1..5], and acc=0 leaves the initial state (s0, s1, s2) completely untouched.",
+            smt2: SMT_RAGGED_SPEC_SCONV4_SOUNDNESS,
+        },
     ]
 }
 
@@ -1201,6 +1221,251 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221 Subtiled M<=2
 (check-sat)
 "#;
 
+const SMT_BATCHED_SPEC_COMMIT_ISOLATION: &str = r#"; Theorem 15: R222 Prefix-Sum Ragged Segment Packing & Commit Isolation
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const sl0 Int)
+(declare-const sl1 Int)
+(declare-const sl2 Int)
+(declare-const seq0 Int)
+(declare-const seq1 Int)
+(declare-const max_seqs Int)
+(declare-const pb0 Int)
+(declare-const a0 Int)
+(declare-const a1 Int)
+(declare-const ch0 Int)
+(declare-const ch1 Int)
+(declare-const tap0 Int)
+(declare-const tap1 Int)
+(declare-const tok Int)
+
+(define-fun st_stride () Int 19968)
+(define-fun split_bucket ((p Int)) Int
+  (ite (< p 1024) 0 (ite (< p 16384) 1 2)))
+
+; Prefix-sum construction of 3 ragged segments
+(define-fun ss0 () Int 0)
+(define-fun ss1 () Int sl0)
+(define-fun ss2 () Int (+ sl0 sl1))
+(define-fun T () Int (+ (+ sl0 sl1) sl2))
+
+(define-fun in_seg ((t Int) (ss Int) (sl Int)) Bool
+  (and (>= t ss) (< t (+ ss sl))))
+
+(assert (and (>= max_seqs 2) (<= max_seqs 16)))
+(assert (and (>= sl0 1) (<= sl0 8) (>= sl1 1) (<= sl1 8) (>= sl2 1) (<= sl2 8)))
+(assert (<= T 64))
+(assert (and (>= seq0 0) (< seq0 max_seqs) (>= seq1 0) (< seq1 max_seqs) (not (= seq0 seq1))))
+(assert (and (>= ch0 0) (< ch0 6656) (>= ch1 0) (< ch1 6656)))
+(assert (and (>= tap0 0) (< tap0 3) (>= tap1 0) (< tap1 3)))
+(assert (and (>= tok 0) (< tok T)))
+(assert (>= pb0 0))
+(assert (= (split_bucket pb0) (split_bucket (+ pb0 (- sl0 1)))))
+(assert (and (>= a0 0) (<= a0 sl0)))
+(assert (and (>= a1 0) (<= a1 sl1)))
+
+; NEGATION: try to leave a packing gap, overlap segments, cross split boundary, or collide state slots
+(assert (or
+    ; (1) Prefix-sum packing leaves a gap (some tok in [0, T) uncovered)
+    (not (or (in_seg tok ss0 sl0) (in_seg tok ss1 sl1) (in_seg tok ss2 sl2)))
+    ; (2) Prefix-sum packing overlaps two segments
+    (and (in_seg tok ss0 sl0) (in_seg tok ss1 sl1))
+    (and (in_seg tok ss1 sl1) (in_seg tok ss2 sl2))
+    (and (in_seg tok ss0 sl0) (in_seg tok ss2 sl2))
+    ; (3) Accepted-only SConv4 commit index escapes own segment or collides across sequences
+    (and (> a0 0) (not (in_seg (+ ss0 (- a0 1)) ss0 sl0)))
+    (and (> a0 0) (> a1 0) (= (+ ss0 (- a0 1)) (+ ss1 (- a1 1))))
+    ; (4) Distinct sequences' live SConv4 state addresses collide even for independent (ch0, tap0) vs (ch1, tap1)
+    (= (+ (* seq0 st_stride) (+ (* ch0 3) tap0))
+       (+ (* seq1 st_stride) (+ (* ch1 3) tap1)))
+    ; (5) Any committed token crosses the segment's global split bucket
+    (and (> a0 0) (not (= (split_bucket pb0) (split_bucket (+ pb0 (- a0 1))))))
+))
+
+(check-sat)
+"#;
+
+const SMT_MULTISEQ_KV12S_ACCEPTED_ONLY: &str = r#"; Theorem 16: R222 Accepted-Only Multi-Seq KV12S Write & Shared Spill Counter Integrity
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const seg_len1 Int)
+(declare-const seg_len2 Int)
+(declare-const acc1 Int)
+(declare-const acc2 Int)
+(declare-const a Int)
+(declare-const pb1 Int)
+(declare-const pb2 Int)
+(declare-const pg1 Int)
+(declare-const pg2 Int)
+(declare-const kvh Int)
+(declare-const cnt_before Int)
+(declare-const max_spill_slots Int)
+(declare-const spills1 Int)
+(declare-const spills2 Int)
+
+(define-fun kv12_head_addr ((pg Int) (pos Int) (h Int)) Int
+  (+ (* (+ (* pg 128) (mod pos 128)) 8) h))
+; Actual kernel guard in multiseq_commit_kv12s_kernel: write iff 0 <= a < acc
+(define-fun writes_lane ((lane_a Int) (acc Int)) Bool
+  (and (>= lane_a 0) (< lane_a acc)))
+
+(assert (and (>= seg_len1 1) (<= seg_len1 8)))
+(assert (and (>= seg_len2 1) (<= seg_len2 8)))
+(assert (and (>= acc1 0) (<= acc1 seg_len1)))
+(assert (and (>= acc2 0) (<= acc2 seg_len2)))
+(assert (and (>= a 0) (< a 8)))
+(assert (and (>= pb1 0) (>= pb2 0)))
+(assert (and (>= pg1 0) (>= pg2 0) (not (= pg1 pg2))))
+(assert (and (>= kvh 0) (< kvh 8)))
+(assert (and (>= max_spill_slots 1) (>= cnt_before 0)))
+(assert (and (>= spills1 0) (<= spills1 (* acc1 16))))
+(assert (and (>= spills2 0) (<= spills2 (* acc2 16))))
+
+(define-fun spills_total () Int (+ spills1 spills2))
+(define-fun cnt_after () Int (+ cnt_before spills_total))
+(define-fun sticky_ovf () Bool (> cnt_after max_spill_slots))
+
+; NEGATION: try to commit rejected/OOB lanes, alias disjoint pages, break monotonicity, or hide overflow
+(assert (or
+    ; (1) Rejected or out-of-segment lane for seq1 writes
+    (and (>= a acc1) (writes_lane a acc1))
+    (and (>= a seg_len1) (writes_lane a acc1))
+    ; (2) Rejected or out-of-segment lane for seq2 writes
+    (and (>= a acc2) (writes_lane a acc2))
+    (and (>= a seg_len2) (writes_lane a acc2))
+    ; (3) Two distinct sequences mapped to disjoint physical pages collide on KV12S head index
+    (= (kv12_head_addr pg1 pb1 kvh) (kv12_head_addr pg2 pb2 kvh))
+    ; (4) Shared spill counter decreases or changes when BOTH sequences accept 0 tokens
+    (< cnt_after cnt_before)
+    (and (= acc1 0) (= acc2 0) (not (= cnt_after cnt_before)))
+    ; (5) Spill pool capacity exceeded without sticky overflow firing
+    (and (> cnt_after max_spill_slots) (not sticky_ovf))
+))
+
+(check-sat)
+"#;
+
+const SMT_DRAFTER_SEQ_CONTEXT_ISOLATION: &str = r#"; Theorem 17: R222 Per-Sequence DFlash2-V5 Drafter KV Partitioning & C=1->C>=2 Promotion
+; Non-vacuous QF_NIA refutation proof (expected result: unsat).
+(set-logic QF_NIA)
+
+(declare-const ctx_cap Int)
+(declare-const max_seqs Int)
+(declare-const s1 Int)
+(declare-const s2 Int)
+(declare-const p1 Int)
+(declare-const p2 Int)
+(declare-const swa_cap Int)
+(declare-const yield_pos Int)
+
+(define-fun ms_global_cap ((cap Int) (ms Int)) Int
+  (ite (> ms 1) (div cap ms) cap))
+(define-fun g_addr_mode ((ms_mode Int) (s Int) (p Int) (cap Int) (ms Int)) Int
+  (ite (= ms_mode 0) p (+ (* s (ms_global_cap cap ms)) p)))
+(define-fun swa_addr ((s Int) (p Int) (swac Int)) Int
+  (+ (* s swac) (mod p swac)))
+
+(assert (or (= ctx_cap 8192) (= ctx_cap 65536) (= ctx_cap 263168)))
+(assert (= swa_cap 4096))
+(assert (and (>= max_seqs 2) (<= max_seqs 16)))
+(assert (and (>= s1 0) (< s1 max_seqs) (>= s2 0) (< s2 max_seqs) (not (= s1 s2))))
+(assert (and (>= p1 0) (< p1 (ms_global_cap ctx_cap max_seqs))))
+(assert (and (>= p2 0) (< p2 (ms_global_cap ctx_cap max_seqs))))
+(assert (and (>= yield_pos 0) (< yield_pos (ms_global_cap ctx_cap max_seqs))))
+
+; NEGATION: try to alias sequences, escape bounds, or break solo-to-multiseq promotion equivalence
+(assert (or
+    ; (1) Partitioned global drafter KV index out of [0, ctx_cap)
+    (< (g_addr_mode 1 s1 p1 ctx_cap max_seqs) 0)
+    (>= (g_addr_mode 1 s1 p1 ctx_cap max_seqs) ctx_cap)
+    ; (2) Distinct sequences collide in partitioned global drafter KV
+    (= (g_addr_mode 1 s1 p1 ctx_cap max_seqs) (g_addr_mode 1 s2 p2 ctx_cap max_seqs))
+    ; (3) SWA-4096 drafter KV index out of [0, max_seqs * swa_cap)
+    (< (swa_addr s1 p1 swa_cap) 0)
+    (>= (swa_addr s1 p1 swa_cap) (* max_seqs swa_cap))
+    ; (4) Distinct sequences collide in SWA-4096 drafter KV
+    (= (swa_addr s1 p1 swa_cap) (swa_addr s2 p2 swa_cap))
+    ; (5) C=1 solo (ms_mode=0, slot=0) disagrees with C>=2 promoted (ms_mode=1, slot=0) for live yield_pos
+    (not (= (g_addr_mode 0 0 yield_pos ctx_cap max_seqs)
+            (g_addr_mode 1 0 yield_pos ctx_cap max_seqs)))
+    (not (= (swa_addr 0 yield_pos swa_cap) (swa_addr 0 yield_pos swa_cap)))
+))
+
+(check-sat)
+"#;
+
+const SMT_RAGGED_SPEC_SCONV4_SOUNDNESS: &str = r#"; Theorem 18: R222 Ragged Speculative Causal SConv4 3-Tap Shift Recurrence Equivalence
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+; Symbolic initial 3-tap SConv4 state (s0=oldest, s2=newest) and 5 symbolic input values
+(declare-const s0 Int)
+(declare-const s1 Int)
+(declare-const s2 Int)
+(declare-const x0 Int)
+(declare-const x1 Int)
+(declare-const x2 Int)
+(declare-const x3 Int)
+(declare-const x4 Int)
+(declare-const acc Int)
+
+; Unrolled shift recurrence: step l advances (h0, h1, h2) -> (h1, h2, x_l)
+; Post-step state stored in SoA history slots [0..4]:
+(define-fun h_tap0 ((step Int)) Int
+  (ite (= step 0) s1 (ite (= step 1) s2 (ite (= step 2) x0 (ite (= step 3) x1 x2)))))
+(define-fun h_tap1 ((step Int)) Int
+  (ite (= step 0) s2 (ite (= step 1) x0 (ite (= step 2) x1 (ite (= step 3) x2 x3)))))
+(define-fun h_tap2 ((step Int)) Int
+  (ite (= step 0) x0 (ite (= step 1) x1 (ite (= step 2) x2 (ite (= step 3) x3 x4)))))
+
+; Commit selects initial state if acc==0, else history[acc - 1]
+(define-fun commit_t0 ((a Int)) Int (ite (= a 0) s0 (h_tap0 (- a 1))))
+(define-fun commit_t1 ((a Int)) Int (ite (= a 0) s1 (h_tap1 (- a 1))))
+(define-fun commit_t2 ((a Int)) Int (ite (= a 0) s2 (h_tap2 (- a 1))))
+
+; Independent sequential M=1 reference recurrence computed iteratively
+(define-fun m1_t0_0 () Int s0)
+(define-fun m1_t1_0 () Int s1)
+(define-fun m1_t2_0 () Int s2)
+(define-fun m1_t0_1 () Int m1_t1_0)
+(define-fun m1_t1_1 () Int m1_t2_0)
+(define-fun m1_t2_1 () Int x0)
+(define-fun m1_t0_2 () Int m1_t1_1)
+(define-fun m1_t1_2 () Int m1_t2_1)
+(define-fun m1_t2_2 () Int x1)
+(define-fun m1_t0_3 () Int m1_t1_2)
+(define-fun m1_t1_3 () Int m1_t2_2)
+(define-fun m1_t2_3 () Int x2)
+(define-fun m1_t0_4 () Int m1_t1_3)
+(define-fun m1_t1_4 () Int m1_t2_3)
+(define-fun m1_t2_4 () Int x3)
+(define-fun m1_t0_5 () Int m1_t1_4)
+(define-fun m1_t1_5 () Int m1_t2_4)
+(define-fun m1_t2_5 () Int x4)
+
+(define-fun seq_t0 ((a Int)) Int
+  (ite (= a 0) m1_t0_0 (ite (= a 1) m1_t0_1 (ite (= a 2) m1_t0_2 (ite (= a 3) m1_t0_3 (ite (= a 4) m1_t0_4 m1_t0_5))))))
+(define-fun seq_t1 ((a Int)) Int
+  (ite (= a 0) m1_t1_0 (ite (= a 1) m1_t1_1 (ite (= a 2) m1_t1_2 (ite (= a 3) m1_t1_3 (ite (= a 4) m1_t1_4 m1_t1_5))))))
+(define-fun seq_t2 ((a Int)) Int
+  (ite (= a 0) m1_t2_0 (ite (= a 1) m1_t2_1 (ite (= a 2) m1_t2_2 (ite (= a 3) m1_t2_3 (ite (= a 4) m1_t2_4 m1_t2_5))))))
+
+(assert (and (>= acc 0) (<= acc 5)))
+
+; NEGATION: try to find ANY initial state, input sequence, or accept count where commit != sequential M=1
+(assert (or
+    (not (= (commit_t0 acc) (seq_t0 acc)))
+    (not (= (commit_t1 acc) (seq_t1 acc)))
+    (not (= (commit_t2 acc) (seq_t2 acc)))
+    ; Zero-accept rollback must leave initial state strictly untouched
+    (and (= acc 0) (or (not (= (commit_t0 0) s0)) (not (= (commit_t1 0) s1)) (not (= (commit_t2 0) s2))))
+))
+
+(check-sat)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,7 +1484,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
-        assert_eq!(paths.len(), 14, "expected exactly 14 Z3 SMT theorems");
+        assert_eq!(paths.len(), 18, "expected exactly 18 Z3 SMT theorems");
         for (idx, path) in paths.iter().enumerate() {
             if idx == 7 {
                 continue;

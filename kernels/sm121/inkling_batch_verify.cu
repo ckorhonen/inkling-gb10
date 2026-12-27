@@ -5927,4 +5927,770 @@ void launch_multiseq_attn_kv12s_stage1(
         d_seq_slots, d_seq_pos, max_splits, B, partial_out, partial_m, partial_l);
 }
 
+// ===========================================================================
+// R222: Ragged Multi-Sequence Linear Speculative Verify & Accepted-Only Commit
+//   - Verify uses private staging KV (d_tree_k/v_stage) & SoA SConv4 history (d_sconv_hist)
+//     and NEVER mutates live sconv_state, SWA ring, or KV12S / spill counters.
+//   - Shared-KV attention grid (8, max_splits, B) shares ONE KV tile load across all L_s <= 8
+//     tokens of sequence s (4x lower global KV DRAM traffic vs per-token grid!).
+//   - Commit writes ONLY accepted tokens a in [0, accepted[s]) into live KV12S/BF16/SWA/SConv4.
+// ===========================================================================
+__global__ void multiseq_spec_sconv4_causal_kernel(
+    const __nv_bfloat16* __restrict__ cur,       // [T, C]
+    const __nv_bfloat16* __restrict__ w_stat,    // [C, 4]
+    const float* __restrict__ dyn_taps,          // [T, n_heads, 4] or nullptr
+    const float* __restrict__ st_base,           // [max_seqs, st_seq_stride] (READ-ONLY!)
+    size_t st_seq_stride,
+    size_t ch_off,
+    const int32_t* __restrict__ d_b_seq_slots,   // [B]
+    const int32_t* __restrict__ d_b_seg_start,   // [B]
+    const int32_t* __restrict__ d_b_seg_len,     // [B]
+    float* __restrict__ state_hist,              // [T, 3, C] SoA
+    __nv_bfloat16* __restrict__ dst,             // [T, C]
+    int B, int C, int n_heads, float inv_sqrt_scale
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+
+    int seq = d_b_seq_slots[b];
+    int seg_start = d_b_seg_start[b];
+    int seg_len = d_b_seg_len[b];
+    const float* state = st_base + (size_t)seq * st_seq_stride + ch_off;
+
+    float w0 = __bfloat162float(w_stat[c * 4 + 0]);
+    float w1 = __bfloat162float(w_stat[c * 4 + 1]);
+    float w2 = __bfloat162float(w_stat[c * 4 + 2]);
+    float w3 = __bfloat162float(w_stat[c * 4 + 3]);
+
+    float h0 = state[c * 3 + 0];
+    float h1 = state[c * 3 + 1];
+    float h2 = state[c * 3 + 2];
+    int h = (n_heads > 1) ? (c / (C / n_heads)) : 0;
+
+    for (int l = 0; l < seg_len; ++l) {
+        int t = seg_start + l;
+        float x3 = __bfloat162float(cur[(size_t)t * C + c]);
+        float y = h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3;
+        if (dyn_taps != nullptr) {
+            const float* d = dyn_taps + ((size_t)t * n_heads + h) * 4;
+            y += x3 * d[0] + h2 * d[1] + h1 * d[2] + h0 * d[3];
+        }
+        dst[(size_t)t * C + c] = __float2bfloat16((x3 + y) * inv_sqrt_scale);
+        h0 = h1;
+        h1 = h2;
+        h2 = x3;
+        if (state_hist != nullptr) {
+            float* sh = state_hist + (size_t)t * 3 * C;
+            sh[0 * C + c] = h0;
+            sh[1 * C + c] = h1;
+            sh[2 * C + c] = h2;
+        }
+    }
+}
+
+__global__ void multiseq_spec_sconv4_residual_add_kernel(
+    const __nv_bfloat16* __restrict__ cur,       // [T, C]
+    const __nv_bfloat16* __restrict__ w_stat,    // [C, 4]
+    const float* __restrict__ dyn_taps,          // [T, n_heads, 4] or nullptr
+    const float* __restrict__ st_base,           // [max_seqs, st_seq_stride] (READ-ONLY!)
+    size_t st_seq_stride,
+    size_t ch_off,
+    const int32_t* __restrict__ d_b_seq_slots,   // [B]
+    const int32_t* __restrict__ d_b_seg_start,   // [B]
+    const int32_t* __restrict__ d_b_seg_len,     // [B]
+    float* __restrict__ state_hist,              // [T, 3, C] SoA
+    float* __restrict__ res_cur_f32,             // [T, C]
+    int add_a,
+    int B, int C, int n_heads, float inv_sqrt_scale
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+
+    int seq = d_b_seq_slots[b];
+    int seg_start = d_b_seg_start[b];
+    int seg_len = d_b_seg_len[b];
+    const float* state = st_base + (size_t)seq * st_seq_stride + ch_off;
+
+    float w0 = __bfloat162float(w_stat[c * 4 + 0]);
+    float w1 = __bfloat162float(w_stat[c * 4 + 1]);
+    float w2 = __bfloat162float(w_stat[c * 4 + 2]);
+    float w3 = __bfloat162float(w_stat[c * 4 + 3]);
+
+    float h0 = state[c * 3 + 0];
+    float h1 = state[c * 3 + 1];
+    float h2 = state[c * 3 + 2];
+    int h = (n_heads > 1) ? (c / (C / n_heads)) : 0;
+
+    for (int l = 0; l < seg_len; ++l) {
+        int t = seg_start + l;
+        size_t idx = (size_t)t * C + c;
+        float x3 = __bfloat162float(cur[idx]);
+        float y = h0 * w0 + h1 * w1 + h2 * w2 + x3 * w3;
+        if (dyn_taps != nullptr) {
+            const float* d = dyn_taps + ((size_t)t * n_heads + h) * 4;
+            y += x3 * d[0] + h2 * d[1] + h1 * d[2] + h0 * d[3];
+        }
+        float out_bf16_f = __bfloat162float(__float2bfloat16((x3 + y) * inv_sqrt_scale));
+        res_cur_f32[idx] = add_a ? (res_cur_f32[idx] + out_bf16_f) : out_bf16_f;
+        h0 = h1;
+        h1 = h2;
+        h2 = x3;
+        if (state_hist != nullptr) {
+            float* sh = state_hist + (size_t)t * 3 * C;
+            sh[0 * C + c] = h0;
+            sh[1 * C + c] = h1;
+            sh[2 * C + c] = h2;
+        }
+    }
+}
+
+template <int MR_SUB>
+__global__ void multiseq_spec_attn_bf16_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
+    const float* __restrict__ rel_bias,               // [T, 24, 1025]
+    const __nv_bfloat16* __restrict__ k_cache,        // live prefix KV (READ-ONLY)
+    const __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ k_stage,        // private staging [T, 8, 128]
+    const __nv_bfloat16* __restrict__ v_stage,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    size_t swa_seq_stride,
+    const int32_t* __restrict__ d_b_seq_slots,        // [B]
+    const int32_t* __restrict__ d_b_seg_start,        // [B]
+    const int32_t* __restrict__ d_b_seg_len,          // [B] (1..8)
+    const int32_t* __restrict__ d_b_pos_base,         // [B]
+    int is_swa,
+    int max_splits,
+    int B,
+    float* __restrict__ partial_out,                  // [T, 24, max_splits, 128]
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l
+) {
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int b = blockIdx.z;
+    if (b >= B) return;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id % 3;
+    int m_base = (warp_id / 3) * MR_SUB;
+    int qh = kvh * 3 + g;
+
+    int seq = d_b_seq_slots[b];
+    int seg_start = d_b_seg_start[b];
+    int seg_len = d_b_seg_len[b];
+    int pos_base = d_b_pos_base[b];
+    int seq_splits = multiseq_splits_for_pos(pos_base, is_swa);
+    if (split >= seq_splits) {
+        #pragma unroll
+        for (int t = 0; t < MR_SUB; ++t) {
+            int l = m_base + t;
+            if (l < seg_len && lane == 0) {
+                size_t base = ((size_t)(seg_start + l) * B_Q_HEADS + qh) * max_splits + split;
+                partial_m[base] = -INFINITY;
+                partial_l[base] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    int win_start = is_swa ? max(0, pos_base + 1 - B_SWA_WIN) : 0;
+    int win_end = pos_base;
+    int num_pages = (win_end + 127) >> 7;
+    int first_page = win_start >> 7;
+    int p0 = first_page + ((split - (first_page % seq_splits) + seq_splits) % seq_splits);
+
+    float inv_sqrt_d = rsqrtf((float)B_HEAD_DIM);
+    float q0[MR_SUB], q1[MR_SUB], q2[MR_SUB], q3[MR_SUB];
+    float m_run[MR_SUB], l_run[MR_SUB];
+    float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
+    int cur_pos[MR_SUB];
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int l = m_base + t;
+        m_run[t] = -INFINITY;
+        l_run[t] = 0.0f;
+        o0[t] = o1[t] = o2[t] = o3[t] = 0.0f;
+        if (l < seg_len) {
+            int tok = seg_start + l;
+            cur_pos[t] = pos_base + l;
+            uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)tok * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
+            const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
+            float2 qa = __bfloat1622float2(qb[0]), qc = __bfloat1622float2(qb[1]);
+            q0[t] = qa.x * inv_sqrt_d; q1[t] = qa.y * inv_sqrt_d;
+            q2[t] = qc.x * inv_sqrt_d; q3[t] = qc.y * inv_sqrt_d;
+        } else {
+            cur_pos[t] = pos_base;
+            q0[t] = q1[t] = q2[t] = q3[t] = 0.0f;
+        }
+    }
+
+    const int32_t* bt = is_swa ? nullptr : (d_seq_block_tables + (size_t)seq * max_global_pages);
+    size_t swa_base_slot = is_swa ? ((size_t)seq * swa_seq_stride / B_KV_DIM) : 0;
+    __shared__ uint4 s_k[16][16];
+    __shared__ uint4 s_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    // Phase 1: Live prefix pages (pos < pos_base) shared across all seg_len tokens of seq b
+    for (int page = p0; page < num_pages; page += seq_splits) {
+        int p_start = max(win_start, page << 7);
+        int p_end = min(win_end, (page + 1) << 7);
+        if (p_start >= p_end) continue;
+        for (int t_base = p_start; t_base < p_end; t_base += 16) {
+            int tile_len = min(16, p_end - t_base);
+            int total_vec = tile_len * 16;
+            for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+                bool is_v = idx >= total_vec;
+                int idx2 = is_v ? (idx - total_vec) : idx;
+                int ti = idx2 >> 4;
+                int vi = idx2 & 15;
+                int pos = t_base + ti;
+                size_t slot = is_swa
+                    ? (swa_base_slot + (size_t)(pos & B_SWA_MASK))
+                    : (((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127));
+                const __nv_bfloat16* base_ptr = (is_v ? v_cache : k_cache) + (slot * B_KV_HEADS + kvh) * B_HEAD_DIM;
+                const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
+                uint4 val = is_swa ? __ldg(src) : ld_stream_evict_first_u4(src, l2_pol);
+                if (is_v) s_v[ti][vi] = val;
+                else s_k[ti][vi] = val;
+            }
+            __syncthreads();
+
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                #pragma unroll
+                for (int t = 0; t < MR_SUB; ++t) {
+                    int l = m_base + t;
+                    if (l < seg_len) {
+                        int dist = cur_pos[t] - pos;
+                        if (!is_swa || dist < 1024) {
+                            int r_idx = (dist < 1024) ? dist : 1024;
+                            float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                            float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                            float new_m = fmaxf(m_run[t], score);
+                            float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                            float exp_cur = __expf(score - new_m);
+                            o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                            o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                            o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                            o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                            l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                            m_run[t] = new_m;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 2: Own-sequence private staged tokens j in [0, seg_len) inside their true page split
+    int s0 = (pos_base >> 7) % seq_splits;
+    int s1 = ((pos_base + seg_len - 1) >> 7) % seq_splits;
+    if (seg_len > 0 && (split == s0 || split == s1)) {
+        int total_vec = seg_len * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_v = idx >= total_vec;
+            int idx2 = is_v ? (idx - total_vec) : idx;
+            int ti = idx2 >> 4;
+            int vi = idx2 & 15;
+            const __nv_bfloat16* base_ptr = (is_v ? v_stage : k_stage) + (((size_t)(seg_start + ti) * B_KV_HEADS) + kvh) * B_HEAD_DIM;
+            uint4 val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            if (is_v) s_v[ti][vi] = val;
+            else s_k[ti][vi] = val;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < seg_len; ++j) {
+            int pos_j = pos_base + j;
+            if (((pos_j >> 7) % seq_splits) != split) continue;
+            uint2 kp = reinterpret_cast<const uint2*>(s_k[j])[lane];
+            uint2 vp = reinterpret_cast<const uint2*>(s_v[j])[lane];
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+            float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+            float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+            #pragma unroll
+            for (int t = 0; t < MR_SUB; ++t) {
+                int l = m_base + t;
+                if (l < seg_len && j <= l) {
+                    int dist = l - j;
+                    int r_idx = (dist < 1024) ? dist : 1024;
+                    float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                    float new_m = fmaxf(m_run[t], score);
+                    float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                    float exp_cur = __expf(score - new_m);
+                    o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                    o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                    o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                    o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                    l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                    m_run[t] = new_m;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int l = m_base + t;
+        if (l < seg_len) {
+            size_t base = ((size_t)(seg_start + l) * B_Q_HEADS + qh) * max_splits + split;
+            float* dst = partial_out + base * B_HEAD_DIM + lane * 4;
+            dst[0] = o0[t]; dst[1] = o1[t]; dst[2] = o2[t]; dst[3] = o3[t];
+            if (lane == 0) {
+                partial_m[base] = m_run[t];
+                partial_l[base] = l_run[t];
+            }
+        }
+    }
+}
+
+template <int MR_SUB>
+__global__ void multiseq_spec_attn_kv12s_stage1_kernel(
+    const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
+    const float* __restrict__ rel_bias,               // [T, 24, 1025]
+    const Kv12sHead* __restrict__ k_heads,
+    const Kv12sSpill* __restrict__ k_spills,
+    const Kv12sHead* __restrict__ v_heads,
+    const Kv12sSpill* __restrict__ v_spills,
+    const __nv_bfloat16* __restrict__ k_stage,        // private staging [T, 8, 128]
+    const __nv_bfloat16* __restrict__ v_stage,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    const int32_t* __restrict__ d_b_seq_slots,
+    const int32_t* __restrict__ d_b_seg_start,
+    const int32_t* __restrict__ d_b_seg_len,
+    const int32_t* __restrict__ d_b_pos_base,
+    int max_splits,
+    int B,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l
+) {
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int b = blockIdx.z;
+    if (b >= B) return;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = warp_id % 3;
+    int m_base = (warp_id / 3) * MR_SUB;
+    int qh = kvh * 3 + g;
+
+    int seq = d_b_seq_slots[b];
+    int seg_start = d_b_seg_start[b];
+    int seg_len = d_b_seg_len[b];
+    int pos_base = d_b_pos_base[b];
+    int seq_splits = multiseq_splits_for_pos(pos_base, 0);
+    if (split >= seq_splits) {
+        #pragma unroll
+        for (int t = 0; t < MR_SUB; ++t) {
+            int l = m_base + t;
+            if (l < seg_len && lane == 0) {
+                size_t base = ((size_t)(seg_start + l) * B_Q_HEADS + qh) * max_splits + split;
+                partial_m[base] = -INFINITY;
+                partial_l[base] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    int win_end = pos_base;
+    int num_pages = (win_end + 127) >> 7;
+    float inv_sqrt_d = rsqrtf((float)B_HEAD_DIM);
+    float q0[MR_SUB], q1[MR_SUB], q2[MR_SUB], q3[MR_SUB];
+    float m_run[MR_SUB], l_run[MR_SUB];
+    float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
+    int cur_pos[MR_SUB];
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int l = m_base + t;
+        m_run[t] = -INFINITY;
+        l_run[t] = 0.0f;
+        o0[t] = o1[t] = o2[t] = o3[t] = 0.0f;
+        if (l < seg_len) {
+            int tok = seg_start + l;
+            cur_pos[t] = pos_base + l;
+            uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)tok * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
+            const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
+            float2 qa = __bfloat1622float2(qb[0]), qc = __bfloat1622float2(qb[1]);
+            q0[t] = qa.x * inv_sqrt_d; q1[t] = qa.y * inv_sqrt_d;
+            q2[t] = qc.x * inv_sqrt_d; q3[t] = qc.y * inv_sqrt_d;
+        } else {
+            cur_pos[t] = pos_base;
+            q0[t] = q1[t] = q2[t] = q3[t] = 0.0f;
+        }
+    }
+
+    const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
+    __shared__ uint4 s_k[16][16];
+    __shared__ uint4 s_v[16][16];
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    // Phase 1: Live KV12S prefix pages (pos < pos_base), zero spill mutation
+    for (int page = split; page < num_pages; page += seq_splits) {
+        int p_start = page << 7;
+        int p_end = min(win_end, (page + 1) << 7);
+        for (int t_base = p_start; t_base < p_end; t_base += 16) {
+            int tile_len = min(16, p_end - t_base);
+            int num_warps = blockDim.x >> 5;
+            int total_heads = 2 * tile_len;
+            for (int h_idx = warp_id; h_idx < total_heads; h_idx += num_warps) {
+                bool is_v = h_idx >= tile_len;
+                int ti = is_v ? (h_idx - tile_len) : h_idx;
+                int pos = t_base + ti;
+                size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+                size_t head_idx = slot * B_KV_HEADS + kvh;
+                if (is_v) {
+                    kv12s_decode_head_warp_smem(v_heads, v_spills, head_idx, s_v[ti], l2_pol);
+                } else {
+                    kv12s_decode_head_warp_smem(k_heads, k_spills, head_idx, s_k[ti], l2_pol);
+                }
+            }
+            __syncthreads();
+
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                #pragma unroll
+                for (int t = 0; t < MR_SUB; ++t) {
+                    int l = m_base + t;
+                    if (l < seg_len) {
+                        int dist = cur_pos[t] - pos;
+                        int r_idx = (dist < 1024) ? dist : 1024;
+                        float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                        float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                        float new_m = fmaxf(m_run[t], score);
+                        float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                        float exp_cur = __expf(score - new_m);
+                        o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                        o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                        o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                        o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                        l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                        m_run[t] = new_m;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 2: Own-sequence private staged BF16 tokens inside their true page split
+    int s0 = (pos_base >> 7) % seq_splits;
+    int s1 = ((pos_base + seg_len - 1) >> 7) % seq_splits;
+    if (seg_len > 0 && (split == s0 || split == s1)) {
+        int total_vec = seg_len * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_v = idx >= total_vec;
+            int idx2 = is_v ? (idx - total_vec) : idx;
+            int ti = idx2 >> 4;
+            int vi = idx2 & 15;
+            const __nv_bfloat16* base_ptr = (is_v ? v_stage : k_stage) + (((size_t)(seg_start + ti) * B_KV_HEADS) + kvh) * B_HEAD_DIM;
+            uint4 val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            if (is_v) s_v[ti][vi] = val;
+            else s_k[ti][vi] = val;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < seg_len; ++j) {
+            int pos_j = pos_base + j;
+            if (((pos_j >> 7) % seq_splits) != split) continue;
+            uint2 kp = reinterpret_cast<const uint2*>(s_k[j])[lane];
+            uint2 vp = reinterpret_cast<const uint2*>(s_v[j])[lane];
+            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+            float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+            float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+            #pragma unroll
+            for (int t = 0; t < MR_SUB; ++t) {
+                int l = m_base + t;
+                if (l < seg_len && j <= l) {
+                    int dist = l - j;
+                    int r_idx = (dist < 1024) ? dist : 1024;
+                    float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                    float new_m = fmaxf(m_run[t], score);
+                    float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                    float exp_cur = __expf(score - new_m);
+                    o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                    o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                    o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                    o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                    l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                    m_run[t] = new_m;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < MR_SUB; ++t) {
+        int l = m_base + t;
+        if (l < seg_len) {
+            size_t base = ((size_t)(seg_start + l) * B_Q_HEADS + qh) * max_splits + split;
+            float* dst = partial_out + base * B_HEAD_DIM + lane * 4;
+            dst[0] = o0[t]; dst[1] = o1[t]; dst[2] = o2[t]; dst[3] = o3[t];
+            if (lane == 0) {
+                partial_m[base] = m_run[t];
+                partial_l[base] = l_run[t];
+            }
+        }
+    }
+}
+
+void launch_multiseq_spec_attn_bf16_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const __nv_bfloat16* k_stage, const __nv_bfloat16* v_stage,
+    const int32_t* d_seq_block_tables, int max_global_pages, size_t swa_seq_stride,
+    const int32_t* d_b_seq_slots, const int32_t* d_b_seg_start,
+    const int32_t* d_b_seg_len, const int32_t* d_b_pos_base,
+    int is_swa, int max_splits, int max_l_gt4, int B,
+    float* partial_out, float* partial_m, float* partial_l,
+    cudaStream_t stream
+) {
+    dim3 grid(B_KV_HEADS, max_splits, B);
+    int threads = max_l_gt4 ? 192 : 96;
+    multiseq_spec_attn_bf16_stage1_kernel<4><<<grid, threads, 0, stream>>>(
+        q, rel_bias, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
+        swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+        is_swa, max_splits, B, partial_out, partial_m, partial_l);
+}
+
+void launch_multiseq_spec_attn_kv12s_stage1(
+    const __nv_bfloat16* q, const float* rel_bias,
+    const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
+    const __nv_bfloat16* k_stage, const __nv_bfloat16* v_stage,
+    const int32_t* d_seq_block_tables, int max_global_pages,
+    const int32_t* d_b_seq_slots, const int32_t* d_b_seg_start,
+    const int32_t* d_b_seg_len, const int32_t* d_b_pos_base,
+    int max_splits, int max_l_gt4, int B,
+    float* partial_out, float* partial_m, float* partial_l,
+    cudaStream_t stream
+) {
+    dim3 grid(B_KV_HEADS, max_splits, B);
+    int threads = max_l_gt4 ? 192 : 96;
+    multiseq_spec_attn_kv12s_stage1_kernel<4><<<grid, threads, 0, stream>>>(
+        q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+        d_seq_block_tables, max_global_pages,
+        d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+        max_splits, B, partial_out, partial_m, partial_l);
+}
+
+// Accepted-only global KV12S commit: ZERO rejected tokens ever touch KV12S or spill counters!
+__global__ void multiseq_commit_kv12s_kernel(
+    const __nv_bfloat16* __restrict__ k_stage, // [T, 8, 128]
+    const __nv_bfloat16* __restrict__ v_stage,
+    Kv12sHead* __restrict__ k_heads,
+    Kv12sSpill* __restrict__ k_spill_pool,
+    int32_t* __restrict__ k_spill_cnt,
+    int32_t* __restrict__ k_spill_overflow,
+    Kv12sHead* __restrict__ v_heads,
+    Kv12sSpill* __restrict__ v_spill_pool,
+    int32_t* __restrict__ v_spill_cnt,
+    int32_t* __restrict__ v_spill_overflow,
+    int max_spill_slots,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    const int32_t* __restrict__ d_b_seq_slots,
+    const int32_t* __restrict__ d_b_seg_start,
+    const int32_t* __restrict__ d_b_pos_base,
+    const int32_t* __restrict__ d_b_accepted,
+    int B
+) {
+    int kvh = blockIdx.x;
+    int a = blockIdx.y;
+    int b = blockIdx.z;
+    if (b >= B || a >= d_b_accepted[b]) return;
+    int is_v = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int seq = d_b_seq_slots[b];
+    int src_tok = d_b_seg_start[b] + a;
+    int pos = d_b_pos_base[b] + a;
+    const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
+    size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+    size_t head_idx = slot * B_KV_HEADS + kvh;
+    const __nv_bfloat16* src = (is_v ? v_stage : k_stage) + ((size_t)src_tok * B_KV_HEADS + kvh) * B_HEAD_DIM;
+    uint2 bits = *reinterpret_cast<const uint2*>(src + lane * 4);
+    if (is_v) kv12s_pack4_warp(bits, v_heads[head_idx], v_spill_pool, v_spill_cnt, v_spill_overflow, max_spill_slots);
+    else kv12s_pack4_warp(bits, k_heads[head_idx], k_spill_pool, k_spill_cnt, k_spill_overflow, max_spill_slots);
+}
+
+// Accepted-only global BF16 KV commit (fallback when !use_kv12s)
+__global__ void multiseq_commit_kv_global_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_stage, // [T, 1024]
+    const __nv_bfloat16* __restrict__ v_stage,
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ d_seq_block_tables,
+    int max_global_pages,
+    const int32_t* __restrict__ d_b_seq_slots,
+    const int32_t* __restrict__ d_b_seg_start,
+    const int32_t* __restrict__ d_b_pos_base,
+    const int32_t* __restrict__ d_b_accepted,
+    int B
+) {
+    int b = blockIdx.x;
+    int a = blockIdx.y;
+    if (b >= B || a >= d_b_accepted[b]) return;
+    int tid = threadIdx.x; // 128 threads x uint4 (8 BF16) = 1024 BF16
+    if (tid >= (B_KV_DIM / 8)) return;
+    int seq = d_b_seq_slots[b];
+    int src_tok = d_b_seg_start[b] + a;
+    int pos = d_b_pos_base[b] + a;
+    const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
+    size_t dst_slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+    reinterpret_cast<uint4*>(k_cache + dst_slot * B_KV_DIM)[tid] =
+        reinterpret_cast<const uint4*>(k_stage + (size_t)src_tok * B_KV_DIM)[tid];
+    reinterpret_cast<uint4*>(v_cache + dst_slot * B_KV_DIM)[tid] =
+        reinterpret_cast<const uint4*>(v_stage + (size_t)src_tok * B_KV_DIM)[tid];
+}
+
+// 1-launch accepted-only SWA-2048 ring commit across ALL 40 local visits
+__global__ void multiseq_commit_kv_swa_all40_kernel(
+    const __nv_bfloat16* const* __restrict__ k_stage_ptrs, // [40]
+    const __nv_bfloat16* const* __restrict__ v_stage_ptrs, // [40]
+    __nv_bfloat16* const* __restrict__ swa_k_ptrs,         // [40]
+    __nv_bfloat16* const* __restrict__ swa_v_ptrs,         // [40]
+    size_t swa_seq_stride,                                 // RT_SWA_RING * RT_KV_DIM (elements)
+    const int32_t* __restrict__ d_b_seq_slots,
+    const int32_t* __restrict__ d_b_seg_start,
+    const int32_t* __restrict__ d_b_pos_base,
+    const int32_t* __restrict__ d_b_accepted,
+    int B
+) {
+    int b = blockIdx.x;
+    int a = blockIdx.y;
+    int l_slot = blockIdx.z; // 0..39
+    if (b >= B || l_slot >= 40 || a >= d_b_accepted[b]) return;
+    int tid = threadIdx.x; // 128 threads x uint4 (8 BF16) = 1024 BF16
+    if (tid >= (B_KV_DIM / 8)) return;
+    int seq = d_b_seq_slots[b];
+    int src_tok = d_b_seg_start[b] + a;
+    int pos = d_b_pos_base[b] + a;
+    size_t dst_slot = (size_t)seq * (swa_seq_stride / B_KV_DIM) + (size_t)(pos & B_SWA_MASK);
+    reinterpret_cast<uint4*>(swa_k_ptrs[l_slot] + dst_slot * B_KV_DIM)[tid] =
+        reinterpret_cast<const uint4*>(k_stage_ptrs[l_slot] + (size_t)src_tok * B_KV_DIM)[tid];
+    reinterpret_cast<uint4*>(swa_v_ptrs[l_slot] + dst_slot * B_KV_DIM)[tid] =
+        reinterpret_cast<const uint4*>(v_stage_ptrs[l_slot] + (size_t)src_tok * B_KV_DIM)[tid];
+}
+
+// 1-launch accepted-only SConv4 state commit across ALL 48 visits for ALL B sequences
+__global__ void multiseq_commit_sconv_all48_kernel(
+    float* const* __restrict__ state_dst_ptrs,       // [48] -> [max_seqs, 6656 * 3] AoS
+    const float* const* __restrict__ hist_src_ptrs,  // [48] -> SoA K|V|A|M
+    size_t st_seq_stride,                            // 6656 * 3
+    const int32_t* __restrict__ d_b_seq_slots,
+    const int32_t* __restrict__ d_b_seg_start,
+    const int32_t* __restrict__ d_b_accepted,
+    int T,
+    int B
+) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x; // [0, 6656)
+    int v = blockIdx.y;                             // [0, 48)
+    int b = blockIdx.z;                             // [0, B)
+    if (b >= B || v >= 48 || ch >= 6656) return;
+    int acc = d_b_accepted[b];
+    if (acc <= 0) return;
+    int seq = d_b_seq_slots[b];
+    int step_tok = d_b_seg_start[b] + acc - 1;
+    float* dst = state_dst_ptrs[v] + (size_t)seq * st_seq_stride + (size_t)ch * 3;
+    const float* hist = hist_src_ptrs[v];
+    int seg_c, local_c;
+    const float* seg_base;
+    if (ch < 1024) {
+        seg_c = 1024; local_c = ch;
+        seg_base = hist;
+    } else if (ch < 2048) {
+        seg_c = 1024; local_c = ch - 1024;
+        seg_base = hist + (size_t)T * 1024 * 3;
+    } else if (ch < 4352) {
+        seg_c = 2304; local_c = ch - 2048;
+        seg_base = hist + (size_t)T * 2048 * 3;
+    } else {
+        seg_c = 2304; local_c = ch - 4352;
+        seg_base = hist + (size_t)T * 4352 * 3;
+    }
+    const float* sh = seg_base + (size_t)step_tok * 3 * seg_c;
+    dst[0] = sh[0 * seg_c + local_c];
+    dst[1] = sh[1 * seg_c + local_c];
+    dst[2] = sh[2 * seg_c + local_c];
+}
+
+void launch_multiseq_commit_kv12s(
+    const __nv_bfloat16* k_stage, const __nv_bfloat16* v_stage,
+    Kv12sHead* k_heads, Kv12sSpill* k_spill_pool, int32_t* k_spill_cnt, int32_t* k_spill_overflow,
+    Kv12sHead* v_heads, Kv12sSpill* v_spill_pool, int32_t* v_spill_cnt, int32_t* v_spill_overflow,
+    int max_spill_slots, const int32_t* d_seq_block_tables, int max_global_pages,
+    const int32_t* d_b_seq_slots, const int32_t* d_b_seg_start,
+    const int32_t* d_b_pos_base, const int32_t* d_b_accepted,
+    int B, int max_acc, cudaStream_t stream
+) {
+    if (B <= 0 || max_acc <= 0) return;
+    multiseq_commit_kv12s_kernel<<<dim3(B_KV_HEADS, max_acc, B), 64, 0, stream>>>(
+        k_stage, v_stage, k_heads, k_spill_pool, k_spill_cnt, k_spill_overflow,
+        v_heads, v_spill_pool, v_spill_cnt, v_spill_overflow, max_spill_slots,
+        d_seq_block_tables, max_global_pages, d_b_seq_slots, d_b_seg_start, d_b_pos_base, d_b_accepted, B);
+}
+
+void launch_multiseq_commit_kv_global_bf16(
+    const __nv_bfloat16* k_stage, const __nv_bfloat16* v_stage,
+    __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
+    const int32_t* d_seq_block_tables, int max_global_pages,
+    const int32_t* d_b_seq_slots, const int32_t* d_b_seg_start,
+    const int32_t* d_b_pos_base, const int32_t* d_b_accepted,
+    int B, int max_acc, cudaStream_t stream
+) {
+    if (B <= 0 || max_acc <= 0) return;
+    multiseq_commit_kv_global_bf16_kernel<<<dim3(B, max_acc), 128, 0, stream>>>(
+        k_stage, v_stage, k_cache, v_cache, d_seq_block_tables, max_global_pages,
+        d_b_seq_slots, d_b_seg_start, d_b_pos_base, d_b_accepted, B);
+}
+
+void launch_multiseq_commit_kv_swa_all40(
+    const __nv_bfloat16* const* k_stage_ptrs, const __nv_bfloat16* const* v_stage_ptrs,
+    __nv_bfloat16* const* swa_k_ptrs, __nv_bfloat16* const* swa_v_ptrs,
+    size_t swa_seq_stride,
+    const int32_t* d_b_seq_slots, const int32_t* d_b_seg_start,
+    const int32_t* d_b_pos_base, const int32_t* d_b_accepted,
+    int B, int max_acc, cudaStream_t stream
+) {
+    if (B <= 0 || max_acc <= 0) return;
+    multiseq_commit_kv_swa_all40_kernel<<<dim3(B, max_acc, 40), 128, 0, stream>>>(
+        k_stage_ptrs, v_stage_ptrs, swa_k_ptrs, swa_v_ptrs, swa_seq_stride,
+        d_b_seq_slots, d_b_seg_start, d_b_pos_base, d_b_accepted, B);
+}
+
+void launch_multiseq_commit_sconv_all48(
+    float* const* state_dst_ptrs, const float* const* hist_src_ptrs,
+    size_t st_seq_stride,
+    const int32_t* d_b_seq_slots, const int32_t* d_b_seg_start, const int32_t* d_b_accepted,
+    int T, int B, cudaStream_t stream
+) {
+    if (B <= 0 || T <= 0) return;
+    multiseq_commit_sconv_all48_kernel<<<dim3((6656 + 255) / 256, 48, B), 256, 0, stream>>>(
+        state_dst_ptrs, hist_src_ptrs, st_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_accepted, T, B);
+}
+
 } // namespace inkling

@@ -254,6 +254,15 @@ extern "C" {
         pos_base: i32,
         adapter_slot: i32,
     ) -> i32;
+    fn inkling_runtime_prefill_seq_chunk_ex(
+        handle: *mut c_void,
+        seq_slot: i32,
+        tokens_host: *const i32,
+        count: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+        inject_dflash_ctx: i32,
+    ) -> i32;
     fn inkling_runtime_forward_multi_seq(
         handle: *mut c_void,
         tokens_host: *const i32,
@@ -263,6 +272,35 @@ extern "C" {
         b: i32,
         compute_logits: i32,
         out_argmax_host: *mut i32,
+    ) -> i32;
+    fn inkling_runtime_dflash_ms_global_cap(handle: *mut c_void) -> i32;
+    fn inkling_runtime_draft_block8_conf_seq(
+        handle: *mut c_void,
+        seq_slot: i32,
+        ms_mode: i32,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        out_draft8_host: *mut i32,
+        out_mean_margin_host: *mut f32,
+    ) -> i32;
+    fn inkling_runtime_forward_multi_seq_spec(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        seq_slots_host: *const i32,
+        seg_starts_host: *const i32,
+        seg_lens_host: *const i32,
+        pos_bases_host: *const i32,
+        adapter_slots_host: *const i32,
+        b: i32,
+        t: i32,
+        compute_logits: i32,
+        out_argmax_host: *mut i32,
+    ) -> i32;
+    fn inkling_runtime_commit_multi_seq_spec(
+        handle: *mut c_void,
+        accepted_lens_host: *const i32,
+        b: i32,
+        inject_dflash_ctx: i32,
     ) -> i32;
     fn inkling_runtime_save_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
     fn inkling_runtime_restore_prefix_ckpt(handle: *mut c_void, ckpt_slot: i32) -> i32;
@@ -541,6 +579,216 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             let _ = (seq_slot, tokens, pos_base, adapter_slot);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn prefill_seq_chunk_ex(
+        &mut self,
+        seq_slot: i32,
+        tokens: &[u32],
+        pos_base: usize,
+        adapter_slot: i32,
+        inject_dflash_ctx: bool,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let count = tokens.len();
+            if !(1..=2048).contains(&count) {
+                return Err(CudaError::InvalidArgument);
+            }
+            const VOCAB: u32 = 200_058;
+            if tokens.iter().any(|&t| t >= VOCAB) {
+                return Err(CudaError::InvalidArgument);
+            }
+            let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
+            let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let rc = unsafe {
+                inkling_runtime_prefill_seq_chunk_ex(
+                    self.handle,
+                    seq_slot,
+                    toks_i32.as_ptr(),
+                    count_i32,
+                    pos_i32,
+                    adapter_slot,
+                    if inject_dflash_ctx { 1 } else { 0 },
+                )
+            };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slot, tokens, pos_base, adapter_slot, inject_dflash_ctx);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn dflash_ms_global_cap(&self) -> usize {
+        #[cfg(has_cuda_sm121)]
+        {
+            let v = unsafe { inkling_runtime_dflash_ms_global_cap(self.handle) };
+            v.max(0) as usize
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            0
+        }
+    }
+
+    pub fn draft_block8_conf_seq(
+        &mut self,
+        seq_slot: i32,
+        ms_mode: bool,
+        anchor_tok: u32,
+        anchor_pos: usize,
+    ) -> Result<([u32; 8], f32), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            const VOCAB: u32 = 200_058;
+            if anchor_tok >= VOCAB || (!ms_mode && seq_slot != 0) {
+                return Err(CudaError::InvalidArgument);
+            }
+            let pos_i32 = i32::try_from(anchor_pos).map_err(|_| CudaError::InvalidArgument)?;
+            let tok_i32 = i32::try_from(anchor_tok).map_err(|_| CudaError::InvalidArgument)?;
+            let mut out_i32 = [0i32; 8];
+            let mut mean_margin = 0.0f32;
+            let rc = unsafe {
+                inkling_runtime_draft_block8_conf_seq(
+                    self.handle,
+                    seq_slot,
+                    if ms_mode { 1 } else { 0 },
+                    tok_i32,
+                    pos_i32,
+                    out_i32.as_mut_ptr(),
+                    &mut mean_margin,
+                )
+            };
+            map_cuda_rc(rc)?;
+            let mut out = [0u32; 8];
+            for i in 0..8 {
+                out[i] = out_i32[i] as u32;
+            }
+            Ok((out, mean_margin))
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slot, ms_mode, anchor_tok, anchor_pos);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// R222: Ragged multi-sequence linear speculative verify (`1 <= B <= 16`, `B <= T <= 64`,
+    /// per-sequence `1 <= seg_len <= 8`). Never mutates live `KV12S`, `SWA`, or `sconv_state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_seq_spec(
+        &mut self,
+        tokens: &[u32],
+        seq_slots: &[i32],
+        seg_starts: &[usize],
+        seg_lens: &[usize],
+        pos_bases: &[usize],
+        adapter_slots: &[i32],
+        compute_logits: bool,
+        out_argmax: Option<&mut [u32]>,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let b = seq_slots.len();
+            let t = tokens.len();
+            if !(1..=16).contains(&b) || t < b || t > 64 {
+                return Err(CudaError::InvalidArgument);
+            }
+            const VOCAB: u32 = 200_058;
+            if tokens.iter().any(|&tok| tok >= VOCAB) {
+                return Err(CudaError::InvalidArgument);
+            }
+            if seg_starts.len() != b
+                || seg_lens.len() != b
+                || pos_bases.len() != b
+                || adapter_slots.len() != b
+            {
+                return Err(CudaError::InvalidArgument);
+            }
+            let toks_i32: Vec<i32> = tokens.iter().map(|&tok| tok as i32).collect();
+            let mut ss_i32 = [0i32; 16];
+            let mut sl_i32 = [0i32; 16];
+            let mut pb_i32 = [0i32; 16];
+            for i in 0..b {
+                ss_i32[i] = i32::try_from(seg_starts[i]).map_err(|_| CudaError::InvalidArgument)?;
+                sl_i32[i] = i32::try_from(seg_lens[i]).map_err(|_| CudaError::InvalidArgument)?;
+                pb_i32[i] = i32::try_from(pos_bases[i]).map_err(|_| CudaError::InvalidArgument)?;
+            }
+            let mut arg_i32 = [0i32; 64];
+            let has_out = compute_logits && out_argmax.is_some();
+            if let Some(ref dst) = out_argmax {
+                if compute_logits && dst.len() < t {
+                    return Err(CudaError::InvalidArgument);
+                }
+            }
+            let arg_ptr = if has_out { arg_i32.as_mut_ptr() } else { std::ptr::null_mut() };
+            let rc = unsafe {
+                inkling_runtime_forward_multi_seq_spec(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    seq_slots.as_ptr(),
+                    ss_i32.as_ptr(),
+                    sl_i32.as_ptr(),
+                    pb_i32.as_ptr(),
+                    adapter_slots.as_ptr(),
+                    b as i32,
+                    t as i32,
+                    if compute_logits { 1 } else { 0 },
+                    arg_ptr,
+                )
+            };
+            map_cuda_rc(rc)?;
+            if let Some(dst) = out_argmax {
+                if compute_logits {
+                    for i in 0..t {
+                        dst[i] = arg_i32[i] as u32;
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tokens, seq_slots, seg_starts, seg_lens, pos_bases, adapter_slots, compute_logits, out_argmax);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// R222: Commit strictly accepted tokens `[0..accepted_lens[b])` from private staging into
+    /// live `KV12S`/`BF16`, `SWA-2048`, `sconv_state`, and optional per-seq drafter context.
+    pub fn commit_multi_seq_spec(
+        &mut self,
+        accepted_lens: &[usize],
+        inject_dflash_ctx: bool,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let b = accepted_lens.len();
+            if !(1..=16).contains(&b) {
+                return Err(CudaError::InvalidArgument);
+            }
+            let mut acc_i32 = [0i32; 16];
+            for i in 0..b {
+                acc_i32[i] = i32::try_from(accepted_lens[i]).map_err(|_| CudaError::InvalidArgument)?;
+            }
+            let rc = unsafe {
+                inkling_runtime_commit_multi_seq_spec(
+                    self.handle,
+                    acc_i32.as_ptr(),
+                    b as i32,
+                    if inject_dflash_ctx { 1 } else { 0 },
+                )
+            };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (accepted_lens, inject_dflash_ctx);
             Err(CudaError::NotAvailable)
         }
     }

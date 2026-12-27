@@ -142,6 +142,11 @@ enum Commands {
         kv_dtype: CliKvDtype,
         #[arg(long, default_value_t = false)]
         no_pico12: bool,
+        /// R222: Verify & benchmark ragged multi-seq linear speculative decoding (C=1..8, mixed LoRA & K_i, forced rollback)
+        #[arg(long, default_value_t = false)]
+        spec: bool,
+        #[arg(long)]
+        drafter_dir: Option<PathBuf>,
     },
     /// Apples-to-apples R10+R11+R12 benchmark vs cfkydev SGLang (Code/Math/JSON/Prose, M=1 CUDA Graph vs
     /// adaptive DFlash2+SAM, strict greedy parity check, Base + tyche + code-review Multi-LoRA & swap).
@@ -531,6 +536,8 @@ fn main() -> anyhow::Result<()> {
             max_seq_len,
             kv_dtype,
             no_pico12,
+            spec,
+            drafter_dir,
         } => {
             use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
             use runtime::ParallelLoraRequest;
@@ -545,6 +552,11 @@ fn main() -> anyhow::Result<()> {
                 CliKvDtype::Kv12s => KvDtype::Kv12S,
             };
             let mut rt = InklingEngineRuntime::load_multi_ex(&model_dir, &req, !no_pico12)?;
+            if spec {
+                let ddir = drafter_dir.unwrap_or_else(|| PathBuf::from(runtime::DEFAULT_DFLASH2_V5_DIR));
+                let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
+                rt.load_dflash_auto(&model_dir, Some(ddir.as_path()), None, drafter_ctx_cap)?;
+            }
             for spec in &adapters {
                 let (alias, path) = spec
                     .split_once('=')
@@ -733,6 +745,94 @@ fn main() -> anyhow::Result<()> {
                 );
                 if same_diffs > 0 || distinct_outputs < 2 {
                     all_ok = false;
+                }
+            }
+            if spec {
+                println!("=== R222: MULTI-SEQ SPECULATIVE PARITY (MIXED K_i + FORCED ROLLBACK + T=47/48/64) & THROUGHPUT ===");
+                // Ensure independent base-model requests are tested even when no adapters are loaded.
+                let mut pool: Vec<ParallelLoraRequest> = specs.clone();
+                for (pi, ptxt) in prompts.iter().enumerate() {
+                    if pool.len() >= 4 {
+                        break;
+                    }
+                    let pt = encode(&rt, ptxt)?;
+                    if !pool.iter().any(|r| r.adapter_slot == -1 && r.prompt_tokens == pt) {
+                        let r = ParallelLoraRequest {
+                            label: format!("base-p{}", pi),
+                            prompt_tokens: pt,
+                            adapter_slot: -1,
+                            max_new_tokens,
+                            ignore_eos: true,
+                        };
+                        let m1_ref = rt.generate_greedy_graph_stream(&r.prompt_tokens, r.max_new_tokens, -1, true, None, &mut |_| true)?;
+                        solo_truth.insert((-1, r.prompt_tokens.clone()), m1_ref.generated_tokens);
+                        pool.push(r);
+                    }
+                }
+                let mut spec_cfgs: Vec<(&str, Vec<ParallelLoraRequest>, Option<Vec<usize>>, Option<usize>)> = Vec::new();
+                spec_cfgs.push(("C=1 spec (K=5)", vec![pool[0].clone()], Some(vec![5]), None));
+                if max_concurrent_seqs >= 2 && pool.len() >= 2 {
+                    spec_cfgs.push(("C=2 spec mixed-K [0,5]", vec![pool[0].clone(), pool[1].clone()], Some(vec![0, 5]), None));
+                    spec_cfgs.push(("C=2 spec rollback [3,5]", vec![pool[0].clone(), pool[1].clone()], Some(vec![3, 5]), Some(2)));
+                }
+                if max_concurrent_seqs >= 4 && pool.len() >= 2 {
+                    let mut v4 = Vec::new();
+                    for k in 0..4 {
+                        let mut r = pool[k % pool.len()].clone();
+                        r.label = format!("sc4-{}-{}", k, r.label);
+                        v4.push(r);
+                    }
+                    spec_cfgs.push(("C=4 spec mixed-K [0,2,3,5]", v4.clone(), Some(vec![0, 2, 3, 5]), None));
+                    spec_cfgs.push(("C=4 spec rollback [3,3,3,3]", v4.clone(), Some(vec![3, 3, 3, 3]), Some(2)));
+                    spec_cfgs.push(("C=4 spec auto", v4, None, None));
+                }
+                if max_concurrent_seqs >= 8 && pool.len() >= 2 {
+                    let mut v8 = Vec::new();
+                    for k in 0..8 {
+                        let mut r = pool[k % pool.len()].clone();
+                        r.label = format!("sc8-{}-{}", k, r.label);
+                        v8.push(r);
+                    }
+                    spec_cfgs.push(("C=8 spec mixed-K", v8.clone(), Some(vec![0, 2, 3, 5, 1, 4, 2, 5]), None));
+                    spec_cfgs.push(("C=8 spec K=3 (T=32)", v8.clone(), Some(vec![3; 8]), None));
+                    spec_cfgs.push(("C=8 spec T=47", v8.clone(), Some(vec![5, 5, 5, 5, 5, 5, 5, 4]), None));
+                    spec_cfgs.push(("C=8 spec K=5 (T=48)", v8.clone(), Some(vec![5; 8]), None));
+                    spec_cfgs.push(("C=8 spec K=7 (T=64)", v8, Some(vec![7; 8]), None));
+                }
+                for (cname, batch, klens, forced_rb) in spec_cfgs {
+                    let warm: Vec<ParallelLoraRequest> = batch
+                        .iter()
+                        .map(|r| {
+                            let mut w = r.clone();
+                            w.max_new_tokens = 12;
+                            w
+                        })
+                        .collect();
+                    let _ = rt.generate_parallel_multi_lora_spec_batch(&warm, klens.as_deref(), forced_rb)?;
+                    let _ = rt.generate_parallel_multi_lora_spec_batch(&warm, klens.as_deref(), forced_rb)?;
+                    let t0 = std::time::Instant::now();
+                    let outs = rt.generate_parallel_multi_lora_spec_batch(&batch, klens.as_deref(), forced_rb)?;
+                    let wall_s = t0.elapsed().as_secs_f64().max(1e-6);
+                    let total_dec_toks: usize = outs.iter().map(|o| o.generated_tokens.len().saturating_sub(1)).sum();
+                    let max_dec_s = outs.iter().map(|o| o.decode_ms).fold(0.0f64, f64::max) / 1000.0;
+                    let dec_agg_tps = total_dec_toks as f64 / max_dec_s.max(1e-6);
+                    let mut diffs = 0usize;
+                    for (req_i, out_i) in batch.iter().zip(outs.iter()) {
+                        let truth = &solo_truth[&(req_i.adapter_slot, req_i.prompt_tokens.clone())];
+                        if out_i.generated_tokens != *truth {
+                            diffs += 1;
+                            let first_diff = truth.iter().zip(out_i.generated_tokens.iter()).position(|(a, b)| a != b);
+                            println!("    [SPEC DIFF] {} vs M=1 forward_batch: first_diff={:?}", out_i.label, first_diff);
+                        }
+                    }
+                    if diffs > 0 { all_ok = false; }
+                    let (max_cnt, max_slots, ovf_sum) = rt.gpu.kv12s_spill_stats();
+                    if ovf_sum != 0 { all_ok = false; }
+                    println!(
+                        "  [SPEC  {:26}] B={} dec_agg={:6.2} tok/s (wall={:.1}ms, per_seq={:5.2}) | parity_diffs={} | kv12s_spill={}/{}(ovf={})",
+                        cname, batch.len(), dec_agg_tps, wall_s * 1000.0,
+                        dec_agg_tps / batch.len() as f64, diffs, max_cnt, max_slots, ovf_sum
+                    );
                 }
             }
             if !all_ok {

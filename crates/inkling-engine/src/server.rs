@@ -9,7 +9,7 @@
 //!   - `POST /v1/completions` (exact String / `Vec<u32>` prompt, true token-streaming SSE, `ignore_eos`, `cache_salt`)
 //!   - `POST /v1/chat/completions` (per-request adapter routing, Inkling chat template, true token-streaming SSE, `ignore_eos`, `cache_salt`)
 
-use crate::runtime::{InklingEngineRuntime, StreamGenResult};
+use crate::runtime::{InklingEngineRuntime, RollingSuffixMatcher, StreamGenResult};
 use crate::scheduler::MultiLoraScheduler;
 use anyhow::Result;
 use inkling_core::budget::{MemoryBudgetPlan, MemoryBudgetRequest};
@@ -223,6 +223,52 @@ fn pf_idle_chunk_cap() -> usize {
         let env = std::env::var("INKLING_PF_IDLE_CHUNK").ok();
         clamp_pf_chunk(env.as_deref(), 2048)
     })
+}
+
+fn ms_spec_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_DISABLE_MS_SPEC")
+            .ok()
+            .as_deref()
+            != Some("1")
+    })
+}
+
+fn ms_spec_draft_k(batch_size: usize) -> usize {
+    static K_C2: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static K_C4: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static K_C6: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static K_C8: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let parse = |name: &str, def: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(def)
+            .min(7)
+    };
+    if batch_size <= 2 {
+        *K_C2.get_or_init(|| parse("INKLING_MS_SPEC_K_C2", 5))
+    } else if batch_size <= 4 {
+        *K_C4.get_or_init(|| parse("INKLING_MS_SPEC_K_C4", 2))
+    } else if batch_size <= 6 {
+        *K_C6.get_or_init(|| parse("INKLING_MS_SPEC_K_C6", 0))
+    } else {
+        *K_C8.get_or_init(|| parse("INKLING_MS_SPEC_K_C8", 0))
+    }
+}
+
+fn ms_spec_max_l_for_pos(pos: usize, desired_l: usize, max_kv_toks: usize) -> usize {
+    if pos >= max_kv_toks {
+        return 1;
+    }
+    let mut limit = desired_l.clamp(1, 8).min(max_kv_toks - pos);
+    for boundary in [1024usize, 16384usize] {
+        if pos < boundary && pos + limit > boundary {
+            limit = boundary - pos;
+        }
+    }
+    limit.max(1)
 }
 
 fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
@@ -1084,11 +1130,17 @@ fn engine_worker(
         t_dec: Instant,
         first_emitted: usize,
         cached_prompt_tokens: usize,
+        dflash_valid: bool,
+        history: Vec<u32>,
+        sam: RollingSuffixMatcher,
         event_tx: mpsc::Sender<GenEvent>,
         client_closed: Arc<AtomicBool>,
     }
 
     let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+    let ms_global_cap = rt.gpu.dflash_ms_global_cap();
+    let max_kv_toks = (rt.budget.allocated_global_kv_pages as usize) * PAGE_SIZE;
+    let use_ms_spec = ms_spec_enabled() && rt.dflash_loaded && ms_global_cap > 0;
     let mut pending_gen: VecDeque<GenJob> = VecDeque::new();
     let mut pending_lp: VecDeque<(Vec<u32>, i32, mpsc::Sender<Result<Vec<Option<f32>>>>)> = VecDeque::new();
     let mut prefilling: VecDeque<PrefillingSeq> = VecDeque::new();
@@ -1249,6 +1301,13 @@ fn engine_worker(
                                 sched.reset_if_empty();
                             } else {
                                 let emitted = res.generated_tokens.len();
+                                let mut history = Vec::with_capacity(job.prompt_ids.len() + emitted);
+                                history.extend_from_slice(&job.prompt_ids);
+                                history.extend_from_slice(&res.generated_tokens);
+                                let mut sam = RollingSuffixMatcher::new();
+                                if use_ms_spec {
+                                    sam.sync_before_query_with_digits(&history, &rt.digit_codec);
+                                }
                                 active.push(ActiveSeq {
                                     seq_id,
                                     seq_slot,
@@ -1264,6 +1323,9 @@ fn engine_worker(
                                     t_dec: Instant::now(),
                                     first_emitted: emitted,
                                     cached_prompt_tokens: res.cached_prompt_tokens,
+                                    dflash_valid: use_ms_spec && yield_pos <= ms_global_cap,
+                                    history,
+                                    sam,
                                     event_tx: job.event_tx,
                                     client_closed: job.client_closed,
                                 });
@@ -1381,7 +1443,235 @@ fn engine_worker(
         }
 
         // 1. Decode step across all currently ready sequences (keeps TTFT/ITL crisp during prefill!).
-        if !active.is_empty() {
+        // R222: Batched Linear Speculative Decoding (C >= 1) via ragged shared-KV verify + accepted-only commit!
+        // Bypass to un-speculated forward_multi_seq when ms_spec_draft_k(B) == 0 (empirically faster at C >= 6
+        // until batched multi-seq drafting removes sequential drafter overhead).
+        if !active.is_empty() && use_ms_spec && ms_spec_draft_k(active.len()) > 0 {
+            let mut step_items: Vec<ActiveSeq> = Vec::with_capacity(active.len());
+            for item in active.drain(..) {
+                if item.client_closed.load(Ordering::Acquire) {
+                    let _ = sched.finish_sequence(item.seq_id);
+                    continue;
+                }
+                step_items.push(item);
+            }
+            if !step_items.is_empty() {
+                let b = step_items.len();
+                let base_k = if prefilling.is_empty() { ms_spec_draft_k(b) } else { 0 };
+                let mut toks: Vec<u32> = Vec::with_capacity(64);
+                let mut sslots: Vec<i32> = Vec::with_capacity(b);
+                let mut seg_starts: Vec<usize> = Vec::with_capacity(b);
+                let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
+                let mut pos_bases: Vec<usize> = Vec::with_capacity(b);
+                let mut aslots: Vec<i32> = Vec::with_capacity(b);
+                let mut draft_err: Option<String> = None;
+
+                for (i, item) in step_items.iter_mut().enumerate() {
+                    let seg_start = toks.len();
+                    let tokens_left = item.max_tokens.saturating_sub(item.out.len()).max(1);
+                    let reserve_rest = b - 1 - i;
+                    let max_t_here = 64usize.saturating_sub(toks.len() + reserve_rest).max(1);
+                    let desired_l = (1 + base_k).min(tokens_left).min(max_t_here).min(8);
+                    let max_l = ms_spec_max_l_for_pos(item.pos, desired_l, max_kv_toks);
+
+                    let mut seg_len = 1usize;
+                    if max_l > 1 {
+                        item.sam.sync_before_query_with_digits(&item.history, &rt.digit_codec);
+                        if let Some((sam_draft, slen)) = item.sam.match_draft_16(&item.history, item.next_tok, max_l) {
+                            let eff = slen.min(max_l).max(1);
+                            toks.extend_from_slice(&sam_draft[..eff]);
+                            seg_len = eff;
+                        } else if let Some((rec_draft, slen)) = item.sam.match_repeating_record_16(
+                            &item.history,
+                            item.next_tok,
+                            &rt.digit_codec,
+                            max_l,
+                        ) {
+                            let eff = slen.min(max_l).max(1);
+                            toks.extend_from_slice(&rec_draft[..eff]);
+                            seg_len = eff;
+                        } else if item.dflash_valid && item.pos + max_l <= ms_global_cap {
+                            match rt.gpu.draft_block8_conf_seq(item.seq_slot, true, item.next_tok, item.pos) {
+                                Ok((draft8, _margin)) => {
+                                    if draft8[0] != item.next_tok {
+                                        draft_err = Some(format!(
+                                            "drafter anchor mismatch (got {}, expected {})",
+                                            draft8[0], item.next_tok
+                                        ));
+                                        break;
+                                    }
+                                    toks.extend_from_slice(&draft8[..max_l]);
+                                    seg_len = max_l;
+                                }
+                                Err(e) => {
+                                    draft_err = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        } else {
+                            toks.push(item.next_tok);
+                        }
+                    } else {
+                        toks.push(item.next_tok);
+                    }
+                    sslots.push(item.seq_slot);
+                    seg_starts.push(seg_start);
+                    seg_lens.push(seg_len);
+                    pos_bases.push(item.pos);
+                    aslots.push(item.adapter_slot);
+                }
+
+                if let Some(msg) = draft_err {
+                    for item in step_items {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after draft error: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                    continue;
+                }
+
+                let t_total = toks.len();
+                let mut argmax = vec![0u32; t_total];
+                if let Err(e) = rt.gpu.forward_multi_seq_spec(
+                    &toks,
+                    &sslots,
+                    &seg_starts,
+                    &seg_lens,
+                    &pos_bases,
+                    &aslots,
+                    true,
+                    Some(&mut argmax),
+                ) {
+                    let msg = e.to_string();
+                    for item in step_items {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after ms spec verify error: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                    continue;
+                }
+
+                let mut commit_lens = vec![0usize; b];
+                let mut post_items: Vec<(ActiveSeq, Vec<u32>, usize, u32, bool)> = Vec::with_capacity(b);
+                for (i, mut item) in step_items.into_iter().enumerate() {
+                    let ss = seg_starts[i];
+                    let sl = seg_lens[i];
+                    let mut emitted = Vec::with_capacity(sl);
+                    let mut finished = false;
+                    let mut next_tok = item.next_tok;
+                    for j in 0..sl {
+                        let pred = argmax[ss + j];
+                        emitted.push(pred);
+                        next_tok = pred;
+                        if !item.ignore_eos && pred == eos {
+                            item.hit_eos = true;
+                            finished = true;
+                            break;
+                        }
+                        if item.out.len() + emitted.len() >= item.max_tokens {
+                            finished = true;
+                            break;
+                        }
+                        if j + 1 < sl && pred == toks[ss + j + 1] {
+                            continue;
+                        }
+                        break;
+                    }
+                    let accepted = emitted.len().max(1);
+                    let commit_n = if finished || item.client_closed.load(Ordering::Acquire) {
+                        0
+                    } else {
+                        accepted
+                    };
+                    if commit_n > 0 {
+                        let old_pages = sched.kv.get_sequence(item.seq_id).unwrap().global_blocks.len();
+                        match sched.append_tokens(item.seq_id, item.adapter_id, commit_n) {
+                            Ok(updated) => {
+                                if updated.len() > old_pages {
+                                    let pvec = updated.to_vec();
+                                    if let Err(e) = rt.gpu.set_seq_block_table(item.seq_slot, &pvec) {
+                                        let _ = sched.finish_sequence(item.seq_id);
+                                        let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
+                                        commit_lens[i] = 0;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = sched.finish_sequence(item.seq_id);
+                                let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
+                                commit_lens[i] = 0;
+                                continue;
+                            }
+                        }
+                    }
+                    commit_lens[i] = commit_n;
+                    post_items.push((item, emitted, accepted, next_tok, finished));
+                }
+
+                if let Err(e) = rt.gpu.commit_multi_seq_spec(&commit_lens, true) {
+                    let msg = e.to_string();
+                    for (item, _, _, _, _) in post_items {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after ms spec commit error: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                    continue;
+                }
+
+                for (mut item, emitted, accepted, next_tok, finished) in post_items {
+                    if item.client_closed.load(Ordering::Acquire) {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        continue;
+                    }
+                    item.out.extend_from_slice(&emitted);
+                    item.history.extend_from_slice(&emitted);
+                    item.pos += accepted;
+                    item.next_tok = next_tok;
+                    item.dflash_valid &= item.pos <= ms_global_cap;
+                    if item.event_tx.send(GenEvent::Tokens(emitted)).is_err() {
+                        let _ = sched.finish_sequence(item.seq_id);
+                        continue;
+                    }
+                    if finished || item.out.len() >= item.max_tokens || item.hit_eos {
+                        let dec_s = item.t_dec.elapsed().as_secs_f64().max(1e-6);
+                        let post_toks = item.out.len().saturating_sub(item.first_emitted);
+                        let decode_tps = post_toks as f64 / dec_s;
+                        let _ = sched.finish_sequence(item.seq_id);
+                        let _ = item.event_tx.send(GenEvent::Done(StreamGenResult {
+                            generated_tokens: item.out,
+                            ttft_ms: item.ttft_ms,
+                            decode_tps,
+                            mean_accept_len: None,
+                            mean_verify_m: None,
+                            sam_hits: 0,
+                            ext_hits: 0,
+                            mean_draft_ms: 0.0,
+                            mean_verify_ms: 0.0,
+                            cached_prompt_tokens: item.cached_prompt_tokens,
+                            hit_eos: item.hit_eos,
+                        }));
+                    } else {
+                        active.push(item);
+                    }
+                }
+            }
+        } else if !active.is_empty() {
             let mut toks = Vec::with_capacity(active.len());
             let mut sslots = Vec::with_capacity(active.len());
             let mut positions = Vec::with_capacity(active.len());
@@ -1436,6 +1726,8 @@ fn engine_worker(
                 for (i, mut item) in step_items.into_iter().enumerate() {
                     let tok = argmax[i];
                     item.out.push(tok);
+                    item.history.push(tok);
+                    item.dflash_valid = false;
                     item.pos += 1;
                     item.next_tok = tok;
                     if !item.ignore_eos && tok == eos {
@@ -1491,7 +1783,70 @@ fn engine_worker(
             let mut pf_err: Option<String> = None;
             let mut ready_first: Option<u32> = None;
 
-            if n.saturating_sub(pf.prefill_pos) >= 17 {
+            if use_ms_spec {
+                // Preserve exact sequential decode arithmetic for short prompt tails (<= 16 tokens)
+                // while still injecting 4-tap drafter context for every prompt token [0..n).
+                if n.saturating_sub(pf.prefill_pos) >= 17 {
+                    let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
+                    let end = pf.prefill_pos + chunk;
+                    if let Err(e) = rt.gpu.prefill_seq_chunk_ex(
+                        pf.seq_slot,
+                        &pf.prompt_ids[pf.prefill_pos..end],
+                        pf.prefill_pos,
+                        pf.adapter_slot,
+                        true,
+                    ) {
+                        pf_err = Some(e.to_string());
+                    } else {
+                        pf.prefill_pos = end;
+                    }
+                } else {
+                    let mut steps = 0usize;
+                    while pf.prefill_pos < n - 1 && steps < tail_cap {
+                        if pf.client_closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err(e) = rt.gpu.forward_multi_seq_spec(
+                            &[pf.prompt_ids[pf.prefill_pos]],
+                            &[pf.seq_slot],
+                            &[0],
+                            &[1],
+                            &[pf.prefill_pos],
+                            &[pf.adapter_slot],
+                            false,
+                            None,
+                        ) {
+                            pf_err = Some(e.to_string());
+                            break;
+                        }
+                        if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], true) {
+                            pf_err = Some(e.to_string());
+                            break;
+                        }
+                        pf.prefill_pos += 1;
+                        steps += 1;
+                    }
+                    if pf_err.is_none() && !pf.client_closed.load(Ordering::Acquire) && pf.prefill_pos == n - 1 {
+                        let mut first = [0u32; 1];
+                        if let Err(e) = rt.gpu.forward_multi_seq_spec(
+                            &[pf.prompt_ids[n - 1]],
+                            &[pf.seq_slot],
+                            &[0],
+                            &[1],
+                            &[n - 1],
+                            &[pf.adapter_slot],
+                            true,
+                            Some(&mut first),
+                        ) {
+                            pf_err = Some(e.to_string());
+                        } else if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], true) {
+                            pf_err = Some(e.to_string());
+                        } else {
+                            ready_first = Some(first[0]);
+                        }
+                    }
+                }
+            } else if n.saturating_sub(pf.prefill_pos) >= 17 {
                 let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
                 let end = pf.prefill_pos + chunk;
                 if let Err(e) = rt.gpu.prefill_seq_chunk(
@@ -1582,6 +1937,13 @@ fn engine_worker(
                         hit_eos,
                     }));
                 } else {
+                    let mut history = Vec::with_capacity(pf.prompt_ids.len() + 1);
+                    history.extend_from_slice(&pf.prompt_ids);
+                    history.push(first_tok);
+                    let mut sam = RollingSuffixMatcher::new();
+                    if use_ms_spec {
+                        sam.sync_before_query_with_digits(&history, &rt.digit_codec);
+                    }
                     active.push(ActiveSeq {
                         seq_id: pf.seq_id,
                         seq_slot: pf.seq_slot,
@@ -1597,6 +1959,9 @@ fn engine_worker(
                         t_dec: Instant::now(),
                         first_emitted: 1,
                         cached_prompt_tokens: 0,
+                        dflash_valid: use_ms_spec && n <= ms_global_cap,
+                        history,
+                        sam,
                         event_tx: pf.event_tx,
                         client_closed: pf.client_closed,
                     });

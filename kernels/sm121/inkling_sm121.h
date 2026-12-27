@@ -280,6 +280,7 @@ int inkling_runtime_reset_kv(void* handle);
 int inkling_runtime_reset_seq_state(void* handle, int seq_slot);
 int inkling_runtime_set_seq_block_table(void* handle, int seq_slot, const int32_t* pages_host, int num_pages);
 int inkling_runtime_prefill_seq_chunk(void* handle, int seq_slot, const int32_t* tokens_host, int count, int pos_base, int adapter_slot);
+int inkling_runtime_prefill_seq_chunk_ex(void* handle, int seq_slot, const int32_t* tokens_host, int count, int pos_base, int adapter_slot, int inject_dflash_ctx);
 int inkling_runtime_forward_multi_seq(
     void* handle,
     const int32_t* tokens_host,
@@ -289,6 +290,35 @@ int inkling_runtime_forward_multi_seq(
     int B,
     int compute_logits,
     int32_t* out_argmax_host
+);
+int inkling_runtime_dflash_ms_global_cap(void* handle);
+int inkling_runtime_draft_block8_conf_seq(
+    void* handle,
+    int seq_slot,
+    int ms_mode,
+    int anchor_tok,
+    int anchor_pos,
+    int32_t* out_draft8_host,
+    float* out_mean_margin_host
+);
+int inkling_runtime_forward_multi_seq_spec(
+    void* handle,
+    const int32_t* tokens_host,
+    const int32_t* seq_slots_host,
+    const int32_t* seg_starts_host,
+    const int32_t* seg_lens_host,
+    const int32_t* pos_bases_host,
+    const int32_t* adapter_slots_host,
+    int B,
+    int T,
+    int compute_logits,
+    int32_t* out_argmax_host
+);
+int inkling_runtime_commit_multi_seq_spec(
+    void* handle,
+    const int32_t* accepted_lens_host,
+    int B,
+    int inject_dflash_ctx
 );
 int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot);
 int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot);

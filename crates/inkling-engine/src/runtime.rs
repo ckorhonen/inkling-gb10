@@ -3634,6 +3634,332 @@ impl InklingEngineRuntime {
         Ok(results.into_iter().map(|o| o.expect("all requests finished")).collect())
     }
 
+    /// R222: Verify & benchmark ragged multi-sequence linear speculative decoding
+    /// (`forward_multi_seq_spec` + accepted-only `commit_multi_seq_spec`) with mixed LoRAs,
+    /// mixed draft lengths `K_i` (including `0` and forced mismatch/rollback continuations).
+    pub fn generate_parallel_multi_lora_spec_batch(
+        &mut self,
+        requests: &[ParallelLoraRequest],
+        draft_lens_override: Option<&[usize]>,
+        force_mismatch_every: Option<usize>,
+    ) -> Result<Vec<ParallelLoraResult>> {
+        use crate::scheduler::MultiLoraScheduler;
+        anyhow::ensure!(!requests.is_empty(), "parallel spec batch must be non-empty");
+        anyhow::ensure!(
+            requests.len() <= self.max_concurrent_seqs,
+            "batch size {} exceeds max_concurrent_seqs {}",
+            requests.len(),
+            self.max_concurrent_seqs
+        );
+        self.prefix_cache.invalidate_all();
+        self.gpu.reset_kv()?;
+
+        let mut req_budget = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
+        req_budget.min_global_kv_tokens = (self.budget.allocated_global_kv_pages as usize * 128) as u64;
+        req_budget.max_global_kv_tokens = Some(req_budget.min_global_kv_tokens);
+        req_budget.max_concurrent_seqs = self.max_concurrent_seqs as u32;
+        req_budget.max_resident_loras = self.max_lora_slots as u32;
+        req_budget.kv_dtype = self.budget.kv_dtype;
+        let mut sched = MultiLoraScheduler::new(&req_budget)?;
+
+        struct ActiveSpecItem {
+            idx: usize,
+            seq_id: u64,
+            seq_slot: i32,
+            adapter_slot: i32,
+            adapter_id: Option<u32>,
+            pos: usize,
+            next_tok: u32,
+            max_new_tokens: usize,
+            ignore_eos: bool,
+            out: Vec<u32>,
+            hit_eos: bool,
+            t_start: Instant,
+            dflash_valid: bool,
+            draft_k: usize,
+            history: Vec<u32>,
+            sam: RollingSuffixMatcher,
+        }
+
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+        let ms_global_cap = self.gpu.dflash_ms_global_cap();
+        let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
+        let use_dflash = self.dflash_loaded && ms_global_cap > 0;
+        let mut active: Vec<ActiveSpecItem> = Vec::with_capacity(requests.len());
+        let mut results: Vec<Option<ParallelLoraResult>> = vec![None; requests.len()];
+
+        let make_desc = |slot: i32| -> Option<AdapterDescriptor> {
+            if slot < 0 {
+                return None;
+            }
+            Some(AdapterDescriptor {
+                id: (slot + 1) as u32,
+                name: format!("slot-{}", slot),
+                num_modules: 264,
+                attn_rank: 64,
+                ctrl_rank: 16,
+                size_bytes: Inkling2Config::DEFAULT_LORA_ADAPTER_BYTES,
+            })
+        };
+
+        for (idx, r) in requests.iter().enumerate() {
+            anyhow::ensure!(!r.prompt_tokens.is_empty(), "request {} prompt must be non-empty", r.label);
+            anyhow::ensure!(
+                r.adapter_slot >= -1 && r.adapter_slot < self.max_lora_slots as i32,
+                "invalid adapter_slot {} for request {}",
+                r.adapter_slot, r.label
+            );
+            let desc = make_desc(r.adapter_slot);
+            let adapter_id = desc.as_ref().map(|d| d.id);
+            let seq_id = sched.admit_sequence(desc, r.prompt_tokens.len())?;
+            let st = sched.kv.get_sequence(seq_id).unwrap();
+            let seq_slot = st.swa_slot as i32;
+            let pages = st.global_blocks.clone();
+            self.gpu.reset_seq_state(seq_slot)?;
+            self.gpu.set_seq_block_table(seq_slot, &pages)?;
+
+            let t_start = Instant::now();
+            let n = r.prompt_tokens.len();
+            let mut pos = 0usize;
+            while n.saturating_sub(pos) >= 65 {
+                let chunk = (n - 1 - pos).min(pf_max_chunk());
+                self.gpu.prefill_seq_chunk_ex(
+                    seq_slot,
+                    &r.prompt_tokens[pos..pos + chunk],
+                    pos,
+                    r.adapter_slot,
+                    use_dflash,
+                )?;
+                pos += chunk;
+            }
+            while pos < n - 1 {
+                self.gpu.forward_multi_seq_spec(
+                    &[r.prompt_tokens[pos]],
+                    &[seq_slot],
+                    &[0],
+                    &[1],
+                    &[pos],
+                    &[r.adapter_slot],
+                    false,
+                    None,
+                )?;
+                self.gpu.commit_multi_seq_spec(&[1], use_dflash)?;
+                pos += 1;
+            }
+            let mut first = [0u32; 1];
+            self.gpu.forward_multi_seq_spec(
+                &[r.prompt_tokens[n - 1]],
+                &[seq_slot],
+                &[0],
+                &[1],
+                &[n - 1],
+                &[r.adapter_slot],
+                true,
+                Some(&mut first),
+            )?;
+            self.gpu.commit_multi_seq_spec(&[1], use_dflash)?;
+            let mut out = Vec::with_capacity(r.max_new_tokens.min(MAX_OUTPUT_VEC_PREALLOC));
+            let mut hit_eos = false;
+            if r.max_new_tokens > 0 {
+                out.push(first[0]);
+                hit_eos = !r.ignore_eos && first[0] == eos;
+            }
+            let draft_k = draft_lens_override
+                .and_then(|s| s.get(idx).copied())
+                .unwrap_or_else(|| if requests.len() <= 2 { 5 } else if requests.len() <= 6 { 3 } else { 5 })
+                .min(7);
+            if out.len() >= r.max_new_tokens || hit_eos {
+                let wall_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                results[idx] = Some(ParallelLoraResult {
+                    label: r.label.clone(),
+                    adapter_slot: r.adapter_slot,
+                    per_seq_tps: if out.len() > 1 { (out.len() - 1) as f64 / (wall_ms / 1000.0).max(1e-6) } else { 0.0 },
+                    prefill_ms: wall_ms,
+                    decode_ms: 0.0,
+                    generated_tokens: out,
+                    hit_eos,
+                    wall_ms,
+                });
+                sched.finish_sequence(seq_id)?;
+            } else {
+                let mut history = Vec::with_capacity(n + r.max_new_tokens.min(MAX_OUTPUT_VEC_PREALLOC));
+                history.extend_from_slice(&r.prompt_tokens);
+                history.push(first[0]);
+                let mut sam = RollingSuffixMatcher::new();
+                sam.sync_before_query_with_digits(&history, &self.digit_codec);
+                active.push(ActiveSpecItem {
+                    idx,
+                    seq_id,
+                    seq_slot,
+                    adapter_slot: r.adapter_slot,
+                    adapter_id,
+                    pos: n,
+                    next_tok: first[0],
+                    max_new_tokens: r.max_new_tokens,
+                    ignore_eos: r.ignore_eos,
+                    out,
+                    hit_eos,
+                    t_start,
+                    dflash_valid: use_dflash && n <= ms_global_cap,
+                    draft_k,
+                    history,
+                    sam,
+                });
+            }
+        }
+
+        let t_decode_all = Instant::now();
+        let mut prefill_ms_map = vec![0.0f64; requests.len()];
+        for item in &active {
+            prefill_ms_map[item.idx] = item.t_start.elapsed().as_secs_f64() * 1000.0;
+        }
+        let mut step_num = 0usize;
+
+        while !active.is_empty() {
+            step_num += 1;
+            let b = active.len();
+            let mut toks: Vec<u32> = Vec::with_capacity(64);
+            let mut sslots: Vec<i32> = Vec::with_capacity(b);
+            let mut seg_starts: Vec<usize> = Vec::with_capacity(b);
+            let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
+            let mut pos_bases: Vec<usize> = Vec::with_capacity(b);
+            let mut aslots: Vec<i32> = Vec::with_capacity(b);
+
+            for (i, item) in active.iter_mut().enumerate() {
+                let seg_start = toks.len();
+                let tokens_left = item.max_new_tokens.saturating_sub(item.out.len()).max(1);
+                let reserve_rest = b - 1 - i;
+                let max_t_here = 64usize.saturating_sub(toks.len() + reserve_rest).max(1);
+                let mut max_l = (1 + item.draft_k).min(tokens_left).min(max_t_here).min(8);
+                max_l = max_l.min(max_kv_toks.saturating_sub(item.pos)).max(1);
+                for boundary in [1024usize, 16384usize] {
+                    if item.pos < boundary && item.pos + max_l > boundary {
+                        max_l = (boundary - item.pos).max(1);
+                    }
+                }
+                let mut seg_len = 1usize;
+                if max_l > 1 {
+                    if force_mismatch_every.map_or(false, |ev| ev > 0 && step_num % ev == 0) {
+                        toks.push(item.next_tok);
+                        for j in 1..max_l {
+                            // Alternate distinct sentinel token IDs unlikely to match any prediction
+                            // to stress rollback & accepted-only commit!
+                            toks.push(if j % 2 == 1 { 199_991 } else { 199_993 });
+                        }
+                        seg_len = max_l;
+                    } else {
+                        item.sam.sync_before_query_with_digits(&item.history, &self.digit_codec);
+                        if let Some((sam_draft, slen)) = item.sam.match_draft_16(&item.history, item.next_tok, max_l) {
+                            let eff = slen.min(max_l).max(1);
+                            toks.extend_from_slice(&sam_draft[..eff]);
+                            seg_len = eff;
+                        } else if item.dflash_valid && item.pos + max_l <= ms_global_cap {
+                            let (draft8, _margin) = self.gpu.draft_block8_conf_seq(item.seq_slot, true, item.next_tok, item.pos)?;
+                            anyhow::ensure!(
+                                draft8[0] == item.next_tok,
+                                "drafter anchor mismatch (got {}, expected {})",
+                                draft8[0],
+                                item.next_tok
+                            );
+                            toks.extend_from_slice(&draft8[..max_l]);
+                            seg_len = max_l;
+                        } else {
+                            toks.push(item.next_tok);
+                        }
+                    }
+                } else {
+                    toks.push(item.next_tok);
+                }
+                sslots.push(item.seq_slot);
+                seg_starts.push(seg_start);
+                seg_lens.push(seg_len);
+                pos_bases.push(item.pos);
+                aslots.push(item.adapter_slot);
+            }
+
+            let t_total = toks.len();
+            let mut argmax = vec![0u32; t_total];
+            self.gpu.forward_multi_seq_spec(
+                &toks, &sslots, &seg_starts, &seg_lens, &pos_bases, &aslots, true, Some(&mut argmax),
+            )?;
+
+            let mut commit_lens = vec![0usize; b];
+            let mut post: Vec<(ActiveSpecItem, Vec<u32>, usize, u32, bool)> = Vec::with_capacity(b);
+            for (i, mut item) in active.into_iter().enumerate() {
+                let ss = seg_starts[i];
+                let sl = seg_lens[i];
+                let mut emitted = Vec::with_capacity(sl);
+                let mut finished = false;
+                let mut next_tok = item.next_tok;
+                for j in 0..sl {
+                    let pred = argmax[ss + j];
+                    emitted.push(pred);
+                    next_tok = pred;
+                    if !item.ignore_eos && pred == eos {
+                        item.hit_eos = true;
+                        finished = true;
+                        break;
+                    }
+                    if item.out.len() + emitted.len() >= item.max_new_tokens {
+                        finished = true;
+                        break;
+                    }
+                    if j + 1 < sl && pred == toks[ss + j + 1] {
+                        continue;
+                    }
+                    break;
+                }
+                let accepted = emitted.len().max(1);
+                let commit_n = if finished { 0 } else { accepted };
+                if commit_n > 0 {
+                    let old_pages = sched.kv.get_sequence(item.seq_id).unwrap().global_blocks.len();
+                    let updated = sched.append_tokens(item.seq_id, item.adapter_id, commit_n)?;
+                    if updated.len() > old_pages {
+                        let pvec = updated.to_vec();
+                        self.gpu.set_seq_block_table(item.seq_slot, &pvec)?;
+                    }
+                }
+                commit_lens[i] = commit_n;
+                post.push((item, emitted, accepted, next_tok, finished));
+            }
+            self.gpu.commit_multi_seq_spec(&commit_lens, use_dflash)?;
+
+            let mut still_active = Vec::with_capacity(b);
+            for (mut item, emitted, accepted, next_tok, finished) in post {
+                item.out.extend_from_slice(&emitted);
+                item.history.extend_from_slice(&emitted);
+                item.pos += accepted;
+                item.next_tok = next_tok;
+                item.dflash_valid &= item.pos <= ms_global_cap;
+                if finished || item.out.len() >= item.max_new_tokens || item.hit_eos {
+                    let wall_ms = item.t_start.elapsed().as_secs_f64() * 1000.0;
+                    let decode_ms = t_decode_all.elapsed().as_secs_f64() * 1000.0;
+                    results[item.idx] = Some(ParallelLoraResult {
+                        label: requests[item.idx].label.clone(),
+                        adapter_slot: item.adapter_slot,
+                        per_seq_tps: if item.out.len() > 1 {
+                            (item.out.len() - 1) as f64 / (decode_ms / 1000.0).max(1e-6)
+                        } else {
+                            0.0
+                        },
+                        prefill_ms: prefill_ms_map[item.idx],
+                        decode_ms,
+                        generated_tokens: item.out,
+                        hit_eos: item.hit_eos,
+                        wall_ms,
+                    });
+                    sched.finish_sequence(item.seq_id)?;
+                } else {
+                    still_active.push(item);
+                }
+            }
+            active = still_active;
+        }
+        sched.kv.check_invariants().map_err(|e| anyhow::anyhow!(e))?;
+        self.gpu.check_kv12s_overflow()?;
+        Ok(results.into_iter().map(|o| o.expect("all requests finished")).collect())
+    }
+
     /// Compute exact teacher-forced prompt token logprobs (`out[0] = None`, `out[i] = ln P(tok[i] | tok[..i])`).
     /// Invalidates prefix cache and runs chunked prefill with exact BF16 unembed + FP32 softcap log-softmax.
     pub fn score_prompt_logprobs(
