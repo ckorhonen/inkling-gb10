@@ -1058,13 +1058,13 @@ inline void launch_nvfp4_moe_r4_h2(
         // R20.9g: MB=2 (128-reg cap, 16 warps/SM) eliminates pre-existing local-memory spills!
         launch_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     } else if (M <= 6) {
-        launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, USE_PAL4 ? 2 : 1>{}, std::integral_constant<int, 2>{});
+        launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     } else if (M <= 8) {
         launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     } else {
-        // R20.9f: Zero-re-read, 0-B-spill MAX_G=64 for ALL M > 8 (DDTree 9..16 and SAM-16/24/32/48/64).
-        // (MAX_G=64 avoids full loop unrolling in ptxas: w13=194-202 regs MB=1, w2=111-116 regs MB=2, 0 B spills!)
-        launch_pair(std::integral_constant<int, 64>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+        // R210: Zero-spill MAX_G=8 chunking for M > 8 (beats slow MAX_G=64 64-trip branch loop;
+        // M >= tc_moe_min_m routes to Grouped Tensor-Core MoE).
+        launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     }
     sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(s.d_w2_slots, out, M);
 }
@@ -1703,10 +1703,10 @@ inline int launch_mxfp8_moe_impl(
     };
 
     if (M == 1) launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-    else if (M <= 4) launch_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    else if (M <= 4) launch_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     else if (M <= 6) launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     else if (M <= 8) launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
-    else launch_pair(std::integral_constant<int, 64>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+    else launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
 
     sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(
         d_w2_slots, static_cast<__nv_bfloat16*>(out_bf16), M);

@@ -324,6 +324,18 @@ enum SlotRule {
 }
 
 #[inline]
+fn sam_max_m_env() -> usize {
+    static MAX_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_M.get_or_init(|| {
+        std::env::var("INKLING_SAM_MAX_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(MAX_SAM_VERIFY_M)
+            .clamp(8, MAX_SAM_VERIFY_M)
+    })
+}
+
+#[inline]
 fn sam_record_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -360,6 +372,7 @@ impl RollingSuffixMatcher {
 
     /// Maximum SAM verify width enabled for verified 12-gram / repeating-record hits (`MAX_SAM_VERIFY_M = 16`).
     /// DFlash2 neural drafting remains capped at `MAX_VERIFY_M = 8`.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub const fn max_sam_verify_m() -> usize {
         MAX_SAM_VERIFY_M
@@ -769,6 +782,7 @@ impl RollingSuffixMatcher {
                 if !ok
                     || struct_toks < 4
                     || struct_toks * 2 < rlen
+                    || (wildcards > 0 && struct_toks * 3 < rlen * 2)
                     || (wildcards > 0 && n_complete < 3)
                     || (progressing_nums == 0 && cycle_toks == 0)
                 {
@@ -2206,12 +2220,14 @@ impl InklingEngineRuntime {
         let mut total_accepted = 0usize;
         let mut total_verify_m = 0usize;
         let mut sam_hits = 0usize;
+        let mut sam_streak = 0usize;
+        let mut non_sam_streak = 0usize;
         let mut total_draft_ms = 0.0f64;
         let mut total_verify_ms = 0.0f64;
         let mut accepted_ema = 5.0f64; // optimistic warm start (M=8)
 
         let sam_cap_m = if self.drafter_kind == "dflash2-v5-fp8" {
-            RollingSuffixMatcher::max_sam_verify_m()
+            sam_max_m_env()
         } else {
             MAX_VERIFY_M
         };
@@ -2341,6 +2357,10 @@ impl InklingEngineRuntime {
                 }
                 let accepted = win_path.len();
                 accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+                non_sam_streak += 1;
+                if non_sam_streak >= 2 {
+                    sam_streak = 0;
+                }
 
                 self.gpu.commit_tree_state(&win_path, pos, true)?;
                 pos += accepted;
@@ -2462,7 +2482,8 @@ impl InklingEngineRuntime {
                         cap_verify_m_for_pos(pos, desired, max_kv_toks)
                     }
                 } else {
-                    let max_step_m = if used_sam { sam_cap_m.min(sam_len) } else { MAX_VERIFY_M };
+                    let step_sam_cap = if sam_streak == 0 { sam_cap_m.min(16) } else { sam_cap_m };
+                    let max_step_m = if used_sam { step_sam_cap.min(sam_len) } else { MAX_VERIFY_M };
                     let desired = select_adaptive_verify_width_specdec_cal(
                         accepted_ema,
                         used_sam,
@@ -2499,6 +2520,19 @@ impl InklingEngineRuntime {
             }
             let bonus_tok = target_preds[accepted - 1];
             accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+            if used_sam {
+                if accepted >= 14 || (accepted == verify_m && verify_m >= 8) {
+                    sam_streak = (sam_streak + 1).min(4);
+                    non_sam_streak = 0;
+                } else {
+                    sam_streak = 0;
+                }
+            } else {
+                non_sam_streak += 1;
+                if non_sam_streak >= 2 {
+                    sam_streak = 0;
+                }
+            }
 
             // 5. Exact fused 48-visit SConv4 rollback to `accepted - 1` + inject ONLY accepted features!
             self.gpu.commit_spec_state(accepted, pos)?;
@@ -2779,12 +2813,14 @@ impl InklingEngineRuntime {
         let mut total_accepted = 0usize;
         let mut total_verify_m = 0usize;
         let mut sam_hits = 0usize;
+        let mut sam_streak = 0usize;
+        let mut non_sam_streak = 0usize;
         let mut ext_hits = 0usize;
         let mut total_draft_ms = 0.0f64;
         let mut total_verify_ms = 0.0f64;
         let mut accepted_ema = 5.0f64;
         let sam_cap_m = if self.drafter_kind == "dflash2-v5-fp8" {
-            RollingSuffixMatcher::max_sam_verify_m()
+            sam_max_m_env()
         } else {
             MAX_VERIFY_M
         };
@@ -2915,6 +2951,10 @@ impl InklingEngineRuntime {
                 }
                 let accepted = win_path.len();
                 accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+                non_sam_streak += 1;
+                if non_sam_streak >= 2 {
+                    sam_streak = 0;
+                }
 
                 self.gpu.commit_tree_state(&win_path, pos, true)?;
                 pos += accepted;
@@ -3048,7 +3088,8 @@ impl InklingEngineRuntime {
                         cap_verify_m_for_pos(pos, desired, max_kv_toks)
                     }
                 } else {
-                    let max_step_m = if used_sam { sam_cap_m.min(sam_len) } else { MAX_VERIFY_M };
+                    let step_sam_cap = if sam_streak == 0 { sam_cap_m.min(16) } else { sam_cap_m };
+                    let max_step_m = if used_sam { step_sam_cap.min(sam_len) } else { MAX_VERIFY_M };
                     let desired = select_adaptive_verify_width_specdec_cal(
                         accepted_ema,
                         used_sam,
@@ -3084,6 +3125,19 @@ impl InklingEngineRuntime {
             }
             let bonus_tok = target_preds[accepted - 1];
             accepted_ema = 0.65 * accepted_ema + 0.35 * (accepted as f64);
+            if used_sam {
+                if accepted >= 14 || (accepted == verify_m && verify_m >= 8) {
+                    sam_streak = (sam_streak + 1).min(4);
+                    non_sam_streak = 0;
+                } else {
+                    sam_streak = 0;
+                }
+            } else {
+                non_sam_streak += 1;
+                if non_sam_streak >= 2 {
+                    sam_streak = 0;
+                }
+            }
 
             self.gpu.commit_spec_state(accepted, pos)?;
             pos += accepted;

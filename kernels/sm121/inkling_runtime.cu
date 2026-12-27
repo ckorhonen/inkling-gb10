@@ -1024,6 +1024,8 @@ struct InklingRuntimeHandle {
     cudaStream_t stream;
     cublasHandle_t cublas;
     PrefillScratch* pf_scratch; // lazily allocated on first prefill_chunk call (0 RAM for short runs!)
+    TcMoeSmallScratch* tc_moe_scratch; // R210: pre-allocated CUDA-Graph-safe Grouped TC MoE scratch (M <= 64)
+    int tc_moe_min_m;                  // R210: INKLING_TC_MOE_MIN_M (default 16)
     // Global root weights
     __nv_bfloat16* embed;
     __nv_bfloat16* embed_norm;
@@ -1703,6 +1705,16 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     // Leaves all 24 MiB of GB10 L2 available to core=[6,18) weights & activations.
     rt->l2_persist_win_bytes = 0;
 
+    // R210b: Pre-allocate CUDA-Graph-safe Grouped Tensor-Core MoE scratch (M <= 64).
+    // Default OFF (999) so decode always uses exact-parity MAX_G=8 chunked FP16 __hfma2 MoE.
+    rt->tc_moe_scratch = inkling::tc_moe_small_scratch_create();
+    {
+        const char* env = getenv("INKLING_TC_MOE_MIN_M");
+        int min_m = (env && env[0]) ? atoi(env) : 999;
+        if (min_m < 1) min_m = 1;
+        rt->tc_moe_min_m = min_m;
+    }
+
     cudaStreamSynchronize(rt->stream);
     return rt;
 }
@@ -2234,6 +2246,7 @@ extern "C" void inkling_runtime_destroy(void* handle) {
         if (rt->d_tree_v_stage[v]) cudaFree(rt->d_tree_v_stage[v]);
     }
     if (rt->pf_scratch) prefill_scratch_destroy(rt->pf_scratch);
+    if (rt->tc_moe_scratch) inkling::tc_moe_small_scratch_destroy(rt->tc_moe_scratch);
     if (rt->cublas) cublasDestroy(rt->cublas);
     cudaStreamDestroy(rt->stream);
     delete[] rt->lora_slots;
@@ -2540,7 +2553,14 @@ static void batch_run_visit(
     batch_moe_router_select_top8_kernel<<<M, 32, 0, rt->stream>>>(
         rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
 
-    if (L.is_mxfp8) {
+    if (M >= rt->tc_moe_min_m && M <= InklingRuntimeHandle::MAX_BM && rt->tc_moe_scratch &&
+        !(L.is_mxfp8 && L.has_ep3)) {
+        inkling::pf_run_moe_from_top8_pal4(
+            rt->tc_moe_scratch, rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w, L.is_mxfp8,
+            L.w13_fp4, L.w13_scale, L.has_pal4 ? &L.w13_pal4 : nullptr, L.w13_amax, L.w13_outer_denom,
+            L.w2_fp4, L.w2_scale, L.has_pal4 ? &L.w2_pal4 : nullptr, L.w2_amax, L.w2_outer_denom,
+            rt->d_b_moe_out, M, rt->stream);
+    } else if (L.is_mxfp8) {
         if (L.has_ep3) {
             inkling_cuda_mxfp8_moe_layer_exppal3(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
@@ -3156,7 +3176,14 @@ static void batch_run_visit_tree(
     batch_moe_router_select_top8_kernel<<<M, 32, 0, rt->stream>>>(
         rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
 
-    if (L.is_mxfp8) {
+    if (M >= rt->tc_moe_min_m && M <= InklingRuntimeHandle::MAX_BM && rt->tc_moe_scratch &&
+        !(L.is_mxfp8 && L.has_ep3)) {
+        inkling::pf_run_moe_from_top8_pal4(
+            rt->tc_moe_scratch, rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w, L.is_mxfp8,
+            L.w13_fp4, L.w13_scale, L.has_pal4 ? &L.w13_pal4 : nullptr, L.w13_amax, L.w13_outer_denom,
+            L.w2_fp4, L.w2_scale, L.has_pal4 ? &L.w2_pal4 : nullptr, L.w2_amax, L.w2_outer_denom,
+            rt->d_b_moe_out, M, rt->stream);
+    } else if (L.is_mxfp8) {
         if (L.has_ep3) {
             inkling_cuda_mxfp8_moe_layer_exppal3(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,

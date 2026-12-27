@@ -1051,6 +1051,151 @@ void pf_run_moe_layer(
 }
 
 // ---------------------------------------------------------------------------
+// R210: CUDA-Graph-Safe Small-Batch CSR + Grouped Tensor-Core MoE (M <= 64)
+// ---------------------------------------------------------------------------
+TcMoeSmallScratch* tc_moe_small_scratch_create() {
+    auto* sc = new TcMoeSmallScratch{};
+    cudaMalloc(&sc->d_exp_offsets, (PF_NUM_EXPERTS + 1) * sizeof(int32_t));
+    cudaMalloc(&sc->d_exp_tokens, (size_t)PF_TC_SMALL_MAX_PAIRS * sizeof(int32_t));
+    cudaMalloc(&sc->d_exp_slots, (size_t)PF_TC_SMALL_MAX_PAIRS * sizeof(int32_t));
+    cudaMalloc(&sc->d_inter_sorted, (size_t)PF_TC_SMALL_MAX_PAIRS * PF_INTER * sizeof(__nv_bfloat16));
+    cudaMalloc(&sc->d_y_slots, (size_t)PF_TC_SMALL_MAX_PAIRS * PF_HIDDEN * sizeof(__nv_bfloat16));
+    return sc;
+}
+
+void tc_moe_small_scratch_destroy(TcMoeSmallScratch* sc) {
+    if (!sc) return;
+    cudaFree(sc->d_exp_offsets);
+    cudaFree(sc->d_exp_tokens);
+    cudaFree(sc->d_exp_slots);
+    cudaFree(sc->d_inter_sorted);
+    cudaFree(sc->d_y_slots);
+    delete sc;
+}
+
+// Single-CTA 128-thread CSR builder for n_pairs = M * 8 <= 512.
+// Zero cudaMemsetAsync, zero global atomics, 100% CUDA-Graph safe, 0 B spills.
+__global__ void pf_build_csr_from_top8_small_kernel(
+    const int32_t* __restrict__ top8_ids,
+    int32_t* __restrict__ exp_offsets,
+    int32_t* __restrict__ exp_tokens,
+    int32_t* __restrict__ exp_slots,
+    int n_pairs
+) {
+    __shared__ int32_t s_cnt[PF_NUM_EXPERTS];
+    __shared__ int32_t s_cursor[PF_NUM_EXPERTS];
+    __shared__ int32_t s_warp[4];
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    for (int i = tid; i < n_pairs; i += PF_NUM_EXPERTS) {
+        int e = __ldg(top8_ids + i);
+        atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    int32_t cnt = s_cnt[tid];
+    int32_t incl = cnt;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int32_t left = __shfl_up_sync(0xFFFFFFFFu, incl, d);
+        if (lane >= d) incl += left;
+    }
+    if (lane == 31) s_warp[warp_id] = incl;
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t running = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            int32_t tmp = s_warp[w];
+            s_warp[w] = running;
+            running += tmp;
+        }
+    }
+    __syncthreads();
+
+    int32_t excl = s_warp[warp_id] + incl - cnt;
+    exp_offsets[tid] = excl;
+    s_cursor[tid] = excl;
+    if (tid == PF_NUM_EXPERTS - 1) {
+        exp_offsets[PF_NUM_EXPERTS] = excl + cnt;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < n_pairs; i += PF_NUM_EXPERTS) {
+        int e = __ldg(top8_ids + i);
+        int dst = atomicAdd(&s_cursor[e], 1);
+        exp_tokens[dst] = i / PF_TOP_K;
+        exp_slots[dst] = i;
+    }
+}
+
+void pf_run_moe_from_top8_pal4(
+    TcMoeSmallScratch* sc,
+    const __nv_bfloat16* x_bf16,
+    const int32_t* top8_ids,
+    const float* top8_w,
+    bool is_mxfp8,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_scale,
+    const ScalePal4Gpu* w13_pal4,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_scale,
+    const ScalePal4Gpu* w2_pal4,
+    const float* w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* moe_out_bf16,
+    int M,
+    cudaStream_t stream
+) {
+    pf_build_csr_from_top8_small_kernel<<<1, PF_NUM_EXPERTS, 0, stream>>>(
+        top8_ids, sc->d_exp_offsets, sc->d_exp_tokens, sc->d_exp_slots, M * PF_TOP_K);
+
+    dim3 g_w13((2 * PF_INTER) / PF_MOE_BN, PF_NUM_EXPERTS);
+    dim3 g_w2(PF_HIDDEN / PF_MOE_BN, PF_NUM_EXPERTS);
+    if (is_mxfp8) {
+        pf_mxfp8_w13_situ_grouped_tc_kernel<<<g_w13, 256, 0, stream>>>(
+            x_bf16, sc->d_exp_offsets, sc->d_exp_tokens,
+            w13_fp4, w13_scale, sc->d_inter_sorted);
+        pf_mxfp8_w2_grouped_tc_kernel<<<g_w2, 256, 0, stream>>>(
+            sc->d_inter_sorted, sc->d_exp_offsets, sc->d_exp_slots,
+            w2_fp4, w2_scale, sc->d_y_slots);
+    } else if (
+        w13_pal4 && w13_pal4->d_pal && w13_pal4->d_nibbles && w13_pal4->d_row_esc_off &&
+        w2_pal4  && w2_pal4->d_pal  && w2_pal4->d_nibbles  && w2_pal4->d_row_esc_off
+    ) {
+        pf_nvfp4_w13_situ_grouped_tc_kernel<true><<<g_w13, 256, 0, stream>>>(
+            x_bf16, sc->d_exp_offsets, sc->d_exp_tokens,
+            w13_fp4, nullptr, w13_amax, w13_outer_denom, sc->d_inter_sorted,
+            w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs);
+        pf_nvfp4_w2_grouped_tc_kernel<true><<<g_w2, 256, 0, stream>>>(
+            sc->d_inter_sorted, sc->d_exp_offsets, sc->d_exp_slots,
+            w2_fp4, nullptr, w2_amax, w2_outer_denom, sc->d_y_slots,
+            w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs);
+    } else {
+        pf_nvfp4_w13_situ_grouped_tc_kernel<false><<<g_w13, 256, 0, stream>>>(
+            x_bf16, sc->d_exp_offsets, sc->d_exp_tokens,
+            w13_fp4, w13_scale, w13_amax, w13_outer_denom, sc->d_inter_sorted,
+            nullptr, nullptr, nullptr, nullptr);
+        pf_nvfp4_w2_grouped_tc_kernel<false><<<g_w2, 256, 0, stream>>>(
+            sc->d_inter_sorted, sc->d_exp_offsets, sc->d_exp_slots,
+            w2_fp4, w2_scale, w2_amax, w2_outer_denom, sc->d_y_slots,
+            nullptr, nullptr, nullptr, nullptr);
+    }
+
+    pf_reduce_slots_to_bf16_kernel<<<M, PF_HIDDEN / 8, 0, stream>>>(
+        sc->d_y_slots, top8_w, moe_out_bf16, M);
+}
+
+// ---------------------------------------------------------------------------
 // 3. q_blk=64, GQA-3 Tensor-Core Causal FlashAttention (BF16 & Lossless KV12S)
 //    - Grid: (8 KV heads, ceil(M / 64)), Block: 384 threads (12 warps = 3 GQA x 4 m-tiles of 16)
 //    - Each warp owns 16 queries x 128 dims (1 GQA head), sharing kv_blk=32 across 192 queries!

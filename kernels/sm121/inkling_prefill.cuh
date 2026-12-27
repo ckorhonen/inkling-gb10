@@ -99,4 +99,40 @@ void pf_run_moe_layer_pal4(
     cudaStream_t stream
 );
 
+// R210: Lightweight CUDA-Graph-safe pre-allocated scratchpad for Grouped Tensor-Core MoE (M <= 64).
+constexpr int PF_TC_SMALL_MAX_M = 64;
+constexpr int PF_TC_SMALL_MAX_PAIRS = PF_TC_SMALL_MAX_M * PF_TOP_K; // 512
+
+struct TcMoeSmallScratch {
+    int32_t* d_exp_offsets;        // [129]
+    int32_t* d_exp_tokens;         // [512]
+    int32_t* d_exp_slots;          // [512]
+    __nv_bfloat16* d_inter_sorted; // [512 * PF_INTER]
+    __nv_bfloat16* d_y_slots;      // [512 * PF_HIDDEN]
+};
+
+TcMoeSmallScratch* tc_moe_small_scratch_create();
+void tc_moe_small_scratch_destroy(TcMoeSmallScratch* s);
+
+void pf_run_moe_from_top8_pal4(
+    TcMoeSmallScratch* sc,
+    const __nv_bfloat16* x_bf16,
+    const int32_t* top8_ids,
+    const float* top8_w,
+    bool is_mxfp8,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_scale,
+    const ScalePal4Gpu* w13_pal4,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_scale,
+    const ScalePal4Gpu* w2_pal4,
+    const float* w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* moe_out_bf16,
+    int M,
+    cudaStream_t stream
+);
+
 } // namespace inkling

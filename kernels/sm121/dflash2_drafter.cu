@@ -1332,6 +1332,105 @@ static void d5_launch_fp8_bf16(
     }
 }
 
+// R210b: Exact-FP32 fused Q/K/V FP8 E4M3 kernel matching d5_linear_fp8_batched_kernel math bit-for-bit.
+// Preserves full draft alpha while fusing 3 launches into 1 (1536 CTAs, -10 launches/draft).
+template <int MAX_M>
+__global__ __launch_bounds__(128, 2) void d5_linear_qkv_fp8_f32_kernel(
+    const __nv_bfloat16* __restrict__ x,   // [M, D5_HIDDEN] BF16
+    const uint8_t* __restrict__ wq_fp8, const float* __restrict__ sq,
+    const uint8_t* __restrict__ wk_fp8, const float* __restrict__ sk,
+    const uint8_t* __restrict__ wv_fp8, const float* __restrict__ sv,
+    int M,
+    __nv_bfloat16* __restrict__ out_q,     // [M, D5_Q_DIM]
+    __nv_bfloat16* __restrict__ out_k,     // [M, D5_KV_DIM]
+    __nv_bfloat16* __restrict__ out_v      // [M, D5_KV_DIM]
+) {
+    constexpr int WARPS = 4;
+    constexpr int K = D5_HIDDEN;
+    constexpr int CHUNKS = K / 16;
+    constexpr int TOTAL_N = D5_Q_DIM + D5_KV_DIM + D5_KV_DIM; // 6144
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g_row = blockIdx.x * WARPS + warp_id;
+    if (g_row >= TOTAL_N) return;
+
+    const uint8_t* w_base;
+    const float* s_base;
+    __nv_bfloat16* out_base;
+    int out_stride;
+    int r;
+    if (g_row < D5_Q_DIM) {
+        w_base = wq_fp8; s_base = sq; out_base = out_q; out_stride = D5_Q_DIM; r = g_row;
+    } else if (g_row < D5_Q_DIM + D5_KV_DIM) {
+        w_base = wk_fp8; s_base = sk; out_base = out_k; out_stride = D5_KV_DIM; r = g_row - D5_Q_DIM;
+    } else {
+        w_base = wv_fp8; s_base = sv; out_base = out_v; out_stride = D5_KV_DIM; r = g_row - (D5_Q_DIM + D5_KV_DIM);
+    }
+
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_base + (size_t)r * K);
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int c = lane; c < CHUNKS; c += 32) {
+        uint4 wp = ld_stream_evict_first_u4(w4 + c, l2_pol);
+        const uint16_t* w16 = reinterpret_cast<const uint16_t*>(&wp);
+        float2 dw[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dw[j] = __half22float2(static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(
+                static_cast<__nv_fp8x2_storage_t>(w16[j]), __NV_E4M3)));
+        }
+
+        int k0 = c * 16;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)m * K + k0);
+                uint4 x0 = __ldg(xv + 0), x1 = __ldg(xv + 1);
+                const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                float d = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f0 = __bfloat1622float2(xb0[j]);
+                    float2 f1 = __bfloat1622float2(xb1[j]);
+                    d = fmaf(dw[j].x, f0.x, fmaf(dw[j].y, f0.y, d));
+                    d = fmaf(dw[4 + j].x, f1.x, fmaf(dw[4 + j].y, f1.y, d));
+                }
+                acc[m] += d;
+            }
+        }
+    }
+
+    float sc = __ldg(s_base + r);
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = d_warp_sum(acc[m]) * sc;
+            if (lane == 0) out_base[(size_t)m * out_stride + r] = __float2bfloat16(v);
+        }
+    }
+}
+
+static void d5_launch_qkv_fp8_f32(
+    const __nv_bfloat16* x,
+    const DFlashFp8Linear& Wq, const DFlashFp8Linear& Wk, const DFlashFp8Linear& Wv,
+    __nv_bfloat16* out_q, __nv_bfloat16* out_k, __nv_bfloat16* out_v,
+    int M, cudaStream_t stream
+) {
+    dim3 grid((D5_Q_DIM + D5_KV_DIM + D5_KV_DIM + 3) / 4); // 1536 CTAs
+    if (M <= 1) {
+        d5_linear_qkv_fp8_f32_kernel<1><<<grid, 128, 0, stream>>>(x, Wq.w_fp8, Wq.row_scale, Wk.w_fp8, Wk.row_scale, Wv.w_fp8, Wv.row_scale, M, out_q, out_k, out_v);
+    } else if (M <= 4) {
+        d5_linear_qkv_fp8_f32_kernel<4><<<grid, 128, 0, stream>>>(x, Wq.w_fp8, Wq.row_scale, Wk.w_fp8, Wk.row_scale, Wv.w_fp8, Wv.row_scale, M, out_q, out_k, out_v);
+    } else {
+        d5_linear_qkv_fp8_f32_kernel<8><<<grid, 128, 0, stream>>>(x, Wq.w_fp8, Wq.row_scale, Wk.w_fp8, Wk.row_scale, Wv.w_fp8, Wv.row_scale, M, out_q, out_k, out_v);
+    }
+}
+
 // Concatenate 4 target feature taps [4, count, 2304] -> [count, 9216] BF16
 __global__ void d5_pack_4taps_bf16_kernel(
     const float* __restrict__ t_feats, // [4, count, 2304]
@@ -2433,12 +2532,11 @@ __global__ void d5_build_ddtree_dyn_kernel(
         __syncthreads();
     }
 
-    // R20.9g SpecDec++ cost-aware prefix sizing over proven 9-width tree CUDA-Graph set:
-    // maximize sum_{m < B} P(m) / (3.1f + tree_verify_ms(B))
+    // R210: Restore r209e's proven SpecDec++ cost curve over 9-width tree CUDA-Graph set
     if (tid == 0) {
         constexpr int N_CANDS = 9;
         const int b_cands[N_CANDS] = {1, 2, 3, 4, 5, 6, 8, 12, 16};
-        const float verify_ms[N_CANDS] = {23.4f, 28.0f, 32.0f, 35.5f, 39.0f, 42.5f, 47.8f, 55.0f, 65.0f};
+        const float verify_ms[N_CANDS] = {23.8f, 28.5f, 32.5f, 36.0f, 39.5f, 43.0f, 48.0f, 55.0f, 65.0f};
 
         int best_b = 1;
         float best_rate = -1.0f;
@@ -2957,9 +3055,7 @@ static void d5_emit_draft_graph_body(
             launch_dense_gemm_bf16(df->d_norm, L.attn_conv_proj, df->v5_delta_w, D_BLOCK, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
             d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, D_BLOCK), 256, 0, stream>>>(
                 df->v5_conv_out, df->d_norm, L.attn_conv_base, df->v5_delta_w, D_BLOCK, D5_HIDDEN, D5_CONV_G, 16, 0);
-            d5_launch_fp8_bf16(df->v5_conv_out, L.q_proj, df->d_q, D_BLOCK, stream);
-            d5_launch_fp8_bf16(df->v5_conv_out, L.k_proj, df->d_k, D_BLOCK, stream);
-            d5_launch_fp8_bf16(df->v5_conv_out, L.v_proj, df->d_v, D_BLOCK, stream);
+            d5_launch_qkv_fp8_f32(df->v5_conv_out, L.q_proj, L.k_proj, L.v_proj, df->d_q, df->d_k, df->d_v, D_BLOCK, stream);
         }
         d5_head_rmsnorm_rope_dyn_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), 64, 0, stream>>>(
             df->d_q, L.q_norm, df->d_v5_state, D_BLOCK, D5_Q_HEADS, L.rope_theta);
