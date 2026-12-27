@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <stdint.h>
 
 namespace inkling {
@@ -99,16 +100,16 @@ void pf_run_moe_layer_pal4(
     cudaStream_t stream
 );
 
-// R210: Lightweight CUDA-Graph-safe pre-allocated scratchpad for Grouped Tensor-Core MoE (M <= 64).
-constexpr int PF_TC_SMALL_MAX_M = 64;
-constexpr int PF_TC_SMALL_MAX_PAIRS = PF_TC_SMALL_MAX_M * PF_TOP_K; // 512
+// R213: Lightweight CUDA-Graph-safe pre-allocated scratchpad for Grouped TC MoE (M <= 256).
+constexpr int PF_TC_SMALL_MAX_M = 256;
+constexpr int PF_TC_SMALL_MAX_PAIRS = PF_TC_SMALL_MAX_M * PF_TOP_K; // 2048
 
 struct TcMoeSmallScratch {
-    int32_t* d_exp_offsets;        // [129]
-    int32_t* d_exp_tokens;         // [512]
-    int32_t* d_exp_slots;          // [512]
-    __nv_bfloat16* d_inter_sorted; // [512 * PF_INTER]
-    __nv_bfloat16* d_y_slots;      // [512 * PF_HIDDEN]
+    int32_t* d_exp_offsets;   // [129]
+    int32_t* d_exp_tokens;    // [1024]
+    int32_t* d_exp_slots;     // [1024]
+    __half* d_inter_sorted_h; // [1024 * PF_INTER]
+    float* d_y_slots_f32;     // [1024 * PF_HIDDEN]
 };
 
 TcMoeSmallScratch* tc_moe_small_scratch_create();

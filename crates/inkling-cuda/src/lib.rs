@@ -689,9 +689,9 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let m = tokens.len();
-            assert!((1..=64).contains(&m));
+            assert!((1..=256).contains(&m));
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            let mut arg_i32 = [0i32; 64];
+            let mut arg_i32 = [0i32; 256];
             let arg_ptr = if compute_logits && out_argmax.is_some() {
                 arg_i32.as_mut_ptr()
             } else {

@@ -550,7 +550,7 @@ constexpr int D5_SEL_RANK = 256;
 constexpr int D5_SEL_TOPK = 16;
 constexpr int D5_CODEBOOK_VOCAB = 201024;
 constexpr int D5_MAX_ATTN_SPLITS = 16;
-constexpr int D5_TOPK_CHUNKS = 128;
+constexpr int D5_TOPK_CHUNKS = 96;  // R211: exact 2 waves across 48 GB10 SMs (eliminates 3rd partial tail wave!)
 constexpr int D5_DRAFT_POS = 7;      // block positions 1..7
 constexpr int D5_PREFILL_CHUNK = 1024; // R15A batched cublasGemmEx chunk for dflash_inject_context
 constexpr int D5_GRAPH_BUCKETS = 4;    // (g_splits, s_splits): (4,2), (4,4), (8,4), (16,4)
@@ -1048,6 +1048,124 @@ static void d5_launch_nvfp4_bf16(
         d5_linear_nvfp4_batched_kernel<4><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
     } else {
         d5_linear_nvfp4_batched_kernel<8><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
+    }
+}
+
+// R211: Fused NVFP4 gate + up + SwiGLU kernel (reads v5_x_h ONCE, writes FP16 directly to out_h!).
+// Saves 10 launches/draft + eliminates d_up writes & dflash_swiglu_bf16_kernel.
+template <int MAX_M>
+__global__ __launch_bounds__(128, 2) void d5_mlp_gate_up_swiglu_nvfp4_kernel(
+    const __half* __restrict__ x_h,
+    const uint8_t* __restrict__ wg_fp4, const uint8_t* __restrict__ wg_scale, const float* __restrict__ g_outer,
+    const uint8_t* __restrict__ wu_fp4, const uint8_t* __restrict__ wu_scale, const float* __restrict__ u_outer,
+    int M, int N, int K,
+    __half* __restrict__ out_h
+) {
+    constexpr int WARPS = 4;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * WARPS + warp_id;
+    if (row >= N) return;
+
+    int n_blks = K >> 4;
+    const uint2* gw2 = reinterpret_cast<const uint2*>(wg_fp4 + (size_t)row * (K >> 1));
+    const uint8_t* gws = wg_scale + (size_t)row * n_blks;
+    const uint2* uw2 = reinterpret_cast<const uint2*>(wu_fp4 + (size_t)row * (K >> 1));
+    const uint8_t* uws = wu_scale + (size_t)row * n_blks;
+    const uint64_t l2_pol = l2_policy_evict_first();
+
+    float acc_g[MAX_M], acc_u[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
+
+    for (int b = lane; b < n_blks; b += 32) {
+        uint2 gp = ld_stream_evict_first_u2(gw2 + b, l2_pol);
+        uint2 up = ld_stream_evict_first_u2(uw2 + b, l2_pol);
+        float sg = d_decode_fp8(__ldg(gws + b));
+        float su = d_decode_fp8(__ldg(uws + b));
+
+        __half2 dgw[8], duw[8];
+        dgw[0] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.x));
+        dgw[1] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.x >> 8));
+        dgw[2] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.x >> 16));
+        dgw[3] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.x >> 24));
+        dgw[4] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.y));
+        dgw[5] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.y >> 8));
+        dgw[6] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.y >> 16));
+        dgw[7] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(gp.y >> 24));
+
+        duw[0] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.x));
+        duw[1] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.x >> 8));
+        duw[2] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.x >> 16));
+        duw[3] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.x >> 24));
+        duw[4] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.y));
+        duw[5] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.y >> 8));
+        duw[6] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.y >> 16));
+        duw[7] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(up.y >> 24));
+
+        int k0 = b << 4;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x_h + (size_t)m * K + k0);
+                uint4 x0 = __ldg(xv + 0), x1 = __ldg(xv + 1);
+                const __half2* xh0 = reinterpret_cast<const __half2*>(&x0);
+                const __half2* xh1 = reinterpret_cast<const __half2*>(&x1);
+                __half2 hg = __float2half2_rn(0.0f), hu = __float2half2_rn(0.0f);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hg = __hfma2(dgw[j], xh0[j], hg);
+                    hu = __hfma2(duw[j], xh0[j], hu);
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hg = __hfma2(dgw[4 + j], xh1[j], hg);
+                    hu = __hfma2(duw[4 + j], xh1[j], hu);
+                }
+                float2 fg = __half22float2(hg), fu = __half22float2(hu);
+                acc_g[m] = fmaf(fg.x + fg.y, sg, acc_g[m]);
+                acc_u[m] = fmaf(fu.x + fu.y, su, acc_u[m]);
+            }
+        }
+    }
+
+    float og = __ldg(g_outer + row);
+    float ou = __ldg(u_outer + row);
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float vg = d_warp_sum(acc_g[m]) * og;
+            float vu = d_warp_sum(acc_u[m]) * ou;
+            if (__any_sync(0xFFFFFFFFu, !isfinite(vg))) {
+                vg = d5_recompute_row_nvfp4_fp32(gw2, gws, n_blks, x_h + (size_t)m * K, lane) * og;
+            }
+            if (__any_sync(0xFFFFFFFFu, !isfinite(vu))) {
+                vu = d5_recompute_row_nvfp4_fp32(uw2, uws, n_blks, x_h + (size_t)m * K, lane) * ou;
+            }
+            if (lane == 0) {
+                float gv = __bfloat162float(__float2bfloat16(vg));
+                float uv = __bfloat162float(__float2bfloat16(vu));
+                float sw = __bfloat162float(__float2bfloat16((gv / (1.0f + expf(-gv))) * uv));
+                out_h[(size_t)m * N + row] = __float2half(sw);
+            }
+        }
+    }
+}
+
+static void d5_launch_mlp_gate_up_swiglu_nvfp4(
+    const __half* x_h, const DFlashNvfp4Linear& Wg, const DFlashNvfp4Linear& Wu,
+    __half* out_h, int M, cudaStream_t stream
+) {
+    dim3 grid((Wg.N + 3) / 4);
+    if (M <= 1) {
+        d5_mlp_gate_up_swiglu_nvfp4_kernel<1><<<grid, 128, 0, stream>>>(
+            x_h, Wg.w_fp4, Wg.w_scale, Wg.row_outer, Wu.w_fp4, Wu.w_scale, Wu.row_outer, M, Wg.N, Wg.K, out_h);
+    } else if (M <= 4) {
+        d5_mlp_gate_up_swiglu_nvfp4_kernel<4><<<grid, 128, 0, stream>>>(
+            x_h, Wg.w_fp4, Wg.w_scale, Wg.row_outer, Wu.w_fp4, Wu.w_scale, Wu.row_outer, M, Wg.N, Wg.K, out_h);
+    } else {
+        d5_mlp_gate_up_swiglu_nvfp4_kernel<8><<<grid, 128, 0, stream>>>(
+            x_h, Wg.w_fp4, Wg.w_scale, Wg.row_outer, Wu.w_fp4, Wu.w_scale, Wu.row_outer, M, Wg.N, Wg.K, out_h);
     }
 }
 
@@ -3097,11 +3215,9 @@ static void d5_emit_draft_graph_body(
         }
 
         if (df->use_nvfp4) {
-            d5_launch_nvfp4_bf16(df->v5_x_h, L.gate_fp4, df->d_gate, D_BLOCK, stream);
-            d5_launch_nvfp4_bf16(df->v5_x_h, L.up_fp4, df->d_up, D_BLOCK, stream);
-            dflash_swiglu_bf16_kernel<<<(D_BLOCK * D5_INTER + 255) / 256, 256, 0, stream>>>(
-                df->d_gate, df->d_up, df->d_gate, D_BLOCK * D5_INTER, df->v5_x_h);
-            d5_launch_nvfp4_bf16(df->v5_x_h, L.down_fp4, df->d_mlp, D_BLOCK, stream);
+            __half* inter_h = reinterpret_cast<__half*>(df->d_gate);
+            d5_launch_mlp_gate_up_swiglu_nvfp4(df->v5_x_h, L.gate_fp4, L.up_fp4, inter_h, D_BLOCK, stream);
+            d5_launch_nvfp4_bf16(inter_h, L.down_fp4, df->d_mlp, D_BLOCK, stream);
         } else {
             d5_launch_fp8_bf16(df->v5_conv_out, L.gate_proj, df->d_gate, D_BLOCK, stream);
             d5_launch_fp8_bf16(df->v5_conv_out, L.up_proj, df->d_up, D_BLOCK, stream);

@@ -22,13 +22,13 @@ pub const DEFAULT_DFLASH2_V5_DIR: &str =
 /// pay M=12/16 MoE DRAM reads on GB10; flip back to 16 only if a faster MoE kernel justifies it).
 pub const MAX_VERIFY_M: usize = 8;
 
-/// Maximum verbatim suffix-match (SAM-64) verify width (1 anchor + 63 continuation tokens).
+/// Maximum verbatim suffix-match (SAM-256) verify width (1 anchor + 255 continuation tokens).
 /// Safe under the SWA-2048 physical ring (Z3 Theorem #2 allows up to M=1024).
-pub const MAX_SAM_VERIFY_M: usize = 64;
+pub const MAX_SAM_VERIFY_M: usize = 256;
 
-/// Measured GB10 verify latency curve (ms) for CUDA-Graph widths `{1,2,3,4,5,6,8,12,16,24,32,48,64}`.
-/// Anchored to R19.1 `nsys` breakdown and R20.5/R20.9 single-read PICO12 / certified `lm_head`.
-pub const GB10_VERIFY_WIDTHS_MS: [(usize, f64); 13] = [
+/// Measured GB10 verify latency curve (ms) for CUDA-Graph widths `{1..6,8,12,16,24,32,48,64,96,128,192,256}`.
+/// Anchored to R212/R213 `nsys` breakdown (NVFP4 FP16-MMA + MXFP8 BF16-MMA TC MoE + cuBLAS BF16 dense).
+pub const GB10_VERIFY_WIDTHS_MS: [(usize, f64); 17] = [
     (1, 23.0),
     (2, 28.0),
     (3, 32.0),
@@ -37,14 +37,18 @@ pub const GB10_VERIFY_WIDTHS_MS: [(usize, f64); 13] = [
     (6, 43.0),
     (8, 48.0),
     (12, 55.0),
-    (16, 66.0),
-    (24, 77.0),
-    (32, 84.0),
-    (48, 94.0),
-    (64, 104.0),
+    (16, 64.0),
+    (24, 72.0),
+    (32, 78.0),
+    (48, 86.0),
+    (64, 94.0),
+    (96, 102.0),
+    (128, 110.0),
+    (192, 122.0),
+    (256, 134.0),
 ];
-/// Calibrated R20.9c 5-layer `dflash2-v5` draft latency (ms).
-pub const GB10_DRAFT_MS: f64 = 3.1;
+/// Calibrated Wave 9 (R212) 5-layer `dflash2-v5` draft latency (ms).
+pub const GB10_DRAFT_MS: f64 = 2.9;
 /// Expected per-token continuation acceptance probability for verbatim 12-gram SAM hits.
 pub const SAM_CONTINUE_PROB: f64 = 0.94;
 /// Conservative continuation probability for non-record neural-prefix `gram12` extensions (prevents Code overshoot).
@@ -53,7 +57,7 @@ pub const GRAM12_EXT_CONTINUE_PROB: f64 = 0.90;
 const MAX_GRAM12_EXT_M: usize = 16;
 
 /// Allowed CUDA-Graph verify widths (sorted ascending).
-const GRAPH_VERIFY_WIDTHS: [usize; 13] = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64];
+const GRAPH_VERIFY_WIDTHS: [usize; 17] = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
 
 #[inline]
 fn ddtree_max_nodes() -> usize {
@@ -362,10 +366,30 @@ pub struct RollingSuffixMatcher {
     gram12: HashMap<u64, [usize; 8]>,
     /// Stores up to 8 recent exclusive end indices per 4-gram hash (period proposals ONLY).
     gram4: HashMap<u64, [usize; 8]>,
+    /// Stores up to 8 recent exclusive end indices per digit-masked 4-gram hash (period proposals ONLY).
+    masked_gram4: HashMap<u64, [usize; 8]>,
     indexed_len: usize,
 }
 
 impl RollingSuffixMatcher {
+    #[inline]
+    fn mask_tok(tok: u32, digits: &DigitCodec) -> u32 {
+        if digits.is_digit_tok(tok) {
+            u32::MAX
+        } else {
+            tok
+        }
+    }
+
+    #[inline]
+    fn mask_slice4(pat: &[u32], digits: &DigitCodec) -> [u32; 4] {
+        [
+            Self::mask_tok(pat[0], digits),
+            Self::mask_tok(pat[1], digits),
+            Self::mask_tok(pat[2], digits),
+            Self::mask_tok(pat[3], digits),
+        ]
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -405,7 +429,13 @@ impl RollingSuffixMatcher {
 
     /// Incrementally index newly finalized 12-gram suffixes (and bounded tail 4-grams for
     /// repeating-record period proposals) in `history` up to `history.len()`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_history(&mut self, history: &[u32]) {
+        self.sync_history_with_digits(history, None);
+    }
+
+    /// Like `sync_history`, additionally populating `masked_gram4` when `digits` is provided.
+    pub fn sync_history_with_digits(&mut self, history: &[u32], digits: Option<&DigitCodec>) {
         let target = history.len();
         if target <= self.indexed_len {
             return;
@@ -417,8 +447,16 @@ impl RollingSuffixMatcher {
                 Self::push_occ(&mut self.gram12, h12, end);
             }
             if end >= 4 && target - end <= 4096 {
-                let h4 = Self::hash_slice(&history[end - 4..end]);
+                let s4 = &history[end - 4..end];
+                let h4 = Self::hash_slice(s4);
                 Self::push_occ(&mut self.gram4, h4, end);
+                if let Some(dc) = digits {
+                    let mpat = Self::mask_slice4(s4, dc);
+                    if mpat.iter().any(|&x| x != u32::MAX) {
+                        let hm = Self::hash_slice(&mpat);
+                        Self::push_occ(&mut self.masked_gram4, hm, end);
+                    }
+                }
             }
             self.indexed_len = end;
         }
@@ -556,27 +594,47 @@ impl RollingSuffixMatcher {
 
         for &e0 in &anchor_ends[..n_anchors] {
             let pat = &history[e0 - 4..e0];
+            let mpat = Self::mask_slice4(pat, digits);
             let h4 = Self::hash_slice(pat);
-            let Some(&ring) = self.gram4.get(&h4) else {
-                continue;
-            };
-            // Gather collision-verified anchor positions strictly before e0, newest-first.
-            let mut occs = [0usize; 8];
+            let hm = Self::hash_slice(&mpat);
+            let has_non_digit = mpat.iter().any(|&x| x != u32::MAX);
+            // Gather collision-verified anchor positions strictly before e0 from both
+            // exact gram4 and digit-masked masked_gram4 (deduplicated, newest-first).
+            let mut occs = [0usize; 16];
             let mut n_occ = 0usize;
-            for &pos in ring.iter().rev() {
-                if pos >= 4 && pos < e0 && &history[pos - 4..pos] == pat {
-                    occs[n_occ] = pos;
-                    n_occ += 1;
+            if let Some(&ring) = self.gram4.get(&h4) {
+                for &pos in ring.iter().rev() {
+                    if pos >= 4 && pos < e0 && &history[pos - 4..pos] == pat && n_occ < occs.len() {
+                        occs[n_occ] = pos;
+                        n_occ += 1;
+                    }
+                }
+            }
+            if has_non_digit {
+                if let Some(&ring) = self.masked_gram4.get(&hm) {
+                    for &pos in ring.iter().rev() {
+                        if pos >= 4
+                            && pos < e0
+                            && Self::mask_slice4(&history[pos - 4..pos], digits) == mpat
+                            && !occs[..n_occ].contains(&pos)
+                            && n_occ < occs.len()
+                        {
+                            occs[n_occ] = pos;
+                            n_occ += 1;
+                        }
+                    }
                 }
             }
             if n_occ < 2 {
                 continue;
             }
+            // Keep descending order (newest-first) when exact & masked hits merge.
+            occs[..n_occ].sort_unstable_by(|a, b| b.cmp(a));
             // Try consecutive anchor chains starting at occs[i] (period p = e0 - occs[i]).
             for i in 0..n_occ {
                 let e1 = occs[i];
                 let p = e0 - e1;
-                if !(5..=256).contains(&p) {
+                if !(4..=256).contains(&p) {
                     continue;
                 }
                 // Find e2 (approx e1 - p, allowing ±4 token drift for digit width changes) and optional e3.
@@ -620,7 +678,30 @@ impl RollingSuffixMatcher {
                     continue;
                 }
                 let rlen = recs[0].len();
-                if rlen < 5 || recs[1].len() != rlen || (n_complete >= 3 && recs[2].len() != rlen) {
+                let min_rlen = if n_complete >= 3 { 4 } else { 5 };
+                if rlen < min_rlen {
+                    continue;
+                }
+                if recs[1].len() != rlen {
+                    if let Some((v_draft, v_m)) = Self::match_varlen_record(
+                        &recs[0],
+                        &recs[1],
+                        (n_complete >= 3).then_some(&recs[2]),
+                        &tail_items,
+                        anchor_tok,
+                        digits,
+                        cap_m,
+                    ) {
+                        if best_draft.is_none_or(|(_, bm)| v_m > bm) {
+                            best_draft = Some((v_draft, v_m));
+                            if v_m == cap_m {
+                                return best_draft;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if n_complete >= 3 && recs[2].len() != rlen {
                     continue;
                 }
                 if tail_items.len() >= rlen {
@@ -631,7 +712,10 @@ impl RollingSuffixMatcher {
                 if n_complete >= 3 {
                     let est_start = e3.saturating_sub(p + 4);
                     for back in est_start..e3.saturating_sub(3) {
-                        if &history[back..back + 4] == pat && (e3 - (back + 4)) + 4 >= p && p + 4 >= (e3 - (back + 4)) {
+                        let s4 = &history[back..back + 4];
+                        let anchor_ok = s4 == pat
+                            || (has_non_digit && Self::mask_slice4(s4, digits) == mpat);
+                        if anchor_ok && (e3 - (back + 4)) + 4 >= p && p + 4 >= (e3 - (back + 4)) {
                             if Self::parse_items(&history[back + 4..e3], digits, &mut recs[3])
                                 && recs[3].len() == rlen
                             {
@@ -648,7 +732,7 @@ impl RollingSuffixMatcher {
                 let mut wildcards = 0usize;
                 let mut progressing_nums = 0usize;
                 let mut ok = true;
-                let max_wildcards = rlen / 4;
+                let max_wildcards = if rlen <= 4 { 0 } else { rlen / 4 };
                 rules.clear();
                 for idx in 0..rlen {
                     let a = recs[0][idx];
@@ -779,8 +863,13 @@ impl RollingSuffixMatcher {
                         }
                     }
                 }
+                let min_struct = if n_complete >= 3 && wildcards == 0 && progressing_nums >= 1 {
+                    2
+                } else {
+                    4
+                };
                 if !ok
-                    || struct_toks < 4
+                    || struct_toks < min_struct
                     || struct_toks * 2 < rlen
                     || (wildcards > 0 && struct_toks * 3 < rlen * 2)
                     || (wildcards > 0 && n_complete < 3)
@@ -934,6 +1023,126 @@ impl RollingSuffixMatcher {
         best_draft
     }
 
+    /// R211: Delimiter-aligned variable-length record predictor.
+    /// When consecutive records have differing lengths (e.g., variable-length strings or descriptions),
+    /// matches a >= 3-token structural tail suffix inside `rec0` and `rec1` and emits deterministic
+    /// tokens/linear-counter fields immediately following that suffix (wrapping cleanly across record
+    /// boundaries while both records agree).
+    #[allow(clippy::too_many_arguments)]
+    fn match_varlen_record(
+        rec0: &[RecItem],
+        rec1: &[RecItem],
+        rec2: Option<&Vec<RecItem>>,
+        tail_items: &[RecItem],
+        anchor_tok: u32,
+        digits: &DigitCodec,
+        cap_m: usize,
+    ) -> Option<([u32; MAX_SAM_VERIFY_M], usize)> {
+        if rec0.len() < 8 || rec1.len() < 8 || cap_m < 8 {
+            return None;
+        }
+        let cont_limit = cap_m - 1;
+        // Require a trailing structural suffix of >= 3 consecutive non-digit tokens in tail_items.
+        if tail_items.len() < 3 {
+            return None;
+        }
+        let t_suf = &tail_items[tail_items.len() - 3..];
+        if !t_suf.iter().all(|it| matches!(it, RecItem::Tok(_))) {
+            return None;
+        }
+        // Find rightmost occurrence of t_suf inside rec0 and rec1.
+        let find_suffix_end = |rec: &[RecItem]| -> Option<usize> {
+            if rec.len() < 3 {
+                return None;
+            }
+            (3..=rec.len()).rev().find(|&e| &rec[e - 3..e] == t_suf)
+        };
+        let p0 = find_suffix_end(rec0)?;
+        let p1 = find_suffix_end(rec1)?;
+        let p2_opt = rec2.and_then(|r2| find_suffix_end(r2.as_slice()));
+
+        let mut encoded: Vec<u32> = Vec::with_capacity(cont_limit);
+        let mut i0 = p0;
+        let mut i1 = p1;
+        let mut i2_opt = p2_opt;
+        let mut wrapped = false;
+        let mut matched_struct = 3usize; // trailing 3 structural anchor tokens
+
+        while encoded.len() < cont_limit {
+            if i0 >= rec0.len() || i1 >= rec1.len() {
+                if !wrapped && i0 == rec0.len() && i1 == rec1.len() {
+                    i0 = 0;
+                    i1 = 0;
+                    if let Some(r2) = rec2 {
+                        i2_opt = if i2_opt == Some(r2.len()) { Some(0) } else { None };
+                    }
+                    wrapped = true;
+                } else {
+                    break;
+                }
+            }
+            match (rec0[i0], rec1[i1]) {
+                (RecItem::Tok(t0), RecItem::Tok(t1)) if t0 == t1 => {
+                    if let (Some(r2), Some(i2)) = (rec2, i2_opt) {
+                        if i2 >= r2.len() || r2[i2] != RecItem::Tok(t0) {
+                            break;
+                        }
+                    }
+                    encoded.push(t0);
+                    matched_struct += 1;
+                }
+                (RecItem::Num { val: v0, pad_width: pw0 }, RecItem::Num { val: v1, pad_width: pw1 }) => {
+                    let d1 = v0 - v1;
+                    if d1.abs() > 1000 {
+                        break;
+                    }
+                    if let (Some(r2), Some(i2)) = (rec2, i2_opt) {
+                        if i2 >= r2.len() {
+                            break;
+                        }
+                        if let RecItem::Num { val: v2, .. } = r2[i2] {
+                            if v1 - v2 != d1 {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let step = if wrapped { 2i64 } else { 1i64 };
+                    let Some(next_val) = d1
+                        .checked_mul(step)
+                        .and_then(|off| v0.checked_add(off))
+                        .filter(|&v| (0..=999_999).contains(&v))
+                    else {
+                        break;
+                    };
+                    let pad = match (pw0, pw1) {
+                        (Some(a), Some(b)) if a == b => Some(a as usize),
+                        _ => None,
+                    };
+                    let before = encoded.len();
+                    if !digits.encode_number(next_val, pad, &mut encoded) {
+                        encoded.truncate(before);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            i0 += 1;
+            i1 += 1;
+            i2_opt = i2_opt.map(|v| v + 1);
+        }
+
+        let produced = encoded.len().min(cont_limit);
+        if produced >= 7 && matched_struct >= 4 {
+            let mut draft = [anchor_tok; MAX_SAM_VERIFY_M];
+            draft[1..1 + produced].copy_from_slice(&encoded[..produced]);
+            Some((draft, 1 + produced))
+        } else {
+            None
+        }
+    }
+
     /// Query strict 12-gram suffix match against `history` (excluding self at `history.len()`).
     pub fn match_draft_16(
         &self,
@@ -1052,7 +1261,7 @@ impl RollingSuffixMatcher {
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
             cum_prob *= base_probs[k - 1] as f64;
-            if raw_p < 0.70 || cum_prob < 0.40 {
+            if cum_prob < 0.30 {
                 break;
             }
             let need_cont = (9usize).saturating_sub(k + 1); // total length > 8
@@ -1063,8 +1272,8 @@ impl RollingSuffixMatcher {
             let mut best_end: Option<usize> = None;
             let mut best_cont = 0usize;
 
-            // 12-gram-only collision-verified continuation match.
-            if hlen + k >= ORDER && gram_max_cont >= need_cont {
+            // 12-gram-only collision-verified continuation match (gated on raw_p >= 0.70 && cum_prob >= 0.35).
+            if raw_p >= 0.70 && cum_prob >= 0.35 && hlen + k >= ORDER && gram_max_cont >= need_cont {
                 let hist_take = ORDER - k;
                 let mut pat = [0u32; ORDER];
                 pat[..hist_take].copy_from_slice(&history[hlen - hist_take..hlen]);
@@ -1106,16 +1315,16 @@ impl RollingSuffixMatcher {
                 return Some((draft, total_m, ext_probs));
             }
 
-            // Conservative Graft: strictly require high confidence (raw_p >= 0.80 && cum_prob >= 0.50)
-            // before probing repeating-record/counter extrapolation on [history_tail, d1..dk].
-            if let Some(dc) = digits.filter(|_| raw_p >= 0.80 && cum_prob >= 0.50 && sam_record_enabled()) {
+            // Post-wildcard Graft: allow a single lower-confidence token earlier in the neural prefix
+            // if a subsequent structural token recovers high confidence (raw_p >= 0.75 && cum_prob >= 0.35).
+            if let Some(dc) = digits.filter(|_| raw_p >= 0.75 && cum_prob >= 0.35 && sam_record_enabled()) {
                 let tail_take = hlen.min(512);
                 graft_buf.clear();
                 graft_buf.extend_from_slice(&history[hlen - tail_take..hlen]);
                 graft_buf.extend_from_slice(&neural_draft[1..=k]);
                 let mut graft_sam = RollingSuffixMatcher::new();
                 // Index only the recent window for period proposals (bounded <= 519 tokens).
-                graft_sam.sync_history(&graft_buf[..graft_buf.len().saturating_sub(1)]);
+                graft_sam.sync_history_with_digits(&graft_buf[..graft_buf.len().saturating_sub(1)], Some(dc));
                 if let Some((rec_draft, rec_m)) =
                     graft_sam.match_repeating_record_16(&graft_buf, neural_draft[k], dc, 1 + max_cont)
                 {
@@ -1151,10 +1360,19 @@ impl RollingSuffixMatcher {
     }
 
     /// Insert all tokens in `history[..history.len().saturating_sub(1)]` before querying `history` tail.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync_before_query(&mut self, history: &[u32]) {
         let safe_len = history.len().saturating_sub(1);
         if safe_len > self.indexed_len {
             self.sync_history(&history[..safe_len]);
+        }
+    }
+
+    /// Insert all tokens in `history[..history.len().saturating_sub(1)]` with digit-masked 4-gram indexing.
+    pub fn sync_before_query_with_digits(&mut self, history: &[u32], digits: &DigitCodec) {
+        let safe_len = history.len().saturating_sub(1);
+        if safe_len > self.indexed_len {
+            self.sync_history_with_digits(&history[..safe_len], Some(digits));
         }
     }
 }
@@ -1211,7 +1429,7 @@ pub fn select_adaptive_verify_width_specdec_cal(
 
     if used_sam {
         // Verified 12-gram / repeating-record SAM lookup is O(1) (~us, draft_ms = 0.0) with high verbatim continuation.
-        for &w in &[64usize, 48, 32, 24, 16, 12, 8] {
+        for &w in &[256usize, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8] {
             if cap >= w {
                 return w;
             }
@@ -2209,7 +2427,7 @@ impl InklingEngineRuntime {
         history.push(anchor_tok);
         let mut sam = RollingSuffixMatcher::new();
         if enable_sam {
-            sam.sync_before_query(&history);
+            sam.sync_before_query_with_digits(&history, &self.digit_codec);
         }
 
         let mut out = Vec::with_capacity(max_new_tokens);
@@ -2240,10 +2458,11 @@ impl InklingEngineRuntime {
             let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
             let mut sam_len = 0usize;
             let mut used_sam = false;
+            let mut used_sam_record = false;
             let mut mean_margin = 0.0f32;
             let mut tree_opt = None;
             if enable_sam {
-                sam.sync_before_query(&history);
+                sam.sync_before_query_with_digits(&history, &self.digit_codec);
                 if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
                     draft_block = sam_draft;
                     sam_len = len;
@@ -2259,6 +2478,7 @@ impl InklingEngineRuntime {
                         draft_block = rec_draft;
                         sam_len = len;
                         used_sam = true;
+                        used_sam_record = true;
                         sam_hits += 1;
                     }
                 }
@@ -2482,7 +2702,18 @@ impl InklingEngineRuntime {
                         cap_verify_m_for_pos(pos, desired, max_kv_toks)
                     }
                 } else {
-                    let step_sam_cap = if sam_streak == 0 { sam_cap_m.min(16) } else { sam_cap_m };
+                    let step_sam_cap = if used_sam_record {
+                        match sam_streak {
+                            0 => sam_cap_m.min(64),
+                            _ => sam_cap_m,
+                        }
+                    } else {
+                        match sam_streak {
+                            0 => sam_cap_m.min(16),
+                            1 => sam_cap_m.min(64),
+                            _ => sam_cap_m,
+                        }
+                    };
                     let max_step_m = if used_sam { step_sam_cap.min(sam_len) } else { MAX_VERIFY_M };
                     let desired = select_adaptive_verify_width_specdec_cal(
                         accepted_ema,
@@ -2799,7 +3030,7 @@ impl InklingEngineRuntime {
         history.push(anchor_tok);
         let mut sam = RollingSuffixMatcher::new();
         if enable_sam {
-            sam.sync_before_query(&history);
+            sam.sync_before_query_with_digits(&history, &self.digit_codec);
         }
 
         let mut out = Vec::with_capacity(max_new_tokens);
@@ -2832,11 +3063,12 @@ impl InklingEngineRuntime {
             let mut draft_block = [anchor_tok; MAX_SAM_VERIFY_M];
             let mut sam_len = 0usize;
             let mut used_sam = false;
+            let mut used_sam_record = false;
             let mut mean_margin = 0.0f32;
             let mut tree_opt = None;
             let td = Instant::now();
             if enable_sam {
-                sam.sync_before_query(&history);
+                sam.sync_before_query_with_digits(&history, &self.digit_codec);
                 if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
                     draft_block = sam_draft;
                     sam_len = len;
@@ -2852,6 +3084,7 @@ impl InklingEngineRuntime {
                         draft_block = rec_draft;
                         sam_len = len;
                         used_sam = true;
+                        used_sam_record = true;
                         sam_hits += 1;
                     }
                 }
@@ -3088,7 +3321,18 @@ impl InklingEngineRuntime {
                         cap_verify_m_for_pos(pos, desired, max_kv_toks)
                     }
                 } else {
-                    let step_sam_cap = if sam_streak == 0 { sam_cap_m.min(16) } else { sam_cap_m };
+                    let step_sam_cap = if used_sam_record {
+                        match sam_streak {
+                            0 => sam_cap_m.min(64),
+                            _ => sam_cap_m,
+                        }
+                    } else {
+                        match sam_streak {
+                            0 => sam_cap_m.min(16),
+                            1 => sam_cap_m.min(64),
+                            _ => sam_cap_m,
+                        }
+                    };
                     let max_step_m = if used_sam { step_sam_cap.min(sam_len) } else { MAX_VERIFY_M };
                     let desired = select_adaptive_verify_width_specdec_cal(
                         accepted_ema,
@@ -3351,7 +3595,7 @@ mod tests {
     #[test]
     fn adaptive_verify_width_maps_to_allowed_graph_set() {
         // Verify measured GB10 latency curve values.
-        for &(m, expected_ms) in &[(1, 23.0), (2, 28.0), (3, 32.0), (4, 35.5), (5, 39.5), (6, 43.0), (8, 48.0), (12, 55.0), (16, 66.0)] {
+        for &(m, expected_ms) in &[(1, 23.0), (2, 28.0), (3, 32.0), (4, 35.5), (5, 39.5), (6, 43.0), (8, 48.0), (12, 55.0), (16, 64.0)] {
             let err = (gb10_verify_latency_ms(m) - expected_ms).abs();
             assert!(err < 1e-6, "M={m}: pred={} expected={expected_ms} err={err}", gb10_verify_latency_ms(m));
         }
@@ -3874,8 +4118,8 @@ mod tests {
         sam.sync_before_query(&h);
         let (draft, m) = sam
             .match_repeating_record_16(&h, d(4), &dc, MAX_SAM_VERIFY_M)
-            .expect("expected SAM-64 synthesis");
-        assert_eq!(m, 64);
+            .expect("expected SAM-256 synthesis");
+        assert_eq!(m, 256);
         assert_eq!(&draft[1..7], &[E, A, B, C, D, d(5)]);
         assert_eq!(&draft[7..13], &[E, A, B, C, D, d(6)]);
 
@@ -3957,5 +4201,101 @@ mod tests {
             .expect("expected LoopFill Graft on branching tree primary path");
         assert_eq!(em, 32);
         assert_eq!(&ext[6..12], &[K1, K2, d(14), K3, K4, K5]);
+    }
+
+    #[test]
+    fn varlen_record_predicts_across_boundary_and_rejects_prose() {
+        let dc = make_test_digit_codec();
+        let d = |n: u32| 10_000 + n;
+        const HDR: u32 = 901;
+        const K1: u32 = 902;
+        const K2: u32 = 903;
+        const K3: u32 = 904;
+        const K4: u32 = 905;
+        const K5: u32 = 906;
+        const K6: u32 = 907;
+        const END: u32 = 908;
+        const V1: u32 = 950;
+        const V2: u32 = 951;
+        const V3: u32 = 952;
+        const V4: u32 = 953;
+
+        // Three records with DIFFERENT variable-length descriptions between HDR and K1..K3.
+        let mut h = Vec::new();
+        h.extend_from_slice(&[HDR, K1, K2, K3, K4, d(1), V1, K5, K6, K1, K2, K3, K4, END]);
+        h.extend_from_slice(&[HDR, K1, K2, K3, K4, d(2), V2, V3, K5, K6, K1, K2, K3, K4, END]);
+        h.extend_from_slice(&[HDR, K1, K2, K3, K4, d(3), V4, V1, V2, K5, K6, K1, K2, K3, K4, END]);
+        // Current record has a 1-token variable desc (960) followed by K5, K6, K1 (3 structural tokens).
+        h.extend_from_slice(&[HDR, K1, K2, K3, K4, d(4), 960, K5, K6, K1]);
+        let mut sam = RollingSuffixMatcher::new();
+        sam.sync_before_query(&h);
+        let (draft, m) = sam
+            .match_repeating_record_16(&h, K1, &dc, 64)
+            .expect("expected varlen delimited record match");
+        // Emits K2, K3, K4, END (wrap) HDR, K1, K2, K3, K4, d(5) = 10 tokens -> m=11.
+        assert_eq!(m, 11);
+        assert_eq!(&draft[1..11], &[K2, K3, K4, END, HDR, K1, K2, K3, K4, d(5)]);
+
+        // Unstructured prose without matching structural continuation returns None.
+        let prose: Vec<u32> = (1000..1040).collect();
+        let mut psam = RollingSuffixMatcher::new();
+        psam.sync_before_query(&prose);
+        assert!(psam.match_repeating_record_16(&prose, 1039, &dc, 64).is_none());
+    }
+
+    #[test]
+    fn masked_gram4_predicts_compact_math_and_csv_and_rejects_prose() {
+        let dc = make_test_digit_codec();
+        let d = |n: u32| 10_000 + n;
+        const COLON: u32 = 801;
+        const COMMA: u32 = 802;
+        const CARET: u32 = 803;
+        const EQ: u32 = 804;
+        const NL: u32 = 805;
+
+        // 1. Compact quadratic table: "22: 484, 23: 529, 24: 576, 25: 625, 26: 676, 27: " (period 4, rlen=4!)
+        let mut h1 = Vec::new();
+        for n in 22..=26u32 {
+            h1.extend_from_slice(&[d(n), COLON, d(n * n), COMMA]);
+        }
+        h1.extend_from_slice(&[d(27), COLON]);
+        let mut s1 = RollingSuffixMatcher::new();
+        s1.sync_before_query_with_digits(&h1, &dc);
+        let (draft1, m1) = s1
+            .match_repeating_record_16(&h1, COLON, &dc, 64)
+            .expect("expected masked_gram4 quadratic table prediction");
+        assert!(m1 >= 10);
+        assert_eq!(
+            &draft1[1..11],
+            &[d(729), COMMA, d(28), COLON, d(784), COMMA, d(29), COLON, d(841), COMMA]
+        );
+
+        // 2. Compact exponent table: "9^2=81\n10^2=100\n11^2=121\n12^2=144\n13^2=169\n14^2="
+        let mut h2 = Vec::new();
+        for n in 9..=13u32 {
+            h2.extend_from_slice(&[d(n), CARET, d(2), EQ, d(n * n), NL]);
+        }
+        h2.extend_from_slice(&[d(14), CARET, d(2), EQ]);
+        let mut s2 = RollingSuffixMatcher::new();
+        s2.sync_before_query_with_digits(&h2, &dc);
+        let (draft2, m2) = s2
+            .match_repeating_record_16(&h2, EQ, &dc, 64)
+            .expect("expected masked_gram4 exponent table prediction");
+        assert!(m2 >= 12);
+        assert_eq!(
+            &draft2[1..13],
+            &[d(196), NL, d(15), CARET, d(2), EQ, d(225), NL, d(16), CARET, d(2), EQ]
+        );
+
+        // 3. Prose with incidental non-arithmetic numbers must return None.
+        let p = vec![
+            100, d(2021), COMMA, d(5), 101, 102, d(12), 103,
+            100, d(2022), COMMA, d(7), 101, 102, d(19), 103,
+            100, d(2023), COMMA, d(4), 101, 102, d(8), 103,
+            100, d(2024), COMMA, d(9), 101, 102,
+        ];
+        let mut s3 = RollingSuffixMatcher::new();
+        s3.sync_before_query_with_digits(&p, &dc);
+        assert!(s3.match_repeating_record_16(&p, 102, &dc, 64).is_none());
     }
 }

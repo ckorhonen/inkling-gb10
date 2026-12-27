@@ -1025,7 +1025,9 @@ struct InklingRuntimeHandle {
     cublasHandle_t cublas;
     PrefillScratch* pf_scratch; // lazily allocated on first prefill_chunk call (0 RAM for short runs!)
     TcMoeSmallScratch* tc_moe_scratch; // R210: pre-allocated CUDA-Graph-safe Grouped TC MoE scratch (M <= 64)
-    int tc_moe_min_m;                  // R210: INKLING_TC_MOE_MIN_M (default 16)
+    int tc_moe_min_m;                  // R213b: INKLING_TC_MOE_MIN_M (default 48, 4/4 diff=None)
+    int tc_moe_mxfp8;                  // R213b: INKLING_TC_MOE_MXFP8 (default 1)
+    int cublas_dense_min_m;            // R213: INKLING_CUBLAS_DENSE_MIN_M (default 64)
     // Global root weights
     __nv_bfloat16* embed;
     __nv_bfloat16* embed_norm;
@@ -1126,8 +1128,8 @@ struct InklingRuntimeHandle {
     float* d_partial_l;    // [24, 64]
     float* d_logits;       // [200058]
 
-    // ---- R15 Batched M<=16 Buffers, SConv4 Rollback History, Target Feature Taps, DFlash2 & CUDA Graphs ----
-    static constexpr int MAX_BM = 64;
+    // ---- R15/R213 Batched M<=256 Buffers, SConv4 Rollback History, Target Feature Taps, DFlash2 & CUDA Graphs ----
+    static constexpr int MAX_BM = 256;
     int32_t* d_b_toks;          // [8]
     int32_t* d_b_pos_base;      // [1]
     float* d_b_cur;             // [8, 2304]
@@ -1705,14 +1707,24 @@ extern "C" void* inkling_runtime_create_ex(int max_global_pages, int max_lora_sl
     // Leaves all 24 MiB of GB10 L2 available to core=[6,18) weights & activations.
     rt->l2_persist_win_bytes = 0;
 
-    // R210b: Pre-allocate CUDA-Graph-safe Grouped Tensor-Core MoE scratch (M <= 64).
-    // Default OFF (999) so decode always uses exact-parity MAX_G=8 chunked FP16 __hfma2 MoE.
+    // R213b: Pre-allocate CUDA-Graph-safe Grouped TC MoE scratch (M <= 256).
+    // Default INKLING_TC_MOE_MIN_M=48 (NVFP4 FP16-MMA + MXFP8 BF16-MMA FP32-slots, 4/4 diff=None!).
     rt->tc_moe_scratch = inkling::tc_moe_small_scratch_create();
     {
         const char* env = getenv("INKLING_TC_MOE_MIN_M");
-        int min_m = (env && env[0]) ? atoi(env) : 999;
+        int min_m = (env && env[0]) ? atoi(env) : 48;
         if (min_m < 1) min_m = 1;
         rt->tc_moe_min_m = min_m;
+    }
+    {
+        const char* env = getenv("INKLING_TC_MOE_MXFP8");
+        rt->tc_moe_mxfp8 = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+    }
+    {
+        const char* env = getenv("INKLING_CUBLAS_DENSE_MIN_M");
+        int min_m = (env && env[0]) ? atoi(env) : 64;
+        if (min_m < 1) min_m = 1;
+        rt->cublas_dense_min_m = min_m;
     }
 
     cudaStreamSynchronize(rt->stream);
@@ -2403,9 +2415,18 @@ static void batch_run_visit(
         }
     }
 
-    // 4. Fused 6-Projection Dense GEMM (R12-A: PICO12 when CleanBase or live Multi-LoRA SGMV; BF16 when in-place merged!)
-    bool use_p12 = (rt->use_pico12 && rt->inplace_merged_slot < 0);
-    if (use_p12) {
+    // 4. Fused 6-Projection Dense GEMM (R213: cuBLAS BF16 Tensor Cores for M>=64; PICO12 otherwise)
+    bool use_cublas_dense = (M >= rt->cublas_dense_min_m && rt->cublas != nullptr);
+    bool use_p12 = (!use_cublas_dense && rt->use_pico12 && rt->inplace_merged_slot < 0);
+    if (use_cublas_dense) {
+        cublasSetStream(rt->cublas, rt->stream);
+        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wq, rt->d_b_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, rt->d_b_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, rt->d_b_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wr, rt->d_b_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.gate_attn, rt->d_b_gate, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.attn_sink_proj, rt->d_b_sinks, M, RT_Q_HEADS, RT_HIDDEN, 1.0f, 0.0f);
+    } else if (use_p12) {
         launch_batch_fused_attn_6proj_pico12(
             rt->d_b_norm_q, bx_k, bx_v,
             L.wq_p12, L.wk_p12, L.wv_p12, L.wr_p12, L.gate_attn_p12, L.attn_sink_proj,
@@ -2514,7 +2535,9 @@ static void batch_run_visit(
     }
 
     // 9. Wo (sigmoid gate folded into stage2!) + Fused Post-Attn SConv4 & Residual Add
-    if (use_p12) {
+    if (use_cublas_dense) {
+        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1.0f, 0.0f);
+    } else if (use_p12) {
         launch_batch_dense_gemm_pico12(rt->d_b_attn_out, L.wo_p12, rt->d_b_wo_out, M, rt->stream);
     } else {
         launch_dense_gemm_bf16(rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1, rt->stream);
@@ -2554,7 +2577,7 @@ static void batch_run_visit(
         rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
 
     if (M >= rt->tc_moe_min_m && M <= InklingRuntimeHandle::MAX_BM && rt->tc_moe_scratch &&
-        !(L.is_mxfp8 && L.has_ep3)) {
+        !(L.is_mxfp8 && (L.has_ep3 || !rt->tc_moe_mxfp8))) {
         inkling::pf_run_moe_from_top8_pal4(
             rt->tc_moe_scratch, rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w, L.is_mxfp8,
             L.w13_fp4, L.w13_scale, L.has_pal4 ? &L.w13_pal4 : nullptr, L.w13_amax, L.w13_outer_denom,
@@ -2817,8 +2840,8 @@ extern "C" int inkling_runtime_forward_batch(
         launch_snap_kv12s_spill_cnt_all8(live_ptrs, snap_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
     }
 
-    // R15/R20.9c: CUDA Graph caching for ALL 13 widths M in {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64}!
-    bool use_graph = (M >= 1 && M <= 6) || (M == 8) || (M == 12) || (M == 16) || (M == 24) || (M == 32) || (M == 48) || (M == 64);
+    // R15/R211: CUDA Graph caching for ALL 15 widths M in {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128}!
+    bool use_graph = (M >= 1 && M <= 6) || (M == 8) || (M == 12) || (M == 16) || (M == 24) || (M == 32) || (M == 48) || (M == 64) || (M == 96) || (M == 128);
     if (use_graph) {
         auto key = std::make_tuple(M, adapter_slot, split_bucket, swa_split_bucket, compute_logits, capture_sconv_hist, rt->inplace_merged_slot);
         auto it = rt->graph_cache.find(key);
@@ -3177,7 +3200,7 @@ static void batch_run_visit_tree(
         rt->d_b_router_sig, rt->d_b_router_sel, rt->d_b_top8_ids, rt->d_b_top8_w, M);
 
     if (M >= rt->tc_moe_min_m && M <= InklingRuntimeHandle::MAX_BM && rt->tc_moe_scratch &&
-        !(L.is_mxfp8 && L.has_ep3)) {
+        !(L.is_mxfp8 && (L.has_ep3 || !rt->tc_moe_mxfp8))) {
         inkling::pf_run_moe_from_top8_pal4(
             rt->tc_moe_scratch, rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w, L.is_mxfp8,
             L.w13_fp4, L.w13_scale, L.has_pal4 ? &L.w13_pal4 : nullptr, L.w13_amax, L.w13_outer_denom,

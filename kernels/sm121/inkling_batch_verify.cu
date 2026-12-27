@@ -1651,8 +1651,8 @@ void launch_batch_fused_attn_6proj_pico12(
         batch_fused_attn_6proj_pico12_splitk_m64_kernel<<<grid, 256, 0, stream>>>(
             x_q, x_k, x_v, wq, wk, wv, wr, wgate, wsink, yq, yk, yv, yr, ygate, ysink, M);
     } else {
-        for (int m0 = 0; m0 < M; m0 += 32) {
-            int cm = (M - m0 < 32) ? (M - m0) : 32;
+        for (int m0 = 0; m0 < M; m0 += 64) {
+            int cm = (M - m0 < 64) ? (M - m0) : 64;
             launch_batch_fused_attn_6proj_pico12(
                 x_q + (size_t)m0 * B_HIDDEN, x_k + (size_t)m0 * B_HIDDEN, x_v + (size_t)m0 * B_HIDDEN,
                 wq, wk, wv, wr, wgate, wsink,
@@ -1955,8 +1955,8 @@ void launch_batch_dense_gemm_pico12(
     } else if (M <= 64) {
         batch_dense_gemm_pico12_splitk_m64_kernel<<<grid, 256, 0, stream>>>(x, w, y, M);
     } else {
-        for (int m0 = 0; m0 < M; m0 += 32) {
-            int cm = (M - m0 < 32) ? (M - m0) : 32;
+        for (int m0 = 0; m0 < M; m0 += 64) {
+            int cm = (M - m0 < 64) ? (M - m0) : 64;
             launch_batch_dense_gemm_pico12(x + (size_t)m0 * w.cols, w, y + (size_t)m0 * w.rows, cm, stream);
         }
     }
@@ -4845,7 +4845,10 @@ __global__ void batch_causal_attn_tree_shared_kv_stage1_kernel(
     }
 
     // Phase 2: Staging tree nodes j in [0, m_lim) inside their true logical page split
-    if (m_lim > 0) {
+    // R211: skip redundant SMEM load & sync on 7/8 splits that cannot own any tree node [pos_base..pos_base+7].
+    int s0 = (pos_base >> 7) % num_splits;
+    int s1 = ((pos_base + 7) >> 7) % num_splits;
+    if (m_lim > 0 && (split == s0 || split == s1)) {
         int total_vec = m_lim * 16;
         for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
             bool is_v = idx >= total_vec;
@@ -5080,7 +5083,10 @@ __global__ void batch_causal_attn_kv12s_tree_shared_kv_stage1_kernel(
     }
 
     // Phase 2: Staging BF16 tree nodes j in [0, m_lim) inside their true logical page split
-    if (m_lim > 0) {
+    // R211: skip redundant SMEM load & sync on splits that cannot own any tree node [pos_base..pos_base+7].
+    int s0 = (pos_base >> 7) % num_splits;
+    int s1 = ((pos_base + 7) >> 7) % num_splits;
+    if (m_lim > 0 && (split == s0 || split == s1)) {
         int total_vec = m_lim * 16;
         for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
             bool is_v = idx >= total_vec;

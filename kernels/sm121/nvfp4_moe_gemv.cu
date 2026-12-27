@@ -255,21 +255,28 @@ __device__ __forceinline__ void nvfp4_accum_half16(
     for (int t = 0; t < MAX_G; ++t) {
         if (t < g_cnt) {
             const uint4* xv = reinterpret_cast<const uint4*>(x_base + (size_t)s_idx[t] * stride + k_off);
-            __half2 hacc = __float2half2_rn(0.0f);
+            float bacc = 0.0f;
             {
                 uint4 x0p = __ldg(xv + 0);
                 const __half2* xh0 = reinterpret_cast<const __half2*>(&x0p);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) hacc = __hfma2(dw[j], xh0[j], hacc);
+                for (int j = 0; j < 4; ++j) {
+                    float2 wf = __half22float2(dw[j]);
+                    float2 xf = __half22float2(xh0[j]);
+                    bacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, bacc));
+                }
             }
             {
                 uint4 x1p = __ldg(xv + 1);
                 const __half2* xh1 = reinterpret_cast<const __half2*>(&x1p);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) hacc = __hfma2(dw[4 + j], xh1[j], hacc);
+                for (int j = 0; j < 4; ++j) {
+                    float2 wf = __half22float2(dw[4 + j]);
+                    float2 xf = __half22float2(xh1[j]);
+                    bacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, bacc));
+                }
             }
-            float2 f = __half22float2(hacc);
-            acc[t] = fmaf(f.x + f.y, scale, acc[t]);
+            acc[t] = fmaf(bacc, scale, acc[t]);
         }
     }
 }
@@ -340,43 +347,32 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_pair_h2 = [](uint2 gw, uint2 uw, const uint4* xv) -> float2 {
-        __half2 hg = __float2half2_rn(0.0f);
-        __half2 hu = __float2half2_rn(0.0f);
+        float hg = 0.0f, hu = 0.0f;
         {
             uint4 x0p = __ldg(xv + 0);
             const __half2* xh0 = reinterpret_cast<const __half2*>(&x0p);
-            __half2 g0 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.x));
-            __half2 u0 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.x));
-            hg = __hfma2(g0, xh0[0], hg); hu = __hfma2(u0, xh0[0], hu);
-            g0 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.x >> 8));
-            u0 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.x >> 8));
-            hg = __hfma2(g0, xh0[1], hg); hu = __hfma2(u0, xh0[1], hu);
-            g0 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.x >> 16));
-            u0 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.x >> 16));
-            hg = __hfma2(g0, xh0[2], hg); hu = __hfma2(u0, xh0[2], hu);
-            g0 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.x >> 24));
-            u0 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.x >> 24));
-            hg = __hfma2(g0, xh0[3], hg); hu = __hfma2(u0, xh0[3], hu);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh0[j]);
+                float2 gf = __half22float2(decode_e2m1x2_h2(static_cast<uint8_t>(gw.x >> (j * 8))));
+                float2 uf = __half22float2(decode_e2m1x2_h2(static_cast<uint8_t>(uw.x >> (j * 8))));
+                hg = fmaf(gf.x, xf.x, fmaf(gf.y, xf.y, hg));
+                hu = fmaf(uf.x, xf.x, fmaf(uf.y, xf.y, hu));
+            }
         }
         {
             uint4 x1p = __ldg(xv + 1);
             const __half2* xh1 = reinterpret_cast<const __half2*>(&x1p);
-            __half2 g1 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.y));
-            __half2 u1 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.y));
-            hg = __hfma2(g1, xh1[0], hg); hu = __hfma2(u1, xh1[0], hu);
-            g1 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.y >> 8));
-            u1 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.y >> 8));
-            hg = __hfma2(g1, xh1[1], hg); hu = __hfma2(u1, xh1[1], hu);
-            g1 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.y >> 16));
-            u1 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.y >> 16));
-            hg = __hfma2(g1, xh1[2], hg); hu = __hfma2(u1, xh1[2], hu);
-            g1 = decode_e2m1x2_h2(static_cast<uint8_t>(gw.y >> 24));
-            u1 = decode_e2m1x2_h2(static_cast<uint8_t>(uw.y >> 24));
-            hg = __hfma2(g1, xh1[3], hg); hu = __hfma2(u1, xh1[3], hu);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh1[j]);
+                float2 gf = __half22float2(decode_e2m1x2_h2(static_cast<uint8_t>(gw.y >> (j * 8))));
+                float2 uf = __half22float2(decode_e2m1x2_h2(static_cast<uint8_t>(uw.y >> (j * 8))));
+                hg = fmaf(gf.x, xf.x, fmaf(gf.y, xf.y, hg));
+                hu = fmaf(uf.x, xf.x, fmaf(uf.y, xf.y, hu));
+            }
         }
-        float2 fg = __half22float2(hg);
-        float2 fu = __half22float2(hu);
-        return make_float2(fg.x + fg.y, fu.x + fu.y);
+        return make_float2(hg, hu);
     };
 
     for (int g_base = 0; g_base < step_limit; g_base += MAX_G) {
@@ -684,25 +680,28 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_h2 = [](uint2 w_bytes, const uint4* xv) -> float {
-        __half2 hacc = __float2half2_rn(0.0f);
+        float hacc = 0.0f;
         {
             uint4 x0p = __ldg(xv + 0);
             const __half2* xh0 = reinterpret_cast<const __half2*>(&x0p);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.x)), xh0[0], hacc);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.x >> 8)), xh0[1], hacc);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.x >> 16)), xh0[2], hacc);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.x >> 24)), xh0[3], hacc);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh0[j]);
+                float2 wf = __half22float2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.x >> (j * 8))));
+                hacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, hacc));
+            }
         }
         {
             uint4 x1p = __ldg(xv + 1);
             const __half2* xh1 = reinterpret_cast<const __half2*>(&x1p);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.y)), xh1[0], hacc);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.y >> 8)), xh1[1], hacc);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.y >> 16)), xh1[2], hacc);
-            hacc = __hfma2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.y >> 24)), xh1[3], hacc);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh1[j]);
+                float2 wf = __half22float2(decode_e2m1x2_h2(static_cast<uint8_t>(w_bytes.y >> (j * 8))));
+                hacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, hacc));
+            }
         }
-        float2 f = __half22float2(hacc);
-        return f.x + f.y;
+        return hacc;
     };
 
     for (int g_base = 0; g_base < step_limit; g_base += MAX_G) {
@@ -987,7 +986,7 @@ inline Nvfp4MoeScratch& ensure_nvfp4_moe_scratch(int M) {
         if (s.d_x_h) cudaFree(s.d_x_h);
         if (s.d_w2_slots) cudaFree(s.d_w2_slots);
         if (s.d_gslots) cudaFree(s.d_gslots);
-        s.cap_m = (M < 64) ? 64 : M;
+        s.cap_m = (M < 256) ? 256 : M;
         cudaMalloc(&s.d_hidden_act, (size_t)s.cap_m * TOP_K * INTER * sizeof(float));
         cudaMalloc(&s.d_hidden_act_h, (size_t)s.cap_m * TOP_K * INTER * sizeof(__half));
         cudaMalloc(&s.d_x_h, (size_t)s.cap_m * HIDDEN * sizeof(__half));
@@ -1062,8 +1061,7 @@ inline void launch_nvfp4_moe_r4_h2(
     } else if (M <= 8) {
         launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     } else {
-        // R210: Zero-spill MAX_G=8 chunking for M > 8 (beats slow MAX_G=64 64-trip branch loop;
-        // M >= tc_moe_min_m routes to Grouped Tensor-Core MoE).
+        // R213: Zero-spill MAX_G=8 fallback (M >= 24 routes to Grouped Tensor-Core MoE).
         launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     }
     sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(s.d_w2_slots, out, M);
@@ -1212,21 +1210,28 @@ __device__ __forceinline__ void mxfp8_accum_half16(
     for (int t = 0; t < MAX_G; ++t) {
         if (t < g_cnt) {
             const uint4* xv = reinterpret_cast<const uint4*>(x_base + (size_t)s_idx[t] * stride + k_off);
-            __half2 hacc = __float2half2_rn(0.0f);
+            float bacc = 0.0f;
             {
                 uint4 x0p = __ldg(xv + 0);
                 const __half2* xh0 = reinterpret_cast<const __half2*>(&x0p);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) hacc = __hfma2(dw[j], xh0[j], hacc);
+                for (int j = 0; j < 4; ++j) {
+                    float2 wf = __half22float2(dw[j]);
+                    float2 xf = __half22float2(xh0[j]);
+                    bacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, bacc));
+                }
             }
             {
                 uint4 x1p = __ldg(xv + 1);
                 const __half2* xh1 = reinterpret_cast<const __half2*>(&x1p);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) hacc = __hfma2(dw[4 + j], xh1[j], hacc);
+                for (int j = 0; j < 4; ++j) {
+                    float2 wf = __half22float2(dw[4 + j]);
+                    float2 xf = __half22float2(xh1[j]);
+                    bacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, bacc));
+                }
             }
-            float2 f = __half22float2(hacc);
-            acc[t] = fmaf(f.x + f.y, scale, acc[t]);
+            acc[t] = fmaf(bacc, scale, acc[t]);
         }
     }
 }
@@ -1290,33 +1295,38 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_mxfp8_pair = [](uint4 gw, uint4 uw, const uint4* xv) -> float2 {
-        __half2 hg = __float2half2_rn(0.0f), hu = __float2half2_rn(0.0f);
+        float hg = 0.0f, hu = 0.0f;
+        const uint32_t* g32 = &gw.x;
+        const uint32_t* u32 = &uw.x;
         {
             uint4 x0p = __ldg(xv + 0);
             const __half2* xh0 = reinterpret_cast<const __half2*>(&x0p);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.x)), xh0[0], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.x)), xh0[0], hu);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.x >> 16)), xh0[1], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.x >> 16)), xh0[1], hu);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.y)), xh0[2], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.y)), xh0[2], hu);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.y >> 16)), xh0[3], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.y >> 16)), xh0[3], hu);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh0[j]);
+                uint32_t gp = g32[j >> 1], up = u32[j >> 1];
+                int sh = (j & 1) * 16;
+                float2 gf = __half22float2(decode_fp8x2_h2(static_cast<uint16_t>(gp >> sh)));
+                float2 uf = __half22float2(decode_fp8x2_h2(static_cast<uint16_t>(up >> sh)));
+                hg = fmaf(gf.x, xf.x, fmaf(gf.y, xf.y, hg));
+                hu = fmaf(uf.x, xf.x, fmaf(uf.y, xf.y, hu));
+            }
         }
         {
             uint4 x1p = __ldg(xv + 1);
             const __half2* xh1 = reinterpret_cast<const __half2*>(&x1p);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.z)), xh1[0], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.z)), xh1[0], hu);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.z >> 16)), xh1[1], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.z >> 16)), xh1[1], hu);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.w)), xh1[2], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.w)), xh1[2], hu);
-            hg = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(gw.w >> 16)), xh1[3], hg);
-            hu = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(uw.w >> 16)), xh1[3], hu);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh1[j]);
+                uint32_t gp = g32[2 + (j >> 1)], up = u32[2 + (j >> 1)];
+                int sh = (j & 1) * 16;
+                float2 gf = __half22float2(decode_fp8x2_h2(static_cast<uint16_t>(gp >> sh)));
+                float2 uf = __half22float2(decode_fp8x2_h2(static_cast<uint16_t>(up >> sh)));
+                hg = fmaf(gf.x, xf.x, fmaf(gf.y, xf.y, hg));
+                hu = fmaf(uf.x, xf.x, fmaf(uf.y, xf.y, hu));
+            }
         }
-        float2 fg = __half22float2(hg), fu = __half22float2(hu);
-        return make_float2(fg.x + fg.y, fu.x + fu.y);
+        return make_float2(hg, hu);
     };
 
     for (int g_base = 0; g_base < step_limit; g_base += MAX_G) {
@@ -1517,25 +1527,29 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_mxfp8 = [](uint4 w_vec, const uint4* xv) -> float {
-        __half2 hacc = __float2half2_rn(0.0f);
+        float hacc = 0.0f;
+        const uint32_t* w32 = &w_vec.x;
         {
             uint4 x0p = __ldg(xv + 0);
             const __half2* xh0 = reinterpret_cast<const __half2*>(&x0p);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.x)), xh0[0], hacc);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.x >> 16)), xh0[1], hacc);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.y)), xh0[2], hacc);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.y >> 16)), xh0[3], hacc);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh0[j]);
+                float2 wf = __half22float2(decode_fp8x2_h2(static_cast<uint16_t>(w32[j >> 1] >> ((j & 1) * 16))));
+                hacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, hacc));
+            }
         }
         {
             uint4 x1p = __ldg(xv + 1);
             const __half2* xh1 = reinterpret_cast<const __half2*>(&x1p);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.z)), xh1[0], hacc);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.z >> 16)), xh1[1], hacc);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.w)), xh1[2], hacc);
-            hacc = __hfma2(decode_fp8x2_h2(static_cast<uint16_t>(w_vec.w >> 16)), xh1[3], hacc);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 xf = __half22float2(xh1[j]);
+                float2 wf = __half22float2(decode_fp8x2_h2(static_cast<uint16_t>(w32[2 + (j >> 1)] >> ((j & 1) * 16))));
+                hacc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, hacc));
+            }
         }
-        float2 f = __half22float2(hacc);
-        return f.x + f.y;
+        return hacc;
     };
 
     for (int g_base = 0; g_base < step_limit; g_base += MAX_G) {
@@ -1667,7 +1681,7 @@ inline int launch_mxfp8_moe_impl(
         if (d_act_h) cudaFree(d_act_h);
         if (d_w2_slots) cudaFree(d_w2_slots);
         if (d_gslots) cudaFree(d_gslots);
-        cap_m = (M < 64) ? 64 : M;
+        cap_m = (M < 256) ? 256 : M;
         cudaMalloc(&d_x_h, (size_t)cap_m * HIDDEN * sizeof(__half));
         cudaMalloc(&d_act_h, (size_t)cap_m * TOP_K * INTER * sizeof(__half));
         cudaMalloc(&d_w2_slots, (size_t)cap_m * TOP_K * HIDDEN * sizeof(float));
