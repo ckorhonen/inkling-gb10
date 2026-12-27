@@ -129,6 +129,27 @@ int inkling_cuda_mxfp8_moe_layer(
     void* cuda_stream
 );
 
+int inkling_cuda_mxfp8_moe_layer_exppal3(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_pal,
+    const uint64_t* w13_sm4,
+    const uint16_t* w13_exp3,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const uint8_t* w13_scale_ue8m0,
+    const uint8_t* w2_pal,
+    const uint64_t* w2_sm4,
+    const uint16_t* w2_exp3,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const uint8_t* w2_scale_ue8m0,
+    void* out_bf16,
+    int M,
+    void* cuda_stream
+);
+
 int inkling_cuda_multi_lora_sgmv_bf16(
     const void* x_bf16,            // [M, in_features]
     void* y_bf16,                  // [M, out_features] (in-place accumulate)
@@ -394,6 +415,11 @@ int inkling_runtime_dflash_last_draft_confidences(
     float* out_probs,           // [max_n], 7 for v5
     int max_n
 );
+int inkling_runtime_dflash_last_draft_margins(
+    void* handle,
+    float* out_margins,         // [max_n], 7 for v5
+    int max_n
+);
 int inkling_runtime_dflash_draft_tree(
     void* handle,
     int32_t anchor_tok,
@@ -424,6 +450,15 @@ int inkling_runtime_commit_tree_state(
     int accepted_len,
     int32_t pos_base,
     int inject_dflash_ctx
+);
+int inkling_runtime_prefill_chunk_logprobs(
+    void* handle,
+    const int32_t* tokens_host,
+    const int32_t* next_tokens_host,
+    int count,
+    int pos_base,
+    int adapter_slot,
+    float* out_logprobs_host
 );
 void inkling_runtime_destroy(void* handle);
 

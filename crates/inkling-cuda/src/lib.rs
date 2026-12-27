@@ -320,6 +320,11 @@ extern "C" {
         out_probs: *mut f32,
         max_n: i32,
     ) -> i32;
+    fn inkling_runtime_dflash_last_draft_margins(
+        handle: *mut c_void,
+        out_margins: *mut f32,
+        max_n: i32,
+    ) -> i32;
     fn inkling_runtime_dflash_draft_tree(
         handle: *mut c_void,
         anchor_tok: i32,
@@ -358,6 +363,15 @@ extern "C" {
         pos_base: i32,
         adapter_slot: i32,
         inject_dflash_ctx: i32,
+    ) -> i32;
+    fn inkling_runtime_prefill_chunk_logprobs(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        next_tokens_host: *const i32,
+        count: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+        out_logprobs_host: *mut f32,
     ) -> i32;
     fn inkling_runtime_destroy(handle: *mut c_void);
 }
@@ -675,9 +689,9 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let m = tokens.len();
-            assert!((1..=16).contains(&m));
+            assert!((1..=64).contains(&m));
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            let mut arg_i32 = [0i32; 16];
+            let mut arg_i32 = [0i32; 64];
             let arg_ptr = if compute_logits && out_argmax.is_some() {
                 arg_i32.as_mut_ptr()
             } else {
@@ -740,6 +754,43 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             let _ = (tokens, pos_base, adapter_slot, inject_dflash_ctx);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// Exact BF16-unembed teacher-forced prompt logprobs (`ln P(next_tok | prefix)`) for fidelity verification.
+    pub fn prefill_chunk_logprobs(
+        &mut self,
+        tokens: &[u32],
+        next_tokens: &[i32],
+        pos_base: usize,
+        adapter_slot: i32,
+        out_logprobs: &mut [f32],
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let count = tokens.len();
+            assert!((1..=1024).contains(&count));
+            assert_eq!(next_tokens.len(), count);
+            assert_eq!(out_logprobs.len(), count);
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let rc = unsafe {
+                inkling_runtime_prefill_chunk_logprobs(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    next_tokens.as_ptr(),
+                    count as i32,
+                    pos_base as i32,
+                    adapter_slot,
+                    out_logprobs.as_mut_ptr(),
+                )
+            };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tokens, next_tokens, pos_base, adapter_slot, out_logprobs);
             Err(CudaError::NotAvailable)
         }
     }
@@ -817,6 +868,31 @@ impl GpuRuntime {
             };
             if n == 7 {
                 Some(probs)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            None
+        }
+    }
+
+    /// Copy per-position `(top1 - top2)` logit margins from the last v5 draft step (zero sync).
+    /// Returns `Some([f32; 7])` when 7 margins are available, or `None` on v3 / CPU stubs.
+    pub fn dflash_last_draft_margins(&self) -> Option<[f32; 7]> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let mut margins = [0.0f32; 7];
+            let n = unsafe {
+                inkling_runtime_dflash_last_draft_margins(
+                    self.handle,
+                    margins.as_mut_ptr(),
+                    margins.len() as i32,
+                )
+            };
+            if n == 7 {
+                Some(margins)
             } else {
                 None
             }

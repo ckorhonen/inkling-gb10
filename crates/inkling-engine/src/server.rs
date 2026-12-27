@@ -56,6 +56,10 @@ struct CompletionRequest {
     cache_salt: Option<String>,
     #[serde(default)]
     add_special_tokens: bool,
+    #[serde(default)]
+    echo: bool,
+    #[serde(default)]
+    logprobs: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -119,56 +123,102 @@ fn resolve_prompt_ids(
     }
 }
 
-/// Incremental UTF-8 safe decoder that re-decodes the accumulated token prefix and diffs
-/// byte offsets so multi-byte UTF-8 characters and BPE leading spaces never corrupt across chunks.
+/// O(1) rolling-window UTF-8 safe incremental decoder.
+/// Keeps only the last `CTX_WINDOW` tokens before `new_ids` to preserve BPE leading-space
+/// context without O(N^2) full-prefix re-decoding on 4K+ token generations.
 struct IncrementalUtf8Decoder {
-    all_ids: Vec<u32>,
-    emitted_bytes: usize,
+    ctx_window: Vec<u32>,
+    pending_ids: Vec<u32>,
 }
 
 impl IncrementalUtf8Decoder {
-    fn new(capacity: usize) -> Self {
+    const CTX_WINDOW: usize = 8;
+
+    fn new(_capacity: usize) -> Self {
         Self {
-            all_ids: Vec::with_capacity(capacity),
-            emitted_bytes: 0,
+            ctx_window: Vec::with_capacity(Self::CTX_WINDOW),
+            pending_ids: Vec::with_capacity(16),
         }
+    }
+
+    fn decode_window(tokenizer: &Tokenizer, ctx: &[u32], tail: &[u32]) -> String {
+        if tail.is_empty() {
+            return String::new();
+        }
+        if ctx.is_empty() {
+            return tokenizer.decode(tail, false).unwrap_or_default();
+        }
+        let ctx_str = tokenizer.decode(ctx, false).unwrap_or_default();
+        let mut combined = Vec::with_capacity(ctx.len() + tail.len());
+        combined.extend_from_slice(ctx);
+        combined.extend_from_slice(tail);
+        let full = tokenizer.decode(&combined, false).unwrap_or_default();
+        if let Some(rest) = full.strip_prefix(&ctx_str) {
+            return rest.to_string();
+        }
+        let mut start = ctx_str.len().min(full.len());
+        while start > 0 && !full.is_char_boundary(start) {
+            start -= 1;
+        }
+        full[start..].to_string()
     }
 
     fn push(&mut self, tokenizer: &Tokenizer, new_ids: &[u32]) -> String {
-        self.all_ids.extend_from_slice(new_ids);
-        let full = tokenizer.decode(&self.all_ids, false).unwrap_or_default();
-        if full.len() < self.emitted_bytes {
+        if new_ids.is_empty() {
             return String::new();
         }
-        let mut start = self.emitted_bytes;
-        while start > 0 && !full.is_char_boundary(start) {
-            start -= 1;
-        }
-        let slice = &full[start..];
-        if slice.is_empty() {
+        self.pending_ids.extend_from_slice(new_ids);
+        let delta = Self::decode_window(tokenizer, &self.ctx_window, &self.pending_ids);
+        if delta.is_empty() {
             return String::new();
         }
-        // Hold back trailing incomplete UTF-8 replacement chars until the next token arrives.
-        let trimmed = slice.trim_end_matches('\u{FFFD}');
-        if trimmed.is_empty() {
-            return String::new();
+        if !delta.ends_with('\u{FFFD}') {
+            self.ctx_window.extend_from_slice(&self.pending_ids);
+            if self.ctx_window.len() > Self::CTX_WINDOW {
+                let drop_n = self.ctx_window.len() - Self::CTX_WINDOW;
+                self.ctx_window.drain(0..drop_n);
+            }
+            self.pending_ids.clear();
+            return delta;
         }
-        self.emitted_bytes = start + trimmed.len();
-        trimmed.to_string()
+        // Trailing incomplete UTF-8 sequence: emit the longest valid prefix immediately so
+        // complete characters never stall behind a trailing partial byte token.
+        let mut best_k = 0usize;
+        let mut best_delta = String::new();
+        let search_lo = 1usize;
+        let search_hi = self.pending_ids.len().saturating_sub(1);
+        for k in (search_lo..=search_hi).rev() {
+            let cand = Self::decode_window(tokenizer, &self.ctx_window, &self.pending_ids[..k]);
+            if !cand.is_empty() && !cand.ends_with('\u{FFFD}') {
+                best_k = k;
+                best_delta = cand;
+                break;
+            }
+        }
+        if best_k > 0 {
+            self.ctx_window.extend_from_slice(&self.pending_ids[..best_k]);
+            if self.ctx_window.len() > Self::CTX_WINDOW {
+                let drop_n = self.ctx_window.len() - Self::CTX_WINDOW;
+                self.ctx_window.drain(0..drop_n);
+            }
+            self.pending_ids.drain(0..best_k);
+            return best_delta;
+        }
+        String::new()
     }
 
     fn finish(&mut self, tokenizer: &Tokenizer) -> String {
-        let full = tokenizer.decode(&self.all_ids, false).unwrap_or_default();
-        if full.len() <= self.emitted_bytes {
+        if self.pending_ids.is_empty() {
             return String::new();
         }
-        let mut start = self.emitted_bytes;
-        while start > 0 && !full.is_char_boundary(start) {
-            start -= 1;
+        let delta = Self::decode_window(tokenizer, &self.ctx_window, &self.pending_ids);
+        self.ctx_window.extend_from_slice(&self.pending_ids);
+        if self.ctx_window.len() > Self::CTX_WINDOW {
+            let drop_n = self.ctx_window.len() - Self::CTX_WINDOW;
+            self.ctx_window.drain(0..drop_n);
         }
-        let out = full[start..].to_string();
-        self.emitted_bytes = full.len();
-        out
+        self.pending_ids.clear();
+        delta
     }
 }
 
@@ -356,6 +406,18 @@ fn split_inkling_output(raw: &str) -> (Option<String>, String) {
         let content = trim_stops(after_text);
         let reasoning = if thought.is_empty() { None } else { Some(thought) };
         (reasoning, content)
+    } else if raw.contains("<|content_thinking|>") {
+        // Generation stopped inside thinking before `<|content_text|>`: keep unfinished
+        // reasoning in `reasoning_content` (matching `InklingStreamParser`), not `content`.
+        let thought_raw = raw
+            .split_once("<|content_thinking|>")
+            .map(|(_, after)| after)
+            .unwrap_or(raw)
+            .replace("<|message_model|>", "")
+            .replace("<|content_thinking|>", "");
+        let thought = trim_stops(&thought_raw);
+        let reasoning = if thought.is_empty() { None } else { Some(thought) };
+        (reasoning, String::new())
     } else {
         let cleaned = raw
             .replace("<|message_model|>", "")
@@ -545,6 +607,32 @@ fn handle_client(
             let slot = guard.resolve_slot(&req.model);
             if guard.active_inplace_slot >= 0 && guard.active_inplace_slot != slot {
                 let _ = guard.swap_inplace(-1);
+            }
+
+            if req.echo && req.logprobs.is_some() && !req.stream {
+                match guard.score_prompt_logprobs(&prompt_ids, slot) {
+                    Ok(token_logprobs) => {
+                        let resp = json!({
+                            "id": "cmpl-inkling-gb10",
+                            "object": "text_completion",
+                            "model": req.model,
+                            "choices": [{
+                                "index": 0,
+                                "text": "",
+                                "finish_reason": "length",
+                                "logprobs": {
+                                    "token_logprobs": token_logprobs
+                                }
+                            }],
+                            "usage": usage_json(prompt_ids.len(), 0, 0)
+                        });
+                        let _ = send_json(&mut stream, "200 OK", &resp);
+                    }
+                    Err(e) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                    }
+                }
+                return;
             }
 
             if req.stream {
@@ -750,13 +838,18 @@ fn handle_client(
                         let stopped = !req.ignore_eos && (res.hit_eos || parser.hit_stop_marker());
                         let finish_reason = if stopped { "stop" } else { "length" };
                         eprintln!(
-                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} finish={}",
+                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms finish={}",
                             prompt_ids.len(),
                             res.generated_tokens.len(),
                             res.cached_prompt_tokens,
                             res.ttft_ms,
                             res.decode_tps,
                             res.mean_accept_len,
+                            res.mean_verify_m,
+                            res.sam_hits,
+                            res.ext_hits,
+                            res.mean_draft_ms,
+                            res.mean_verify_ms,
                             finish_reason
                         );
                         let final_chunk = json!({
@@ -984,5 +1077,90 @@ mod tests {
 
         let batch_txt: PromptInput = serde_json::from_str("[\"hello\"]").unwrap();
         assert_eq!(batch_txt, PromptInput::BatchText(vec!["hello".to_string()]));
+    }
+
+    #[test]
+    fn completion_request_deserializes_echo_logprobs() {
+        use super::CompletionRequest;
+        let req: CompletionRequest = serde_json::from_str(
+            r#"{"model":"Inkling-2-Mini","prompt":"hello","max_tokens":1,"echo":true,"logprobs":1}"#,
+        )
+        .unwrap();
+        assert!(req.echo);
+        assert!(req.logprobs.is_some());
+    }
+
+    #[test]
+    fn incremental_utf8_decoder_matches_full_decode_byte_for_byte() {
+        use super::IncrementalUtf8Decoder;
+        use serde_json::json;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::{AddedToken, Tokenizer};
+
+        // Build a minimal byte-level BPE tokenizer covering ASCII, spaces, indentation,
+        // multi-byte UTF-8 ("αβγ", "🚀"), and Inkling special markers.
+        let mut vocab = serde_json::Map::new();
+        for (idx, ch) in ByteLevel::alphabet().into_iter().enumerate() {
+            vocab.insert(ch.to_string(), json!(idx));
+        }
+        let spec = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true },
+            "post_processor": null,
+            "decoder": { "type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true },
+            "model": { "type": "BPE", "vocab": vocab, "merges": [] }
+        });
+        let mut tok = Tokenizer::from_bytes(serde_json::to_vec(&spec).unwrap()).unwrap();
+        tok.add_special_tokens(&[
+            AddedToken::from("<|message_model|>", true),
+            AddedToken::from("<|content_thinking|>", true),
+            AddedToken::from("<|content_text|>", true),
+            AddedToken::from("<|end_message|>", true),
+            AddedToken::from("<|content_model_end_sampling|>", true),
+        ]);
+
+        let text = "<|message_model|><|content_thinking|>check αβγ\n    indented()<|end_message|><|message_model|><|content_text|>def f():\n    return \"🚀 ok\"\n<|content_model_end_sampling|>";
+        let ids = tok.encode(text, false).unwrap().get_ids().to_vec();
+        let expected = tok.decode(&ids, false).unwrap();
+
+        // Feed 1 token at a time (worst-case multi-byte UTF-8 splitting) AND chunks of 3.
+        for chunk_sz in [1usize, 3usize] {
+            let mut dec = IncrementalUtf8Decoder::new(ids.len());
+            let mut got = String::new();
+            for ch in ids.chunks(chunk_sz) {
+                got.push_str(&dec.push(&tok, ch));
+            }
+            got.push_str(&dec.finish(&tok));
+            assert_eq!(got, expected, "mismatch for chunk_sz={chunk_sz}");
+        }
+
+        // Regression test: 64 complete 2-byte UTF-8 Greek letters followed by 1 trailing
+        // incomplete byte token must emit all 64 complete characters immediately.
+        let greek_64 = "α".repeat(64);
+        let mut greek_ids = tok.encode(greek_64.as_str(), false).unwrap().get_ids().to_vec();
+        assert!(greek_ids.len() >= 128);
+        greek_ids.push(greek_ids[0]); // trailing lead byte with no continuation byte
+        let mut dec2 = IncrementalUtf8Decoder::new(greek_ids.len());
+        let emitted = dec2.push(&tok, &greek_ids);
+        assert_eq!(emitted, greek_64);
+        assert!(dec2.pending_ids.len() <= 3, "pending_ids={}", dec2.pending_ids.len());
+    }
+
+    #[test]
+    fn split_inkling_output_keeps_unfinished_thinking_out_of_content() {
+        use super::split_inkling_output;
+        let raw = "<|message_model|><|content_thinking|>still reasoning about step 2";
+        let (r, c) = split_inkling_output(raw);
+        assert_eq!(r.as_deref(), Some("still reasoning about step 2"));
+        assert_eq!(c, "");
+
+        let raw_closed = "<|message_model|><|content_thinking|>done thinking<|end_message|><|message_model|><|content_text|>FINAL<|content_model_end_sampling|>";
+        let (r2, c2) = split_inkling_output(raw_closed);
+        assert_eq!(r2.as_deref(), Some("done thinking"));
+        assert_eq!(c2, "FINAL");
     }
 }

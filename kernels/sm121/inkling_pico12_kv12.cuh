@@ -33,24 +33,17 @@ constexpr int PICO12_TILE = 32;
 constexpr int PICO12_CHUNK = 8;
 
 struct Pico12GpuView {
-    uint8_t* dense;        // [rows * rbytes]
+    uint2* frag_low;       // [(rows/8) * (cols/32) * 32] MMA-B 8-byte low mantissas (256 B/tile!)
+    uint32_t* frag_hi4;    // [(rows/8) * (cols/32) * 32] MMA-B 8-nibble exp/sign (128 B/tile!)
     uint32_t lut[4];       // first 2 words hold 8 x E[7:1]
-    uint32_t* row_ptr;     // [rows + 1] if escapes
-    uint32_t* entries;     // [nnz] compact (bits << 16) | col (all dense mats have cols <= 3072)
+    uint32_t* tile_ptr;    // [(rows/8) * (cols/32) + 1] if escapes
+    uint32_t* entries;     // [nnz] compact (bits << 16) | (lane << 3) | q_idx
     int rows;
     int cols;
-    int padded;
-    int rbytes;
+    int n_tiles;           // rows / 8
+    int k_tiles32;         // cols / 32
     int escapes;
 };
-
-__host__ __device__ __forceinline__ size_t pico12_padded_cols(int cols) {
-    return ((size_t)cols + PICO12_TILE - 1) / PICO12_TILE * PICO12_TILE;
-}
-
-__host__ __device__ __forceinline__ size_t pico12_row_bytes(size_t padded) {
-    return padded + padded / 2;
-}
 
 __host__ __device__ __forceinline__ uint32_t pico12_escape_markers(uint32_t codes) {
     return ~(codes | (codes >> 1) | (codes >> 2)) & 0x11111111u;
@@ -60,18 +53,19 @@ __host__ __device__ __forceinline__ uint8_t pico12_exp_hi(uint16_t bits) {
     return static_cast<uint8_t>((bits >> 8) & 0x7Fu);
 }
 
-// Host packer matching crates/inkling-core/src/pico12.rs::pack_pico12 bit-for-bit (compact cols <= 65536).
-// R13-A GPU layout: contiguous 48-byte interleaved 32-weight tiles [32 B bf_low | 16 B hi4]
-// so each warp streams ONE contiguous DRAM range per row instead of two split streams!
+// Host packer (R20.7b): packs directly into 8x32 split-K MMA-B fragment tiles
+// using contiguous per-lane K-order (lane l: g=l>>2, t=l&3 owns columns kt32*32 + 8*t + 0..7).
+// Activations A load in the exact same single uint4 per lane -> zero SMEM staging, 100% coalesced!
+// 100% 0-ULP bit-exact across all 65,536 BF16 bit patterns!
 inline Pico12GpuView pico12_pack_and_upload(const void* bf16_host, int rows, int cols, cudaStream_t stream) {
     Pico12GpuView v{};
-    if (!bf16_host || rows <= 0 || cols <= 0 || cols > 65536) return v;
+    if (!bf16_host || rows <= 0 || cols <= 0 || (rows % 8) != 0 || (cols % 32) != 0) return v;
 
     const uint16_t* src = static_cast<const uint16_t*>(bf16_host);
     const size_t total = (size_t)rows * cols;
-    const size_t padded = pico12_padded_cols(cols);
-    const size_t rbytes = pico12_row_bytes(padded);
-    const size_t dense_bytes = (size_t)rows * rbytes;
+    const int n_tiles = rows / 8;
+    const int k_tiles32 = cols / 32;
+    const size_t num_tiles = (size_t)n_tiles * k_tiles32;
 
     // 1. Histogram of 128 possible 7-bit upper exponent fields E[7:1]
     std::array<size_t, 128> counts{};
@@ -110,41 +104,55 @@ inline Pico12GpuView pico12_pack_and_upload(const void* bf16_host, int rows, int
         }
     }
 
-    std::vector<uint8_t> dense(dense_bytes, 0);
-    std::vector<uint32_t> row_ptr(escapes ? (size_t)rows + 1 : 0, 0);
+    std::vector<uint2> frag_low(num_tiles * 32, make_uint2(0u, 0u));
+    std::vector<uint32_t> frag_hi4(num_tiles * 32, 0u);
+    std::vector<uint32_t> tile_ptr(escapes ? (num_tiles + 1) : 0, 0u);
     std::vector<uint32_t> entries;
     if (escapes) entries.reserve(nnz);
 
-    for (int r = 0; r < rows; ++r) {
-        if (escapes) row_ptr[r] = static_cast<uint32_t>(entries.size());
-        const uint16_t* in_row = src + (size_t)r * cols;
-        uint8_t* row_base = dense.data() + (size_t)r * rbytes;
-        for (int c = 0; c < cols; ++c) {
-            uint16_t bits = in_row[c];
-            uint8_t nib = high_to_nibble[bits >> 8];
-            if (escapes && nib == 0) {
-                row_base[c] = 0;
-                entries.push_back((static_cast<uint32_t>(bits) << 16) | static_cast<uint32_t>(c));
-            } else {
-                row_base[c] = static_cast<uint8_t>(bits & 0xFFu);
-                row_base[padded + (c >> 1)] |= static_cast<uint8_t>(nib << (4 * (c & 1)));
+    for (int nt = 0; nt < n_tiles; ++nt) {
+        for (int kt = 0; kt < k_tiles32; ++kt) {
+            size_t t_idx = (size_t)nt * k_tiles32 + kt;
+            if (escapes) tile_ptr[t_idx] = static_cast<uint32_t>(entries.size());
+            size_t base_out = t_idx * 32;
+            for (int l = 0; l < 32; ++l) {
+                int g = l >> 2;
+                int t = l & 3;
+                int r = nt * 8 + g;
+                int c0 = kt * 32 + 8 * t;
+                uint32_t lo0 = 0u, lo1 = 0u, hi = 0u;
+                for (int q = 0; q < 8; ++q) {
+                    uint16_t bits = src[(size_t)r * cols + c0 + q];
+                    uint8_t nib = high_to_nibble[bits >> 8];
+                    if (escapes && nib == 0) {
+                        entries.push_back((static_cast<uint32_t>(bits) << 16) | static_cast<uint32_t>((l << 3) | q));
+                    } else {
+                        if (q < 4) lo0 |= static_cast<uint32_t>(bits & 0xFFu) << (8 * q);
+                        else       lo1 |= static_cast<uint32_t>(bits & 0xFFu) << (8 * (q - 4));
+                        hi |= static_cast<uint32_t>(nib) << (4 * q);
+                    }
+                }
+                frag_low[base_out + l] = make_uint2(lo0, lo1);
+                frag_hi4[base_out + l] = hi;
             }
         }
     }
-    if (escapes) row_ptr[rows] = static_cast<uint32_t>(entries.size());
+    if (escapes) tile_ptr[num_tiles] = static_cast<uint32_t>(entries.size());
 
     v.rows = rows;
     v.cols = cols;
-    v.padded = static_cast<int>(padded);
-    v.rbytes = static_cast<int>(rbytes);
+    v.n_tiles = n_tiles;
+    v.k_tiles32 = k_tiles32;
     v.escapes = escapes ? 1 : 0;
     memcpy(v.lut, lut, sizeof(lut));
 
-    cudaMalloc(&v.dense, dense_bytes);
-    cudaMemcpy(v.dense, dense.data(), dense_bytes, cudaMemcpyHostToDevice);
+    cudaMalloc(&v.frag_low, frag_low.size() * sizeof(uint2));
+    cudaMemcpy(v.frag_low, frag_low.data(), frag_low.size() * sizeof(uint2), cudaMemcpyHostToDevice);
+    cudaMalloc(&v.frag_hi4, frag_hi4.size() * sizeof(uint32_t));
+    cudaMemcpy(v.frag_hi4, frag_hi4.data(), frag_hi4.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
     if (escapes) {
-        cudaMalloc(&v.row_ptr, row_ptr.size() * sizeof(uint32_t));
-        cudaMemcpy(v.row_ptr, row_ptr.data(), row_ptr.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        cudaMalloc(&v.tile_ptr, tile_ptr.size() * sizeof(uint32_t));
+        cudaMemcpy(v.tile_ptr, tile_ptr.data(), tile_ptr.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
         if (!entries.empty()) {
             cudaMalloc(&v.entries, entries.size() * sizeof(uint32_t));
             cudaMemcpy(v.entries, entries.data(), entries.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
@@ -152,22 +160,6 @@ inline Pico12GpuView pico12_pack_and_upload(const void* bf16_host, int rows, int
     }
     (void)stream;
     return v;
-}
-
-struct Pico12Chunk {
-    uint2 bf_low;
-    uint32_t codes;
-};
-
-__device__ __forceinline__ Pico12Chunk pico12_load8_stream(
-    const uint8_t* row, int padded, int col, uint64_t l2_pol
-) {
-    // R12 proven split-stream layout: [bf_low: padded B][hi4: padded/2 B]
-    // (-3.4 ms/verify vs BF16, -4.7 ms/verify vs 48B interleaved tile!)
-    Pico12Chunk ch;
-    ch.bf_low = ld_stream_evict_first_u2(row + col, l2_pol);
-    ch.codes = ld_stream_evict_first_u32(row + padded + (col >> 1), l2_pol);
-    return ch;
 }
 
 __device__ __forceinline__ uint2 pico12_decode4(
@@ -180,41 +172,43 @@ __device__ __forceinline__ uint2 pico12_decode4(
     return make_uint2(__byte_perm(bf_low, bf_high, 0x5140), __byte_perm(bf_low, bf_high, 0x7362));
 }
 
-__device__ __forceinline__ uint4 pico12_decode8_exact(
-    const Pico12Chunk& ch,
-    uint32_t lut0, uint32_t lut1,
+__device__ __forceinline__ uint4 pico12_decode_frag_b8_exact(
+    uint2 bf_low,
+    uint32_t hi4,
+    uint32_t lut0,
+    uint32_t lut1,
     int escapes,
-    const uint32_t* row_ptr,
+    const uint32_t* tile_ptr,
     const uint32_t* entries,
-    int row, int col
+    size_t tile_idx,
+    int lane
 ) {
-    uint2 lo = pico12_decode4(lut0, lut1, ch.bf_low.x, ch.codes);
-    uint2 hi = pico12_decode4(lut0, lut1, ch.bf_low.y, ch.codes >> 16);
-    uint4 out = make_uint4(lo.x, lo.y, hi.x, hi.y);
-    if (!escapes) return out;
+    uint2 out0 = pico12_decode4(lut0, lut1, bf_low.x, hi4 & 0xFFFFu);
+    uint2 out1 = pico12_decode4(lut0, lut1, bf_low.y, hi4 >> 16);
+    if (!escapes) return make_uint4(out0.x, out0.y, out1.x, out1.y);
+    uint32_t markers = ~(hi4 | (hi4 >> 1) | (hi4 >> 2)) & 0x11111111u;
+    if (!markers) return make_uint4(out0.x, out0.y, out1.x, out1.y);
 
-    uint32_t markers = pico12_escape_markers(ch.codes);
-    if (!markers) return out;
-
-    // Binary search CSR row for first entry >= col, then restore in exact column order
-    uint32_t first = __ldg(row_ptr + row);
-    uint32_t last = __ldg(row_ptr + row + 1);
-    while (first < last) {
-        uint32_t mid = first + ((last - first) >> 1);
-        uint32_t entry_col = __ldg(entries + mid) & 0xFFFFu;
-        if (entry_col < static_cast<uint32_t>(col)) first = mid + 1;
-        else last = mid;
+    uint32_t beg = __ldg(tile_ptr + tile_idx);
+    uint32_t end = __ldg(tile_ptr + tile_idx + 1);
+    uint32_t lane_key = static_cast<uint32_t>(lane << 3);
+    for (uint32_t i = beg; i < end; ++i) {
+        uint32_t e = __ldg(entries + i);
+        uint32_t tag = e & 0xFFu;
+        if ((tag & ~7u) == lane_key) {
+            uint32_t bits = e >> 16;
+            uint32_t q = tag & 7u;
+            if (q == 0u) out0.x |= bits;
+            else if (q == 1u) out0.x |= (bits << 16);
+            else if (q == 2u) out0.y |= bits;
+            else if (q == 3u) out0.y |= (bits << 16);
+            else if (q == 4u) out1.x |= bits;
+            else if (q == 5u) out1.x |= (bits << 16);
+            else if (q == 6u) out1.y |= bits;
+            else out1.y |= (bits << 16);
+        }
     }
-    auto restore_pair = [&](uint32_t bits, uint32_t pm) {
-        if (pm & 1u)  bits |= (__ldg(entries + first++) >> 16);
-        if (pm & 16u) bits |= (__ldg(entries + first++) >> 16) << 16;
-        return bits;
-    };
-    out.x = restore_pair(out.x, markers);
-    out.y = restore_pair(out.y, markers >> 8);
-    out.z = restore_pair(out.z, markers >> 16);
-    out.w = restore_pair(out.w, markers >> 24);
-    return out;
+    return make_uint4(out0.x, out0.y, out1.x, out1.y);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,17 +376,35 @@ __device__ __forceinline__ void kv12s_pack4_warp(
     for (int off = 16; off > 0; off >>= 1) total_esc += __shfl_xor_sync(mask, total_esc, off);
 #endif
     if (total_esc > KV12S_INLINE_ESCAPES) {
+        if (max_spill_slots <= 1) {
+            if (lane == 0 && spill_overflow) atomicOr(spill_overflow, 1);
+            return;
+        }
         uint32_t s = 0u;
+        int overflow = 0;
         if (lane == 0) {
             int raw_idx = atomicAdd(spill_cnt, 1);
-            if (raw_idx >= max_spill_slots) {
+            int usable_slots = max_spill_slots - 1; // Reserve final slot strictly as overflow sink.
+            if (raw_idx < 0 || raw_idx >= usable_slots) {
+                overflow = 1;
                 if (spill_overflow) atomicOr(spill_overflow, 1);
-                s = static_cast<uint32_t>(max_spill_slots - 1);
+                s = static_cast<uint32_t>(usable_slots);
             } else {
                 s = static_cast<uint32_t>(raw_idx);
             }
         }
+        overflow = __shfl_sync(mask, overflow, 0);
         s = __shfl_sync(mask, s, 0) & 0x00FFFFFFu;
+        if (overflow) {
+            // Do NOT clobber accepted live spill slots [0 .. max_spill_slots - 2].
+            // Write into the reserved overflow sink slot so reads remain in-bounds.
+            Kv12sSpill& sp = spill_pool[s];
+            int p = 2 * lane;
+            if (p < 51) h.words[p] = bits.x; else sp.words[p - 51] = bits.x;
+            if (p + 1 < 51) h.words[p + 1] = bits.y; else sp.words[p + 1 - 51] = bits.y;
+            if (lane == 0) h.words[51] = s;
+            return;
+        }
         Kv12sSpill& sp = spill_pool[s];
         int p = 2 * lane;
         if (p < 51) h.words[p] = bits.x; else sp.words[p - 51] = bits.x;

@@ -24,6 +24,8 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #define SCALEPAL4_HD __host__ __device__
 #define SCALEPAL4_FORCEINLINE __forceinline__
 #else
@@ -224,6 +226,41 @@ SCALEPAL4_HD SCALEPAL4_FORCEINLINE uchar2 scalepal4_decode_pair(
     }
     return make_uchar2(s0, s1);
 }
+
+#ifdef __CUDA_ARCH__
+// R20.6 fast path: decode adjacent scale pair directly to `float2` using CTA-predecoded
+// `__shared__ float s_pal_f[16]` (eliminates inner-loop FP8->FP32 bit-twiddling on 99.26% hits).
+__device__ __forceinline__ float scalepal4_ue4m3_to_f32_fast(uint8_t raw) {
+    __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(raw), __NV_E4M3);
+    return __half2float(static_cast<__half>(hr));
+}
+
+__device__ __forceinline__ float2 scalepal4_decode_pair_f32(
+    uint8_t nib_byte,
+    const float* __restrict__ s_pal_f,
+    const uint32_t* __restrict__ row_esc_off,
+    const uint16_t* __restrict__ esc_pairs,
+    uint32_t row,
+    uint8_t col_even
+) {
+    uint32_t lo = nib_byte & 0x0Fu;
+    uint32_t hi = nib_byte >> 4;
+    float s0 = s_pal_f[lo];
+    float s1 = s_pal_f[hi];
+    if (__builtin_expect((lo == 15u) | (hi == 15u), 0)) {
+        uint32_t beg = __ldg(row_esc_off + row);
+        uint32_t end = __ldg(row_esc_off + row + 1u);
+        if (lo == 15u) {
+            s0 = scalepal4_ue4m3_to_f32_fast(scalepal4_find_esc(esc_pairs, beg, end, col_even));
+        }
+        if (hi == 15u) {
+            s1 = scalepal4_ue4m3_to_f32_fast(
+                scalepal4_find_esc(esc_pairs, beg, end, static_cast<uint8_t>(col_even + 1u)));
+        }
+    }
+    return make_float2(s0, s1);
+}
+#endif
 
 // Host decode helper mirroring exact device decode path.
 inline void scalepal4_decode_host(const ScalePal4Host& packed, uint8_t* out_raw) {

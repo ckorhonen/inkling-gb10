@@ -219,18 +219,21 @@ pub fn drafter_global_kv_cap_bytes(cfg: &Inkling2Config, dtype: KvDtype) -> Opti
     layers.checked_mul(cap_toks)?.checked_mul(per_tok)
 }
 
-/// Compute exact SWA-1024 KV ring-buffer bytes per concurrent sequence across all 40 local visits.
-/// `40 visits * 1024 window * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
-/// = `167,772,160 B` (`160 MiB/seq` in BF16) or `80 MiB/seq` in FP8.
+/// Physical SWA ring buffer capacity per local visit (`RT_SWA_RING = 2048`).
+/// Matches CUDA `inkling_runtime.cu` double-window ring for Z3-safe prefill & speculation.
+pub const SWA_PHYSICAL_RING_SLOTS: u64 = 2048;
+
+/// Compute exact physical SWA ring-buffer bytes per concurrent sequence across all 40 local visits.
+/// `40 visits * 2048 ring slots * 2 (K+V) * 8 kv_heads * 128 head_dim * elem_bytes`
+/// = `335,544,320 B` (`320 MiB/seq` in BF16/Kv12S) or `167,772,160 B` (`160 MiB/seq` in FP8).
 pub fn swa_bytes_per_seq(cfg: &Inkling2Config, dtype: KvDtype) -> Option<u64> {
     let visits = cfg.num_local_visits() as u64;
+    let ring_slots = SWA_PHYSICAL_RING_SLOTS.max(cfg.sliding_window_size as u64);
     let per_tok = 2u64
         .checked_mul(cfg.num_kv_heads as u64)?
         .checked_mul(cfg.head_dim as u64)?
         .checked_mul(dtype.bytes_per_elem())?;
-    visits
-        .checked_mul(cfg.sliding_window_size as u64)?
-        .checked_mul(per_tok)
+    visits.checked_mul(ring_slots)?.checked_mul(per_tok)
 }
 
 /// Compute exact SConv4 recurrent state bytes per concurrent sequence across all 48 logical visits.
@@ -417,8 +420,8 @@ mod tests {
         assert_eq!(plan.allocated_global_kv_tokens, 1_048_576);
         assert_eq!(plan.global_kv_bytes, 32 * 1024 * 1024 * 1024);
         assert!(plan.total_allocated_bytes <= plan.usable_ceiling_bytes);
-        // Should still have >40 GiB margin for auto-expanding KV or more LoRAs!
-        assert!(plan.unallocated_margin_bytes > 40 * 1024 * 1024 * 1024);
+        // Should still have >35 GiB margin for auto-expanding KV or more LoRAs (with 320 MiB/seq SWA-2048 ring)!
+        assert!(plan.unallocated_margin_bytes > 35 * 1024 * 1024 * 1024);
     }
 
     #[test]
@@ -426,7 +429,7 @@ mod tests {
         let cfg = Inkling2Config::INKLING_2_MINI;
         let req = MemoryBudgetRequest::preset_256k_fleet_multi_lora();
         let plan = plan_memory_budget(&cfg, &req).expect("256K + 64 LoRAs + 64 seqs must fit");
-        assert!(plan.allocated_global_kv_tokens >= 2_000_000);
+        assert!(plan.allocated_global_kv_tokens >= 1_800_000);
         assert!(plan.total_allocated_bytes <= plan.usable_ceiling_bytes);
     }
 
