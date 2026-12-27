@@ -25,6 +25,7 @@ constexpr int PF_REL_DIM = 384;
 constexpr int PF_NUM_EXPERTS = 128;
 constexpr int PF_TOP_K = 8;
 constexpr int PF_SWA_MASK = 2047;
+constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 256 (BM=64)
 constexpr float PF_ROUTE_SCALE = 8.0f;
 constexpr float PF_GATE_CAP = 4.0f;
 constexpr float PF_UP_CAP = 25.0f;
@@ -76,9 +77,12 @@ struct PrefillScratch {
     __nv_bfloat16* d_moe_out;      // [PF_MAX, 2304]
     __nv_bfloat16* d_moe_conv;     // [PF_MAX, 2304]
     float* d_t_feats;              // [4, PF_MAX, 2304]
+    // R220: GPU LPT MoE worklist for BN=128 (BM=64)
+    uint32_t* d_moe_worklist;      // [PF_MOE_WORKLIST_CAP] packed (expert << 16) | m_tile
+    int32_t* d_moe_num_tiles;      // [1] GPU-side total worklist tile count
 };
 
-void pf_run_moe_layer_pal4(
+int pf_run_moe_layer_pal4(
     cublasHandle_t cublas,
     PrefillScratch* pf,
     const __nv_bfloat16* x_bf16,

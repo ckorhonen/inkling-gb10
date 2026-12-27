@@ -39,8 +39,11 @@
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
+#include <atomic>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <type_traits>
 
 namespace inkling {
@@ -114,52 +117,71 @@ __device__ __forceinline__ void pf_mma_m16n8k16_bf16_f32(
 // ---------------------------------------------------------------------------
 // PrefillScratch Allocation (zero 15.9 MB BF16 staging, zero host arrays!)
 // ---------------------------------------------------------------------------
+void prefill_scratch_destroy(PrefillScratch* pf);
+
 PrefillScratch* prefill_scratch_create() {
     auto* pf = new PrefillScratch{};
-    cudaMalloc(&pf->d_toks, PF_MAX * sizeof(int32_t));
-    cudaMalloc(&pf->d_cur, (size_t)PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_prelude, (size_t)PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_blocks, (size_t)8 * PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_prelude_blk, (size_t)2 * PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_bank, (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_bank_out, (size_t)PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_msgs, (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_mixed, (size_t)3 * PF_MAX * PF_HIDDEN * sizeof(float));
-    cudaMalloc(&pf->d_norm_q, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_norm_k, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_norm_v, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_q, (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_k, (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_v, (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_k_conv, (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_v_conv, (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_r, (size_t)PF_MAX * PF_REL_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_gate, (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_sinks, (size_t)PF_MAX * PF_Q_HEADS * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_dyn_bf16, (size_t)PF_MAX * 32 * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_dyn_f32, (size_t)PF_MAX * 32 * sizeof(float));
-    cudaMalloc(&pf->d_rel_bias, (size_t)PF_MAX * PF_Q_HEADS * 1025 * sizeof(float));
-    cudaMalloc(&pf->d_attn_out, (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_wo_out, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_wo_conv, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_ctrl_in, (size_t)PF_MAX * 2 * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_ctrl_mid, (size_t)PF_MAX * 64 * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_ctrl_f, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_ctrl_g, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_lora_mid, (size_t)PF_MAX * 64 * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_router_logits, (size_t)PF_MAX * PF_NUM_EXPERTS * sizeof(float));
-    cudaMalloc(&pf->d_top8_ids, (size_t)PF_MAX * PF_TOP_K * sizeof(int32_t));
-    cudaMalloc(&pf->d_top8_w, (size_t)PF_MAX * PF_TOP_K * sizeof(float));
-    cudaMalloc(&pf->d_exp_counts, PF_NUM_EXPERTS * sizeof(int32_t));
-    cudaMalloc(&pf->d_exp_offsets, (PF_NUM_EXPERTS + 1) * sizeof(int32_t));
-    cudaMalloc(&pf->d_exp_cursor, PF_NUM_EXPERTS * sizeof(int32_t));
-    cudaMalloc(&pf->d_exp_tokens, (size_t)PF_MAX * PF_TOP_K * sizeof(int32_t));
-    cudaMalloc(&pf->d_exp_slots, (size_t)PF_MAX * PF_TOP_K * sizeof(int32_t));
-    cudaMalloc(&pf->d_inter_sorted, (size_t)PF_MAX * PF_TOP_K * PF_INTER * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_y_slots, (size_t)PF_MAX * PF_TOP_K * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_moe_out, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_moe_conv, (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16));
-    cudaMalloc(&pf->d_t_feats, (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float));
+    auto alloc_ok = [pf](void** ptr, size_t bytes, const char* name) -> bool {
+        cudaError_t err = cudaMalloc(ptr, bytes);
+        if (err != cudaSuccess) {
+            fprintf(stderr, "[ERROR] prefill_scratch_create cudaMalloc(%s, %zu) failed: %s\n",
+                    name, bytes, cudaGetErrorString(err));
+            return false;
+        }
+        return true;
+    };
+    bool ok = true;
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_toks), PF_MAX * sizeof(int32_t), "d_toks");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_cur), (size_t)PF_MAX * PF_HIDDEN * sizeof(float), "d_cur");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_prelude), (size_t)PF_MAX * PF_HIDDEN * sizeof(float), "d_prelude");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_blocks), (size_t)8 * PF_MAX * PF_HIDDEN * sizeof(float), "d_blocks");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_prelude_blk), (size_t)2 * PF_MAX * PF_HIDDEN * sizeof(float), "d_prelude_blk");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_bank), (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float), "d_bank");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_bank_out), (size_t)PF_MAX * PF_HIDDEN * sizeof(float), "d_bank_out");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_msgs), (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float), "d_msgs");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_mixed), (size_t)3 * PF_MAX * PF_HIDDEN * sizeof(float), "d_mixed");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_norm_q), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_norm_q");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_norm_k), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_norm_k");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_norm_v), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_norm_v");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_q), (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16), "d_q");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_k), (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16), "d_k");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_v), (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16), "d_v");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_k_conv), (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16), "d_k_conv");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_v_conv), (size_t)PF_MAX * PF_KV_DIM * sizeof(__nv_bfloat16), "d_v_conv");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_r), (size_t)PF_MAX * PF_REL_DIM * sizeof(__nv_bfloat16), "d_r");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_gate), (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16), "d_gate");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_sinks), (size_t)PF_MAX * PF_Q_HEADS * sizeof(__nv_bfloat16), "d_sinks");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_dyn_bf16), (size_t)PF_MAX * 32 * sizeof(__nv_bfloat16), "d_dyn_bf16");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_dyn_f32), (size_t)PF_MAX * 32 * sizeof(float), "d_dyn_f32");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_rel_bias), (size_t)PF_MAX * PF_Q_HEADS * 1025 * sizeof(float), "d_rel_bias");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_attn_out), (size_t)PF_MAX * PF_Q_DIM * sizeof(__nv_bfloat16), "d_attn_out");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_wo_out), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_wo_out");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_wo_conv), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_wo_conv");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_ctrl_in), (size_t)PF_MAX * 2 * PF_HIDDEN * sizeof(__nv_bfloat16), "d_ctrl_in");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_ctrl_mid), (size_t)PF_MAX * 64 * sizeof(__nv_bfloat16), "d_ctrl_mid");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_ctrl_f), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_ctrl_f");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_ctrl_g), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_ctrl_g");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_lora_mid), (size_t)PF_MAX * 64 * sizeof(__nv_bfloat16), "d_lora_mid");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_router_logits), (size_t)PF_MAX * PF_NUM_EXPERTS * sizeof(float), "d_router_logits");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_top8_ids), (size_t)PF_MAX * PF_TOP_K * sizeof(int32_t), "d_top8_ids");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_top8_w), (size_t)PF_MAX * PF_TOP_K * sizeof(float), "d_top8_w");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_exp_counts), PF_NUM_EXPERTS * sizeof(int32_t), "d_exp_counts");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_exp_offsets), (PF_NUM_EXPERTS + 1) * sizeof(int32_t), "d_exp_offsets");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_exp_cursor), PF_NUM_EXPERTS * sizeof(int32_t), "d_exp_cursor");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_exp_tokens), (size_t)PF_MAX * PF_TOP_K * sizeof(int32_t), "d_exp_tokens");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_exp_slots), (size_t)PF_MAX * PF_TOP_K * sizeof(int32_t), "d_exp_slots");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_inter_sorted), (size_t)PF_MAX * PF_TOP_K * PF_INTER * sizeof(__nv_bfloat16), "d_inter_sorted");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_y_slots), (size_t)PF_MAX * PF_TOP_K * PF_HIDDEN * sizeof(__nv_bfloat16), "d_y_slots");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_moe_out), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_moe_out");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_moe_conv), (size_t)PF_MAX * PF_HIDDEN * sizeof(__nv_bfloat16), "d_moe_conv");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_t_feats), (size_t)4 * PF_MAX * PF_HIDDEN * sizeof(float), "d_t_feats");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_moe_worklist), (size_t)PF_MOE_WORKLIST_CAP * sizeof(uint32_t), "d_moe_worklist");
+    ok = ok && alloc_ok(reinterpret_cast<void**>(&pf->d_moe_num_tiles), sizeof(int32_t), "d_moe_num_tiles");
+    if (!ok) {
+        prefill_scratch_destroy(pf);
+        cudaGetLastError();
+        return nullptr;
+    }
     return pf;
 }
 
@@ -209,6 +231,8 @@ void prefill_scratch_destroy(PrefillScratch* pf) {
     cudaFree(pf->d_moe_out);
     cudaFree(pf->d_moe_conv);
     cudaFree(pf->d_t_feats);
+    cudaFree(pf->d_moe_worklist);
+    cudaFree(pf->d_moe_num_tiles);
     delete pf;
 }
 
@@ -216,7 +240,7 @@ void prefill_scratch_destroy(PrefillScratch* pf) {
 // Dense BF16 Tensor Core cuBLAS Launchers
 // ---------------------------------------------------------------------------
 // Row-major Y[M, N] = beta * Y + alpha * X[M, K] @ W[N, K]^T via cuBLAS Tensor Cores
-void pf_cublas_gemm_bf16(
+int pf_cublas_gemm_bf16(
     cublasHandle_t cublas,
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
@@ -224,7 +248,7 @@ void pf_cublas_gemm_bf16(
     int M, int N, int K,
     float alpha, float beta
 ) {
-    cublasGemmEx(
+    cublasStatus_t st = cublasGemmEx(
         cublas,
         CUBLAS_OP_T, CUBLAS_OP_N,
         N, M, K,
@@ -235,9 +259,18 @@ void pf_cublas_gemm_bf16(
         y, CUDA_R_16BF, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
     );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr, "[ERROR] pf_cublas_gemm_bf16 failed: status=%d (M=%d N=%d K=%d)\n",
+                    static_cast<int>(st), M, N, K);
+        }
+        return -100 - static_cast<int>(st);
+    }
+    return 0;
 }
 
-static void pf_cublas_gemm_bf16_to_f32(
+static int pf_cublas_gemm_bf16_to_f32(
     cublasHandle_t cublas,
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
@@ -245,7 +278,7 @@ static void pf_cublas_gemm_bf16_to_f32(
     int M, int N, int K
 ) {
     float alpha = 1.0f, beta = 0.0f;
-    cublasGemmEx(
+    cublasStatus_t st = cublasGemmEx(
         cublas,
         CUBLAS_OP_T, CUBLAS_OP_N,
         N, M, K,
@@ -256,9 +289,18 @@ static void pf_cublas_gemm_bf16_to_f32(
         y, CUDA_R_32F, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
     );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr, "[ERROR] pf_cublas_gemm_bf16_to_f32 failed: status=%d (M=%d N=%d K=%d)\n",
+                    static_cast<int>(st), M, N, K);
+        }
+        return -100 - static_cast<int>(st);
+    }
+    return 0;
 }
 
-void pf_lora_sgmv(
+int pf_lora_sgmv(
     cublasHandle_t cublas,
     const __nv_bfloat16* x,
     __nv_bfloat16* y,
@@ -268,8 +310,9 @@ void pf_lora_sgmv(
     float scale,
     int M, int K, int N, int R
 ) {
-    pf_cublas_gemm_bf16(cublas, x, a, mid, M, R, K, 1.0f, 0.0f);
-    pf_cublas_gemm_bf16(cublas, mid, b, y, M, N, R, scale, 1.0f);
+    int rc = pf_cublas_gemm_bf16(cublas, x, a, mid, M, R, K, 1.0f, 0.0f);
+    if (rc != 0) return rc;
+    return pf_cublas_gemm_bf16(cublas, mid, b, y, M, N, R, scale, 1.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +518,7 @@ __device__ __forceinline__ void pf_load_w_tile_to_smem_nvfp4(
     float sc = pf_decode_fp8_e4m3(sc_raw) * gscale;
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
-    __nv_bfloat162 out2[8];
+    alignas(16) __nv_bfloat162 out2[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         float2 f = __half22float2(pf_decode_e2m1x2_h2(bytes[j]));
@@ -510,7 +553,7 @@ __device__ __forceinline__ void pf_load_w_tile_to_smem_mxfp8(
     float sc = pf_decode_ue8m0(ue);
 
     const uint16_t* p16 = reinterpret_cast<const uint16_t*>(&packed);
-    __nv_bfloat162 out2[8];
+    alignas(16) __nv_bfloat162 out2[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         float2 f = __half22float2(pf_decode_fp8x2_h2(p16[j]));
@@ -651,7 +694,8 @@ __device__ __forceinline__ void pf_bn128_load_w_nvfp4_f16(
     int n_base,
     int k_base,
     int N_TOTAL,
-    int K_TOTAL
+    int K_TOTAL,
+    int expert_id = -1
 ) {
     // 256 threads x 32 FP4 weights (1 single 128-bit uint4!) = 128 x 64 EXACTLY!
     int tid = threadIdx.x;
@@ -671,7 +715,8 @@ __device__ __forceinline__ void pf_bn128_load_w_nvfp4_f16(
         sc0_raw = s_pal[c0];
         sc1_raw = s_pal[c1];
         if (__builtin_expect((c0 == SCALEPAL4_ESCAPE_CODE) | (c1 == SCALEPAL4_ESCAPE_CODE), 0)) {
-            uint32_t global_row = static_cast<uint32_t>(blockIdx.y) * static_cast<uint32_t>(N_TOTAL)
+            uint32_t exp_u = (expert_id >= 0) ? static_cast<uint32_t>(expert_id) : static_cast<uint32_t>(blockIdx.y);
+            uint32_t global_row = exp_u * static_cast<uint32_t>(N_TOTAL)
                                 + static_cast<uint32_t>(n_abs);
             uint32_t beg = __ldg(row_esc_off + global_row);
             uint32_t end = __ldg(row_esc_off + global_row + 1u);
@@ -688,8 +733,8 @@ __device__ __forceinline__ void pf_bn128_load_w_nvfp4_f16(
     __half2 sc1_h2 = __float2half2_rn(pf_decode_fp8_e4m3(sc1_raw));
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
-    __half2 out0[8];
-    __half2 out1[8];
+    alignas(16) __half2 out0[8];
+    alignas(16) __half2 out1[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         out0[j] = __hmul2(pf_decode_e2m1x2_h2(bytes[j]), sc0_h2);
@@ -727,8 +772,8 @@ __device__ __forceinline__ void pf_bn128_load_w_mxfp8_bf16(
 
     const uint16_t* a16 = reinterpret_cast<const uint16_t*>(&p0);
     const uint16_t* b16 = reinterpret_cast<const uint16_t*>(&p1);
-    __nv_bfloat162 out0[8];
-    __nv_bfloat162 out1[8];
+    alignas(16) __nv_bfloat162 out0[8];
+    alignas(16) __nv_bfloat162 out1[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         float2 fa = __half22float2(pf_decode_fp8x2_h2(a16[j]));
@@ -1299,7 +1344,7 @@ __global__ void pf_reduce_slots_to_bf16_kernel(
         }
     }
 
-    __nv_bfloat162 out2[4];
+    alignas(16) __nv_bfloat162 out2[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         out2[j] = __floats2bfloat162_rn(acc[2 * j], acc[2 * j + 1]);
@@ -1307,7 +1352,407 @@ __global__ void pf_reduce_slots_to_bf16_kernel(
     reinterpret_cast<uint4*>(out + (size_t)m * PF_HIDDEN)[i] = *reinterpret_cast<const uint4*>(out2);
 }
 
-void pf_run_moe_layer_pal4(
+// ---------------------------------------------------------------------------
+// R220: GPU LPT Flat Worklist directly on BN=128 (BM=64, BN=128, BK=64)
+//   - Keeps optimal BN=128 X-reuse (2x less s_x traffic, 18 N-tiles, 27.3 KiB SMEM).
+//   - Eliminates serial m_base tail-SM stragglers & empty expert CTAs via bitonic LPT sort.
+//   - Passes explicit expert_id into pf_bn128_load_w_nvfp4_f16 (never blockIdx.y!).
+// ---------------------------------------------------------------------------
+__global__ void pf_build_moe_worklist_kernel(
+    const int32_t* __restrict__ exp_offsets, // [129]
+    uint32_t* __restrict__ worklist,         // [PF_MOE_WORKLIST_CAP]
+    int32_t* __restrict__ out_num_tiles,     // [1]
+    int bm
+) {
+    __shared__ uint32_t s_key[PF_NUM_EXPERTS];
+    __shared__ int32_t s_warp[4];
+    int tid = threadIdx.x;
+    int me = __ldg(exp_offsets + tid + 1) - __ldg(exp_offsets + tid);
+    uint32_t nt = (me > 0) ? static_cast<uint32_t>((me + bm - 1) / bm) : 0u;
+    s_key[tid] = (nt << 8) | static_cast<uint32_t>(PF_NUM_EXPERTS - 1 - tid);
+    __syncthreads();
+
+    for (int k = 2; k <= PF_NUM_EXPERTS; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int ixj = tid ^ j;
+            if (ixj > tid) {
+                bool desc = ((tid & k) == 0);
+                uint32_t a = s_key[tid];
+                uint32_t b = s_key[ixj];
+                if ((desc && a < b) || (!desc && a > b)) {
+                    s_key[tid] = b;
+                    s_key[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    uint32_t key = s_key[tid];
+    int32_t cnt = static_cast<int32_t>(key >> 8);
+    int e = (PF_NUM_EXPERTS - 1) - static_cast<int>(key & 0xFFu);
+
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int32_t incl = cnt;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int32_t left = __shfl_up_sync(0xFFFFFFFFu, incl, d);
+        if (lane >= d) incl += left;
+    }
+    if (lane == 31) s_warp[warp_id] = incl;
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t running = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            int32_t tmp = s_warp[w];
+            s_warp[w] = running;
+            running += tmp;
+        }
+    }
+    __syncthreads();
+
+    int32_t excl = s_warp[warp_id] + incl - cnt;
+    for (int32_t t = 0; t < cnt; ++t) {
+        worklist[excl + t] = (static_cast<uint32_t>(e) << 16) | static_cast<uint32_t>(t);
+    }
+    if (tid == PF_NUM_EXPERTS - 1) {
+        *out_num_tiles = excl + cnt;
+    }
+}
+
+template <bool IS_MXFP8, bool USE_PAL4 = false>
+__device__ __forceinline__ void pf_w13_situ_grouped_tc_wl_impl(
+    const __nv_bfloat16* __restrict__ x_in,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w13_q,
+    const uint8_t* __restrict__ w13_scale,
+    const uint8_t* __restrict__ w13_pal,
+    const uint8_t* __restrict__ w13_nibbles,
+    const uint32_t* __restrict__ w13_row_esc_off,
+    const uint16_t* __restrict__ w13_esc_pairs,
+    const float* __restrict__ w13_amax,
+    float w13_outer_denom,
+    __nv_bfloat16* __restrict__ inter_sorted
+) {
+    static_assert(!(IS_MXFP8 && USE_PAL4), "ScalePal4 is only supported for NVFP4");
+    int w_idx = blockIdx.y;
+    if (w_idx >= __ldg(num_tiles)) return;
+
+    uint32_t item = __ldg(worklist + w_idx);
+    int e = static_cast<int>(item >> 16);
+    int m_base = static_cast<int>(item & 0xFFFFu) * PF_BIG_BM;
+    int off = __ldg(exp_offsets + e);
+    int me = __ldg(exp_offsets + e + 1) - off;
+    int tile_m = min(PF_BIG_BM, me - m_base);
+    if (tile_m <= 0) return;
+
+    int n_base = blockIdx.x * PF_BIG_BN;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warp_m = warp_id >> 2;
+    int warp_n = warp_id & 3;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    using ElemT = typename std::conditional<IS_MXFP8, __nv_bfloat16, __half>::type;
+    alignas(16) __shared__ ElemT s_x[PF_BIG_BM][PF_MOE_KS];
+    alignas(16) __shared__ ElemT s_w[PF_BIG_BN][PF_MOE_KS];
+    __shared__ int32_t s_tok[PF_BIG_BM];
+    alignas(16) __shared__ uint8_t s_pal[USE_PAL4 ? SCALEPAL4_PALETTE_STRIDE : 1];
+
+    if (tid < tile_m) {
+        s_tok[tid] = __ldg(exp_tokens + off + m_base + tid);
+    }
+    if constexpr (USE_PAL4) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w13_pal + (size_t)e * SCALEPAL4_PALETTE_STRIDE));
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* w_exp = IS_MXFP8
+        ? (w13_q + (size_t)e * (2 * PF_INTER) * PF_HIDDEN)
+        : (w13_q + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 1));
+    const uint8_t* s_exp = USE_PAL4
+        ? nullptr
+        : (IS_MXFP8
+            ? (w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 5))
+            : (w13_scale + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 4)));
+    const uint8_t* nib_exp = USE_PAL4
+        ? (w13_nibbles + (size_t)e * (2 * PF_INTER) * (PF_HIDDEN >> 5))
+        : nullptr;
+    float gscale = (!IS_MXFP8 && w13_outer_denom > 0.0f) ? (__ldg(w13_amax + e) / w13_outer_denom) : 1.0f;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    bool warp_active = (warp_m * 32 < tile_m);
+    for (int k = 0; k < PF_HIDDEN; k += PF_MOE_BK) {
+        if constexpr (IS_MXFP8) {
+            pf_load_x_indirect_to_smem(s_x, x_in, s_tok, tile_m, k);
+            pf_bn128_load_w_mxfp8_bf16(s_w, w_exp, s_exp, n_base, k, PF_HIDDEN);
+        } else {
+            pf_bn128_load_x_f16_indirect(s_x, reinterpret_cast<const __half*>(x_in), s_tok, tile_m, k);
+            pf_bn128_load_w_nvfp4_f16<USE_PAL4>(
+                s_w, w_exp, s_exp, s_pal, nib_exp, w13_row_esc_off, w13_esc_pairs,
+                n_base, k, 2 * PF_INTER, PF_HIDDEN, e);
+        }
+        __syncthreads();
+        if (warp_active) {
+            if constexpr (IS_MXFP8) {
+                pf_bn128_mma_step_bf16(acc, s_x, s_w, warp_m, warp_n, g, t);
+            } else {
+                pf_bn128_mma_step_f16(acc, s_x, s_w, warp_m, warp_n, g, t);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp_active) {
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            int r0 = warp_m * 32 + mt * 16 + g;
+            int r1 = r0 + 8;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int inter_col = (n_base + warp_n * 32 + nt * 8 + t * 2) >> 1;
+                if constexpr (IS_MXFP8) {
+                    if (r0 < tile_m) {
+                        inter_sorted[(size_t)(off + m_base + r0) * PF_INTER + inter_col] =
+                            __float2bfloat16(pf_situ_softcap(acc[mt][nt][0], acc[mt][nt][1]));
+                    }
+                    if (r1 < tile_m) {
+                        inter_sorted[(size_t)(off + m_base + r1) * PF_INTER + inter_col] =
+                            __float2bfloat16(pf_situ_softcap(acc[mt][nt][2], acc[mt][nt][3]));
+                    }
+                } else {
+                    __half* inter_h = reinterpret_cast<__half*>(inter_sorted);
+                    if (r0 < tile_m) {
+                        inter_h[(size_t)(off + m_base + r0) * PF_INTER + inter_col] =
+                            __float2half(pf_situ_softcap(acc[mt][nt][0] * gscale, acc[mt][nt][1] * gscale));
+                    }
+                    if (r1 < tile_m) {
+                        inter_h[(size_t)(off + m_base + r1) * PF_INTER + inter_col] =
+                            __float2half(pf_situ_softcap(acc[mt][nt][2] * gscale, acc[mt][nt][3] * gscale));
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool USE_PAL4 = false>
+__global__ __launch_bounds__(256, 2) void pf_nvfp4_w13_situ_grouped_tc_wl_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w13_fp4,
+    const uint8_t* __restrict__ w13_scale,
+    const float* __restrict__ w13_amax,
+    float w13_outer_denom,
+    __nv_bfloat16* __restrict__ inter_sorted,
+    const uint8_t* __restrict__ w13_pal = nullptr,
+    const uint8_t* __restrict__ w13_nibbles = nullptr,
+    const uint32_t* __restrict__ w13_row_esc_off = nullptr,
+    const uint16_t* __restrict__ w13_esc_pairs = nullptr
+) {
+    pf_w13_situ_grouped_tc_wl_impl<false, USE_PAL4>(
+        x_bf16, exp_offsets, exp_tokens, worklist, num_tiles, w13_fp4, w13_scale,
+        w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
+        w13_amax, w13_outer_denom, inter_sorted);
+}
+
+__global__ __launch_bounds__(256, 2) void pf_mxfp8_w13_situ_grouped_tc_wl_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w13_fp8,
+    const uint8_t* __restrict__ w13_ue8m0,
+    __nv_bfloat16* __restrict__ inter_sorted
+) {
+    pf_w13_situ_grouped_tc_wl_impl<true, false>(
+        x_bf16, exp_offsets, exp_tokens, worklist, num_tiles, w13_fp8, w13_ue8m0,
+        nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0.0f, inter_sorted);
+}
+
+template <bool IS_MXFP8, bool USE_PAL4 = false>
+__device__ __forceinline__ void pf_w2_grouped_tc_wl_impl(
+    const __nv_bfloat16* __restrict__ inter_sorted,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_slots,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w2_q,
+    const uint8_t* __restrict__ w2_scale,
+    const uint8_t* __restrict__ w2_pal,
+    const uint8_t* __restrict__ w2_nibbles,
+    const uint32_t* __restrict__ w2_row_esc_off,
+    const uint16_t* __restrict__ w2_esc_pairs,
+    const float* __restrict__ w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* __restrict__ y_slots
+) {
+    static_assert(!(IS_MXFP8 && USE_PAL4), "ScalePal4 is only supported for NVFP4");
+    int w_idx = blockIdx.y;
+    if (w_idx >= __ldg(num_tiles)) return;
+
+    uint32_t item = __ldg(worklist + w_idx);
+    int e = static_cast<int>(item >> 16);
+    int m_base = static_cast<int>(item & 0xFFFFu) * PF_BIG_BM;
+    int off = __ldg(exp_offsets + e);
+    int me = __ldg(exp_offsets + e + 1) - off;
+    int tile_m = min(PF_BIG_BM, me - m_base);
+    if (tile_m <= 0) return;
+
+    int n_base = blockIdx.x * PF_BIG_BN;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int warp_m = warp_id >> 2;
+    int warp_n = warp_id & 3;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    using ElemT = typename std::conditional<IS_MXFP8, __nv_bfloat16, __half>::type;
+    alignas(16) __shared__ ElemT s_x[PF_BIG_BM][PF_MOE_KS];
+    alignas(16) __shared__ ElemT s_w[PF_BIG_BN][PF_MOE_KS];
+    __shared__ int32_t s_slot[PF_BIG_BM];
+    alignas(16) __shared__ uint8_t s_pal[USE_PAL4 ? SCALEPAL4_PALETTE_STRIDE : 1];
+
+    if (tid < tile_m) {
+        s_slot[tid] = __ldg(exp_slots + off + m_base + tid);
+    }
+    if constexpr (USE_PAL4) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w2_pal + (size_t)e * SCALEPAL4_PALETTE_STRIDE));
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* w_exp = IS_MXFP8
+        ? (w2_q + (size_t)e * PF_HIDDEN * PF_INTER)
+        : (w2_q + (size_t)e * PF_HIDDEN * (PF_INTER >> 1));
+    const uint8_t* s_exp = USE_PAL4
+        ? nullptr
+        : (IS_MXFP8
+            ? (w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER >> 5))
+            : (w2_scale + (size_t)e * PF_HIDDEN * (PF_INTER >> 4)));
+    const uint8_t* nib_exp = USE_PAL4
+        ? (w2_nibbles + (size_t)e * PF_HIDDEN * (PF_INTER >> 5))
+        : nullptr;
+    float gscale = (!IS_MXFP8 && w2_outer_denom > 0.0f) ? (__ldg(w2_amax + e) / w2_outer_denom) : 1.0f;
+
+    const ElemT* x_rows = reinterpret_cast<const ElemT*>(inter_sorted) + (size_t)(off + m_base) * PF_INTER;
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    bool warp_active = (warp_m * 32 < tile_m);
+    for (int k = 0; k < PF_INTER; k += PF_MOE_BK) {
+        if constexpr (IS_MXFP8) {
+            pf_load_x_direct_to_smem(s_x, x_rows, tile_m, k);
+            pf_bn128_load_w_mxfp8_bf16(s_w, w_exp, s_exp, n_base, k, PF_INTER);
+        } else {
+            pf_bn128_load_x_f16_direct(s_x, x_rows, tile_m, k);
+            pf_bn128_load_w_nvfp4_f16<USE_PAL4>(
+                s_w, w_exp, s_exp, s_pal, nib_exp, w2_row_esc_off, w2_esc_pairs,
+                n_base, k, PF_HIDDEN, PF_INTER, e);
+        }
+        __syncthreads();
+        if (warp_active) {
+            if constexpr (IS_MXFP8) {
+                pf_bn128_mma_step_bf16(acc, s_x, s_w, warp_m, warp_n, g, t);
+            } else {
+                pf_bn128_mma_step_f16(acc, s_x, s_w, warp_m, warp_n, g, t);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp_active) {
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            int r0 = warp_m * 32 + mt * 16 + g;
+            int r1 = r0 + 8;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int col = n_base + warp_n * 32 + nt * 8 + t * 2;
+                if (r0 < tile_m) {
+                    *reinterpret_cast<uint32_t*>(y_slots + (size_t)s_slot[r0] * PF_HIDDEN + col) =
+                        IS_MXFP8 ? pf_pack_bf16x2(acc[mt][nt][0], acc[mt][nt][1])
+                                 : pf_pack_bf16x2(acc[mt][nt][0] * gscale, acc[mt][nt][1] * gscale);
+                }
+                if (r1 < tile_m) {
+                    *reinterpret_cast<uint32_t*>(y_slots + (size_t)s_slot[r1] * PF_HIDDEN + col) =
+                        IS_MXFP8 ? pf_pack_bf16x2(acc[mt][nt][2], acc[mt][nt][3])
+                                 : pf_pack_bf16x2(acc[mt][nt][2] * gscale, acc[mt][nt][3] * gscale);
+                }
+            }
+        }
+    }
+}
+
+template <bool USE_PAL4 = false>
+__global__ __launch_bounds__(256, 2) void pf_nvfp4_w2_grouped_tc_wl_kernel(
+    const __nv_bfloat16* __restrict__ inter_sorted,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_slots,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w2_fp4,
+    const uint8_t* __restrict__ w2_scale,
+    const float* __restrict__ w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* __restrict__ y_slots,
+    const uint8_t* __restrict__ w2_pal = nullptr,
+    const uint8_t* __restrict__ w2_nibbles = nullptr,
+    const uint32_t* __restrict__ w2_row_esc_off = nullptr,
+    const uint16_t* __restrict__ w2_esc_pairs = nullptr
+) {
+    pf_w2_grouped_tc_wl_impl<false, USE_PAL4>(
+        inter_sorted, exp_offsets, exp_slots, worklist, num_tiles, w2_fp4, w2_scale,
+        w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
+        w2_amax, w2_outer_denom, y_slots);
+}
+
+__global__ __launch_bounds__(256, 2) void pf_mxfp8_w2_grouped_tc_wl_kernel(
+    const __nv_bfloat16* __restrict__ inter_sorted,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_slots,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w2_fp8,
+    const uint8_t* __restrict__ w2_ue8m0,
+    __nv_bfloat16* __restrict__ y_slots
+) {
+    pf_w2_grouped_tc_wl_impl<true, false>(
+        inter_sorted, exp_offsets, exp_slots, worklist, num_tiles, w2_fp8, w2_ue8m0,
+        nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0.0f, y_slots);
+}
+
+int pf_run_moe_layer_pal4(
     cublasHandle_t cublas,
     PrefillScratch* pf,
     const __nv_bfloat16* x_bf16,
@@ -1329,7 +1774,8 @@ void pf_run_moe_layer_pal4(
     cudaStream_t stream
 ) {
     // 1. Router GEMM (cuBLAS BF16->FP32 Tensor Cores)
-    pf_cublas_gemm_bf16_to_f32(cublas, x_bf16, gate_w, pf->d_router_logits, M, PF_NUM_EXPERTS, PF_HIDDEN);
+    int rc = pf_cublas_gemm_bf16_to_f32(cublas, x_bf16, gate_w, pf->d_router_logits, M, PF_NUM_EXPERTS, PF_HIDDEN);
+    if (rc != 0) return rc;
 
     // 2. 100% GPU-side Top-8 selection + histogram + Blelloch prefix sum + CSR scatter (zero host sync!)
     cudaMemsetAsync(pf->d_exp_counts, 0, PF_NUM_EXPERTS * sizeof(int32_t), stream);
@@ -1341,50 +1787,107 @@ void pf_run_moe_layer_pal4(
     pf_moe_scatter_csr_kernel<<<(n_pairs + 255) / 256, 256, 0, stream>>>(
         pf->d_top8_ids, pf->d_exp_cursor, pf->d_exp_tokens, pf->d_exp_slots, n_pairs);
 
-    // 3. Single-launch Fused SMEM-Dequant Grouped Tensor-Core W13+SiTU & W2 (BM=64, BN=128)
-    dim3 g_w13((2 * PF_INTER) / PF_BIG_BN, PF_NUM_EXPERTS); // (18, 128)
-    dim3 g_w2(PF_HIDDEN / PF_BIG_BN, PF_NUM_EXPERTS);        // (18, 128)
-    if (is_mxfp8) {
-        pf_mxfp8_w13_situ_grouped_tc_kernel<<<g_w13, 256, 0, stream>>>(
-            x_bf16, pf->d_exp_offsets, pf->d_exp_tokens,
-            w13_fp4, w13_scale, pf->d_inter_sorted);
-        pf_mxfp8_w2_grouped_tc_kernel<<<g_w2, 256, 0, stream>>>(
-            pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
-            w2_fp4, w2_scale, pf->d_y_slots);
-    } else {
-        // Pre-convert x_bf16 -> x_f16 ONCE into unused pf->d_moe_conv (zero K-loop cvt!)
-        auto* x_f16 = reinterpret_cast<__half*>(pf->d_moe_conv);
-        int n_vec8 = (M * PF_HIDDEN) >> 3;
-        pf_bf16_to_f16_vec8_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(x_bf16, x_f16, n_vec8);
-        auto* x_in_nv = reinterpret_cast<const __nv_bfloat16*>(x_f16);
-        if (w13_pal4 && w13_pal4->d_pal && w13_pal4->d_nibbles && w13_pal4->d_row_esc_off &&
-            w2_pal4  && w2_pal4->d_pal  && w2_pal4->d_nibbles  && w2_pal4->d_row_esc_off) {
-            pf_nvfp4_w13_situ_grouped_tc_kernel<true><<<g_w13, 256, 0, stream>>>(
-                x_in_nv, pf->d_exp_offsets, pf->d_exp_tokens,
-                w13_fp4, nullptr, w13_amax, w13_outer_denom, pf->d_inter_sorted,
-                w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs);
-            pf_nvfp4_w2_grouped_tc_kernel<true><<<g_w2, 256, 0, stream>>>(
+    // 3. Fused SMEM-Dequant Grouped Tensor-Core W13+SiTU & W2 (BM=64, BN=128)
+    //    R220: LPT flat GPU worklist by default; INKLING_PF_LEGACY_MOE=1 selects serial dim3(18,128).
+    static std::atomic<int> legacy_moe{-1};
+    int use_legacy = legacy_moe.load(std::memory_order_relaxed);
+    if (use_legacy < 0) {
+        const char* env_leg = getenv("INKLING_PF_LEGACY_MOE");
+        use_legacy = (env_leg && env_leg[0] == '1' && env_leg[1] == '\0') ? 1 : 0;
+        legacy_moe.store(use_legacy, std::memory_order_relaxed);
+    }
+    if (!use_legacy) {
+        const int max_tiles = (n_pairs < (n_pairs / PF_BIG_BM + PF_NUM_EXPERTS))
+            ? n_pairs : (n_pairs / PF_BIG_BM + PF_NUM_EXPERTS);
+        pf_build_moe_worklist_kernel<<<1, PF_NUM_EXPERTS, 0, stream>>>(
+            pf->d_exp_offsets, pf->d_moe_worklist, pf->d_moe_num_tiles, PF_BIG_BM);
+        dim3 g_w13((2 * PF_INTER) / PF_BIG_BN, max_tiles);
+        dim3 g_w2(PF_HIDDEN / PF_BIG_BN, max_tiles);
+        if (is_mxfp8) {
+            pf_mxfp8_w13_situ_grouped_tc_wl_kernel<<<g_w13, 256, 0, stream>>>(
+                x_bf16, pf->d_exp_offsets, pf->d_exp_tokens,
+                pf->d_moe_worklist, pf->d_moe_num_tiles,
+                w13_fp4, w13_scale, pf->d_inter_sorted);
+            pf_mxfp8_w2_grouped_tc_wl_kernel<<<g_w2, 256, 0, stream>>>(
                 pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
-                w2_fp4, nullptr, w2_amax, w2_outer_denom, pf->d_y_slots,
-                w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs);
+                pf->d_moe_worklist, pf->d_moe_num_tiles,
+                w2_fp4, w2_scale, pf->d_y_slots);
         } else {
-            pf_nvfp4_w13_situ_grouped_tc_kernel<false><<<g_w13, 256, 0, stream>>>(
-                x_in_nv, pf->d_exp_offsets, pf->d_exp_tokens,
-                w13_fp4, w13_scale, w13_amax, w13_outer_denom, pf->d_inter_sorted,
-                nullptr, nullptr, nullptr, nullptr);
-            pf_nvfp4_w2_grouped_tc_kernel<false><<<g_w2, 256, 0, stream>>>(
+            auto* x_f16 = reinterpret_cast<__half*>(pf->d_moe_conv);
+            int n_vec8 = (M * PF_HIDDEN) >> 3;
+            pf_bf16_to_f16_vec8_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(x_bf16, x_f16, n_vec8);
+            auto* x_in_nv = reinterpret_cast<const __nv_bfloat16*>(x_f16);
+            if (w13_pal4 && w13_pal4->d_pal && w13_pal4->d_nibbles && w13_pal4->d_row_esc_off &&
+                w2_pal4  && w2_pal4->d_pal  && w2_pal4->d_nibbles  && w2_pal4->d_row_esc_off) {
+                pf_nvfp4_w13_situ_grouped_tc_wl_kernel<true><<<g_w13, 256, 0, stream>>>(
+                    x_in_nv, pf->d_exp_offsets, pf->d_exp_tokens,
+                    pf->d_moe_worklist, pf->d_moe_num_tiles,
+                    w13_fp4, nullptr, w13_amax, w13_outer_denom, pf->d_inter_sorted,
+                    w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs);
+                pf_nvfp4_w2_grouped_tc_wl_kernel<true><<<g_w2, 256, 0, stream>>>(
+                    pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
+                    pf->d_moe_worklist, pf->d_moe_num_tiles,
+                    w2_fp4, nullptr, w2_amax, w2_outer_denom, pf->d_y_slots,
+                    w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs);
+            } else {
+                pf_nvfp4_w13_situ_grouped_tc_wl_kernel<false><<<g_w13, 256, 0, stream>>>(
+                    x_in_nv, pf->d_exp_offsets, pf->d_exp_tokens,
+                    pf->d_moe_worklist, pf->d_moe_num_tiles,
+                    w13_fp4, w13_scale, w13_amax, w13_outer_denom, pf->d_inter_sorted,
+                    nullptr, nullptr, nullptr, nullptr);
+                pf_nvfp4_w2_grouped_tc_wl_kernel<false><<<g_w2, 256, 0, stream>>>(
+                    pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
+                    pf->d_moe_worklist, pf->d_moe_num_tiles,
+                    w2_fp4, w2_scale, w2_amax, w2_outer_denom, pf->d_y_slots,
+                    nullptr, nullptr, nullptr, nullptr);
+            }
+        }
+    } else {
+        dim3 g_w13((2 * PF_INTER) / PF_BIG_BN, PF_NUM_EXPERTS); // (18, 128)
+        dim3 g_w2(PF_HIDDEN / PF_BIG_BN, PF_NUM_EXPERTS);        // (18, 128)
+        if (is_mxfp8) {
+            pf_mxfp8_w13_situ_grouped_tc_kernel<<<g_w13, 256, 0, stream>>>(
+                x_bf16, pf->d_exp_offsets, pf->d_exp_tokens,
+                w13_fp4, w13_scale, pf->d_inter_sorted);
+            pf_mxfp8_w2_grouped_tc_kernel<<<g_w2, 256, 0, stream>>>(
                 pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
-                w2_fp4, w2_scale, w2_amax, w2_outer_denom, pf->d_y_slots,
-                nullptr, nullptr, nullptr, nullptr);
+                w2_fp4, w2_scale, pf->d_y_slots);
+        } else {
+            auto* x_f16 = reinterpret_cast<__half*>(pf->d_moe_conv);
+            int n_vec8 = (M * PF_HIDDEN) >> 3;
+            pf_bf16_to_f16_vec8_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(x_bf16, x_f16, n_vec8);
+            auto* x_in_nv = reinterpret_cast<const __nv_bfloat16*>(x_f16);
+            if (w13_pal4 && w13_pal4->d_pal && w13_pal4->d_nibbles && w13_pal4->d_row_esc_off &&
+                w2_pal4  && w2_pal4->d_pal  && w2_pal4->d_nibbles  && w2_pal4->d_row_esc_off) {
+                pf_nvfp4_w13_situ_grouped_tc_kernel<true><<<g_w13, 256, 0, stream>>>(
+                    x_in_nv, pf->d_exp_offsets, pf->d_exp_tokens,
+                    w13_fp4, nullptr, w13_amax, w13_outer_denom, pf->d_inter_sorted,
+                    w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs);
+                pf_nvfp4_w2_grouped_tc_kernel<true><<<g_w2, 256, 0, stream>>>(
+                    pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
+                    w2_fp4, nullptr, w2_amax, w2_outer_denom, pf->d_y_slots,
+                    w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs);
+            } else {
+                pf_nvfp4_w13_situ_grouped_tc_kernel<false><<<g_w13, 256, 0, stream>>>(
+                    x_in_nv, pf->d_exp_offsets, pf->d_exp_tokens,
+                    w13_fp4, w13_scale, w13_amax, w13_outer_denom, pf->d_inter_sorted,
+                    nullptr, nullptr, nullptr, nullptr);
+                pf_nvfp4_w2_grouped_tc_kernel<false><<<g_w2, 256, 0, stream>>>(
+                    pf->d_inter_sorted, pf->d_exp_offsets, pf->d_exp_slots,
+                    w2_fp4, w2_scale, w2_amax, w2_outer_denom, pf->d_y_slots,
+                    nullptr, nullptr, nullptr, nullptr);
+            }
         }
     }
 
     // 4. Deterministic k=0..7 FP32 weighted reduce directly into moe_out_bf16 (zero atomics!)
     pf_reduce_slots_to_bf16_kernel<<<M, PF_HIDDEN / 8, 0, stream>>>(
         pf->d_y_slots, pf->d_top8_w, moe_out_bf16, M);
+    cudaError_t launch_err = cudaGetLastError();
+    return (launch_err == cudaSuccess) ? 0 : -static_cast<int>(launch_err);
 }
 
-void pf_run_moe_layer(
+int pf_run_moe_layer(
     cublasHandle_t cublas,
     PrefillScratch* pf,
     const __nv_bfloat16* x_bf16,
@@ -1403,7 +1906,7 @@ void pf_run_moe_layer(
     int M,
     cudaStream_t stream
 ) {
-    pf_run_moe_layer_pal4(
+    return pf_run_moe_layer_pal4(
         cublas, pf, x_bf16, gate_w, gate_bias, is_mxfp8,
         w13_fp4, w13_scale, nullptr, w13_amax, w13_outer_denom,
         w2_fp4, w2_scale, nullptr, w2_amax, w2_outer_denom,
@@ -1478,7 +1981,7 @@ __device__ __forceinline__ void tc_load_w_nvfp4_to_smem_f16(
     __half2 sc_h2 = __float2half2_rn(pf_decode_fp8_e4m3(sc_raw));
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&packed);
-    __half2 out2[8];
+    alignas(16) __half2 out2[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         out2[j] = __hmul2(pf_decode_e2m1x2_h2(bytes[j]), sc_h2);

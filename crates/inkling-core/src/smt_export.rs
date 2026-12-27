@@ -70,6 +70,16 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
             description: "Symbolic QF_LIA/QF_UF proof for unified InklingStreamParser state machine: (1) strict channel disjointness across Thinking, Text, and ToolJson, (2) fail-closed malformed/truncated tool JSON (never leaks into content or emits invalid tool call), (3) ignore_eos=false terminates on EOS while ignore_eos=true remains active, and (4) chunk-boundary invariance between streaming and non-streaming output parsing.",
             smt2: SMT_STREAM_TOOL_ROUNDTRIP,
         },
+        SmtTheorem {
+            name: "12_moe_tile_partition_bijection",
+            description: "Symbolic QF_LIA proof for R220 GPU LPT flat-worklist BN=128 MoE prefill (BM=64): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 256 = PF_MOE_WORKLIST_CAP across M in [1, 1024].",
+            smt2: SMT_MOE_TILE_PARTITION_BIJECTION,
+        },
+        SmtTheorem {
+            name: "13_moe_ordered_reduction",
+            description: "Symbolic QF_LIA proof for R220 deterministic slot indexing in y_slots: for M in [1, 1024], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
+            smt2: SMT_MOE_ORDERED_REDUCTION,
+        },
     ]
 }
 
@@ -991,6 +1001,137 @@ const SMT_STREAM_TOOL_ROUNDTRIP: &str = r#"; Theorem 11: Unified InklingStreamPa
 (check-sat)
 "#;
 
+const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE Flat-Worklist Tile Partition Bijection & Capacity Lemmas (BM=64)
+; Proves by refutation over Linear Integer Arithmetic (QF_LIA) (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const M Int)
+(declare-const off Int)
+(declare-const me Int)
+(declare-const t Int)
+(declare-const r Int)
+(declare-const idx Int)
+(declare-const t2 Int)
+(declare-const r2 Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const me_any Int)
+
+(assert (>= M 1))
+(assert (<= M 1024))
+(assert (>= off 0))
+(assert (>= me 0))
+(assert (<= (+ off me) (* 8 M)))
+(assert (>= a 0))
+(assert (>= b 0))
+(assert (>= me_any 0))
+
+(define-fun nt_of ((cnt Int)) Int
+  (ite (= cnt 0) 0 (div (+ cnt 63) 64)))
+
+(define-fun tile_m ((ti Int)) Int
+  (ite (< 64 (- me (* ti 64))) 64 (- me (* ti 64))))
+
+(define-fun fwd_idx ((ti Int) (ri Int)) Int
+  (+ off (+ (* ti 64) ri)))
+
+(define-fun inv_t ((p Int)) Int
+  (div (- p off) 64))
+
+(define-fun inv_r ((p Int)) Int
+  (mod (- p off) 64))
+
+(define-fun max_tiles () Int
+  (ite (< (* 8 M) (+ (div (* 8 M) 64) 128))
+       (* 8 M)
+       (+ (div (* 8 M) 64) 128)))
+
+; Valid forward inputs
+(assert (>= t 0))
+(assert (< t (nt_of me)))
+(assert (>= r 0))
+(assert (< r (tile_m t)))
+
+; Valid second forward input for injectivity
+(assert (>= t2 0))
+(assert (< t2 (nt_of me)))
+(assert (>= r2 0))
+(assert (< r2 (tile_m t2)))
+
+; Valid CSR index for surjectivity
+(assert (>= idx off))
+(assert (< idx (+ off me)))
+
+; NEGATION: try to break bijection, non-circular ceiling/superadditivity lemmas, or worklist capacity
+(assert (or
+    ; (1) Forward tile-row escapes [off, off + me)
+    (< (fwd_idx t r) off)
+    (>= (fwd_idx t r) (+ off me))
+    ; (2) Forward map is non-injective
+    (and (= (fwd_idx t r) (fwd_idx t2 r2))
+         (or (not (= t t2)) (not (= r r2))))
+    ; (3) Inverse map fails bounds or fails to recover idx (non-surjective)
+    (< (inv_t idx) 0)
+    (>= (inv_t idx) (nt_of me))
+    (< (inv_r idx) 0)
+    (>= (inv_r idx) (tile_m (inv_t idx)))
+    (not (= (fwd_idx (inv_t idx) (inv_r idx)) idx))
+    ; (4) Per-expert ceiling lemma: nt(me_any) <= div(me_any, 64) + 1 and nt(me_any) <= me_any
+    (> (nt_of me_any) (+ (div me_any 64) 1))
+    (> (nt_of me_any) me_any)
+    ; (5) Floor-division superadditivity lemma: div(a, 64) + div(b, 64) <= div(a + b, 64)
+    ;     (by induction over 128 experts with sum me_e = 8*M, sum nt_e <= max_tiles)
+    (> (+ (div a 64) (div b 64)) (div (+ a b) 64))
+    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (256)
+    (> max_tiles 256)
+))
+
+(check-sat)
+"#;
+
+const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE Slot Indexing Bijection (y_slots[8*m + k])
+; Proves by refutation over Linear Integer Arithmetic (QF_LIA) (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const M Int)
+(declare-const m1 Int)
+(declare-const k1 Int)
+(declare-const m2 Int)
+(declare-const k2 Int)
+(declare-const s Int)
+
+(assert (>= M 1))
+(assert (<= M 1024))
+(assert (and (>= m1 0) (< m1 M) (>= k1 0) (< k1 8)))
+(assert (and (>= m2 0) (< m2 M) (>= k2 0) (< k2 8)))
+(assert (and (>= s 0) (< s (* 8 M))))
+
+(define-fun slot_of ((m Int) (k Int)) Int (+ (* 8 m) k))
+(define-fun inv_m ((sl Int)) Int (div sl 8))
+(define-fun inv_k ((sl Int)) Int (mod sl 8))
+
+(assert (or
+    ; (1) Slot out of [0, 8*M)
+    (< (slot_of m1 k1) 0)
+    (>= (slot_of m1 k1) (* 8 M))
+    ; (2) Distinct (m, k) pairs collide in y_slots
+    (and (= (slot_of m1 k1) (slot_of m2 k2))
+         (or (not (= m1 m2)) (not (= k1 k2))))
+    ; (3) Inverse map fails bounds or fails to recover s (non-surjective)
+    (< (inv_m s) 0)
+    (>= (inv_m s) M)
+    (< (inv_k s) 0)
+    (>= (inv_k s) 8)
+    (not (= (slot_of (inv_m s) (inv_k s)) s))
+    ; (4) Distinct tokens' contiguous reduction slices [8*m .. 8*m + 7] overlap
+    (and (not (= m1 m2))
+         (<= (slot_of m1 0) (slot_of m2 7))
+         (<= (slot_of m2 0) (slot_of m1 7)))
+))
+
+(check-sat)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,7 +1150,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
-        assert_eq!(paths.len(), 11, "expected exactly 11 Z3 SMT theorems");
+        assert_eq!(paths.len(), 13, "expected exactly 13 Z3 SMT theorems");
         for (idx, path) in paths.iter().enumerate() {
             if idx == 7 {
                 continue;

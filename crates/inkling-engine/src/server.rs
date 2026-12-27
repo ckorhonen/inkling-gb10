@@ -168,6 +168,41 @@ fn resolve_chat_reasoning_effort(
     None
 }
 
+/// Compliant explicit C4 thinking-disabled prefix selector:
+/// Returns `true` only when `chat_template_kwargs.enable_thinking == false`,
+/// no explicit `reasoning_effort` was requested, no `tools` are attached, and the
+/// conversation does not end with an assistant turn.
+/// Can be disabled via `INKLING_DISABLE_NO_THINK_PREFIX=1`.
+fn should_force_no_think_text_prefix_with_disable(
+    req: &ChatCompletionRequest,
+    disabled_by_env: bool,
+) -> bool {
+    if disabled_by_env {
+        return false;
+    }
+    let enable_thinking_false = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    let has_explicit_effort = req.reasoning_effort.is_some()
+        || req
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(|v| v.as_str())
+            .is_some();
+    let has_tools = req.tools.as_deref().is_some_and(|t| !t.is_empty());
+    let last_not_assistant = req.messages.last().is_some_and(|m| m.role != "assistant");
+    enable_thinking_false && !has_explicit_effort && !has_tools && last_not_assistant
+}
+
+fn should_force_no_think_text_prefix(req: &ChatCompletionRequest) -> bool {
+    let disabled = std::env::var("INKLING_DISABLE_NO_THINK_PREFIX").ok().as_deref() == Some("1");
+    should_force_no_think_text_prefix_with_disable(req, disabled)
+}
+
 fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
     let vocab_size = inkling_core::config::Inkling2Config::INKLING_2_MINI.vocab_size_unpadded as u32;
     if let Some(&bad) = ids.iter().find(|&&id| id >= vocab_size) {
@@ -528,9 +563,17 @@ impl Default for InklingStreamParser {
 
 impl InklingStreamParser {
     pub fn new(ignore_eos: bool) -> Self {
+        Self::new_with_phase(ignore_eos, StreamPhase::Initial)
+    }
+
+    pub fn new_in_text(ignore_eos: bool) -> Self {
+        Self::new_with_phase(ignore_eos, StreamPhase::Text)
+    }
+
+    fn new_with_phase(ignore_eos: bool, phase: StreamPhase) -> Self {
         let seq = NEXT_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
-            phase: StreamPhase::Initial,
+            phase,
             pending: String::new(),
             hit_stop_marker: false,
             ignore_eos,
@@ -837,8 +880,21 @@ impl InklingStreamParser {
 /// Split raw Inkling-2-Mini decoded output into `(reasoning_content, clean_content, tool_calls)`
 /// using the exact same `InklingStreamParser` state machine as SSE streaming so streaming and
 /// non-streaming outputs match identically.
+#[cfg(test)]
 fn split_inkling_output(raw: &str, ignore_eos: bool) -> (Option<String>, String, Vec<ParsedToolCall>) {
-    let mut p = InklingStreamParser::new(ignore_eos);
+    split_inkling_output_with_phase(raw, ignore_eos, false)
+}
+
+fn split_inkling_output_with_phase(
+    raw: &str,
+    ignore_eos: bool,
+    start_in_text: bool,
+) -> (Option<String>, String, Vec<ParsedToolCall>) {
+    let mut p = if start_in_text {
+        InklingStreamParser::new_in_text(ignore_eos)
+    } else {
+        InklingStreamParser::new(ignore_eos)
+    };
     let mut r = String::new();
     let mut c = String::new();
     let mut tcs = Vec::new();
@@ -859,8 +915,12 @@ fn split_inkling_output(raw: &str, ignore_eos: bool) -> (Option<String>, String,
     }
     tcs.extend(o2.tool_calls);
     let r_trim = r.trim().to_string();
-    let c_trim = c.trim().to_string();
-    (if r_trim.is_empty() { None } else { Some(r_trim) }, c_trim, tcs)
+    let c_out = if start_in_text {
+        c
+    } else {
+        c.trim().to_string()
+    };
+    (if r_trim.is_empty() { None } else { Some(r_trim) }, c_out, tcs)
 }
 
 fn usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
@@ -1909,7 +1969,11 @@ fn handle_client(
                 req.chat_template_kwargs.as_ref(),
             );
 
-            let rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, false);
+            let force_text_prefix = should_force_no_think_text_prefix(&req);
+            let mut rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, false);
+            if force_text_prefix {
+                rendered.push_str("<|message_model|><|content_text|>");
+            }
             let Ok(enc) = tokenizer.encode(rendered.as_str(), false) else {
                 let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "tokenization failed"}));
                 return;
@@ -1937,7 +2001,11 @@ fn handle_client(
                     return;
                 }
                 let mut decoder = IncrementalUtf8Decoder::new(max_tokens);
-                let mut parser = InklingStreamParser::new(req.ignore_eos);
+                let mut parser = if force_text_prefix {
+                    InklingStreamParser::new_in_text(req.ignore_eos)
+                } else {
+                    InklingStreamParser::new(req.ignore_eos)
+                };
                 let mut sent_role = false;
                 let mut rc_chars = 0usize;
                 let mut vis_chars = 0usize;
@@ -2041,7 +2109,7 @@ fn handle_client(
                             "length"
                         };
                         eprintln!(
-                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms rc_chars={} vis_chars={} tool_calls={} malformed_tc={} ignore_eos={} finish={}",
+                            "[CHAT] prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms rc_chars={} vis_chars={} tool_calls={} malformed_tc={} ignore_eos={} force_text={} finish={}",
                             prompt_ids.len(),
                             res.generated_tokens.len(),
                             res.cached_prompt_tokens,
@@ -2058,6 +2126,7 @@ fn handle_client(
                             emitted_tc,
                             parser.malformed_tool_calls(),
                             req.ignore_eos,
+                            force_text_prefix,
                             finish_reason
                         );
                         let final_chunk = json!({
@@ -2095,7 +2164,8 @@ fn handle_client(
                 ) {
                     Ok(res) => {
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let (reasoning_content, text, tool_calls) = split_inkling_output(&raw_text, req.ignore_eos);
+                        let (reasoning_content, text, tool_calls) =
+                            split_inkling_output_with_phase(&raw_text, req.ignore_eos, force_text_prefix);
                         let emitted_tc = tool_calls.len();
                         let stopped = !req.ignore_eos
                             && (res.hit_eos || raw_text.contains("<|content_model_end_sampling|>"));
@@ -2109,7 +2179,7 @@ fn handle_client(
                         let rc_chars = reasoning_content.as_ref().map(|s| s.chars().count()).unwrap_or(0);
                         let vis_chars = text.chars().count();
                         eprintln!(
-                            "[CHAT] stream=false prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms rc_chars={} vis_chars={} tool_calls={} ignore_eos={} finish={}",
+                            "[CHAT] stream=false prompt={} gen={} cached={} ttft={:.1}ms dec={:.2}tok/s alpha={:?} m_avg={:?} sam={} ext={} draft={:.2}ms verify={:.2}ms rc_chars={} vis_chars={} tool_calls={} ignore_eos={} force_text={} finish={}",
                             prompt_ids.len(),
                             res.generated_tokens.len(),
                             res.cached_prompt_tokens,
@@ -2125,6 +2195,7 @@ fn handle_client(
                             vis_chars,
                             emitted_tc,
                             req.ignore_eos,
+                            force_text_prefix,
                             finish_reason
                         );
                         let mut message = Map::new();
@@ -2612,5 +2683,115 @@ mod tests {
         assert!(validate_generation_bounds(0, 16, 262_144).is_err());
         assert!(validate_generation_bounds(100, usize::MAX, 262_144).is_err());
         assert!(validate_generation_bounds(262_000, 200, 262_144).is_err());
+    }
+
+    #[test]
+    fn force_no_think_text_prefix_gates_and_streaming_parity() {
+        use super::{
+            should_force_no_think_text_prefix_with_disable, split_inkling_output_with_phase,
+            ChatCompletionRequest,
+        };
+        use serde_json::json;
+
+        let make_req = |val: serde_json::Value| -> ChatCompletionRequest {
+            serde_json::from_value(val).expect("valid ChatCompletionRequest")
+        };
+
+        // Tool-free enable_thinking=false with user last message -> true (and false when env-disabled)
+        let r_on = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false}
+        }));
+        assert!(should_force_no_think_text_prefix_with_disable(&r_on, false));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_on, true));
+
+        // Nested reasoning_effort: null matches resolve_chat_reasoning_effort (.as_str()) -> true
+        let r_nested_null = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": null}
+        }));
+        assert!(should_force_no_think_text_prefix_with_disable(&r_nested_null, false));
+
+        // Tools attached -> false
+        let r_tools = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_tools, false));
+
+        // Explicit top-level reasoning_effort -> false
+        let r_eff = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": false}
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_eff, false));
+
+        // Explicit nested reasoning_effort -> false
+        let r_eff_nested = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_eff_nested, false));
+
+        // enable_thinking true or omitted -> false
+        let r_true = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": true}
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_true, false));
+        let r_none = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_none, false));
+
+        // Assistant last turn -> false
+        let r_asst = make_req(json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"}
+            ],
+            "chat_template_kwargs": {"enable_thinking": false}
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_asst, false));
+
+        // Streamed vs non-streamed parity starting in StreamPhase::Text (preserving indentation!)
+        let sample = "    Hello world!\n<|end_message|><|content_model_end_sampling|>TRAILING";
+        let (r_ns, c_ns, tc_ns) = split_inkling_output_with_phase(sample, false, true);
+        assert!(r_ns.is_none());
+        assert_eq!(c_ns, "    Hello world!\n");
+        assert!(tc_ns.is_empty());
+
+        for step in [1usize, 2, 3, 5, 7, 13] {
+            let mut p = InklingStreamParser::new_in_text(false);
+            let mut r = String::new();
+            let mut c = String::new();
+            let mut tcs = Vec::new();
+            let mut idx = 0;
+            while idx < sample.len() {
+                let end = (idx + step).min(sample.len());
+                let out = p.push(&sample[idx..end]);
+                if let Some(rs) = out.reasoning { r.push_str(&rs); }
+                if let Some(cs) = out.content { c.push_str(&cs); }
+                tcs.extend(out.tool_calls);
+                idx = end;
+            }
+            let fout = p.finish();
+            if let Some(rs) = fout.reasoning { r.push_str(&rs); }
+            if let Some(cs) = fout.content { c.push_str(&cs); }
+            tcs.extend(fout.tool_calls);
+            assert!(r.is_empty());
+            assert_eq!(c, c_ns);
+            assert!(tcs.is_empty());
+            assert!(p.hit_stop_marker());
+        }
+
+        // ignore_eos=true continues across EOS without permanently halting
+        let cont = "part1<|content_model_end_sampling|><|content_text|>part2<|end_message|>";
+        let (ri, ci, tci) = split_inkling_output_with_phase(cont, true, true);
+        assert!(ri.is_none());
+        assert_eq!(ci, "part1part2");
+        assert!(tci.is_empty());
     }
 }

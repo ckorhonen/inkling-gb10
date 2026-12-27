@@ -66,14 +66,14 @@ constexpr float RT_LOG_ALPHA = 0.1f;
 struct PrefillScratch;
 PrefillScratch* prefill_scratch_create();
 void prefill_scratch_destroy(PrefillScratch* pf);
-void pf_cublas_gemm_bf16(
+int pf_cublas_gemm_bf16(
     cublasHandle_t cublas, const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
     int M, int N, int K, float alpha, float beta);
-void pf_lora_sgmv(
+int pf_lora_sgmv(
     cublasHandle_t cublas, const __nv_bfloat16* x, __nv_bfloat16* y,
     const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* mid,
     float scale, int M, int K, int N, int R);
-void pf_run_moe_layer(
+int pf_run_moe_layer(
     cublasHandle_t cublas, PrefillScratch* pf, const __nv_bfloat16* x_bf16,
     const __nv_bfloat16* gate_w, const float* gate_bias, bool is_mxfp8,
     const uint8_t* w13_fp4, const uint8_t* w13_scale, const float* w13_amax, float w13_outer_denom,
@@ -768,11 +768,11 @@ __global__ void concat_two_rmsnorm_bf16_kernel(
 // Apply gated cross-pass control: out = (1 - tanh(forget)) * cur + tanh(gain) * msg
 // Phase D: vectorized float4/uint2 path when n % 4 == 0 (all M * 2304 shapes).
 __global__ void apply_loop_control_f32_kernel(
-    const float* __restrict__ cur,
+    const float* cur,
     const float* __restrict__ msg,
     const __nv_bfloat16* __restrict__ forget_bf16,
     const __nv_bfloat16* __restrict__ gain_bf16,
-    float* __restrict__ out,
+    float* out,
     int n
 ) {
     int i4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2798,13 +2798,23 @@ static void batch_run_visit(
     bool use_cublas_dense = (M >= rt->cublas_dense_min_m && rt->cublas != nullptr);
     bool use_p12 = (!use_cublas_dense && rt->use_pico12 && rt->inplace_merged_slot < 0);
     if (use_cublas_dense) {
-        cublasSetStream(rt->cublas, rt->stream);
-        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wq, rt->d_b_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
-        pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, rt->d_b_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
-        pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, rt->d_b_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
-        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wr, rt->d_b_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f);
-        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.gate_attn, rt->d_b_gate, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
-        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.attn_sink_proj, rt->d_b_sinks, M, RT_Q_HEADS, RT_HIDDEN, 1.0f, 0.0f);
+        cublasStatus_t st_s = cublasSetStream(rt->cublas, rt->stream);
+        int g_rc = (st_s == CUBLAS_STATUS_SUCCESS) ? 0 : (-100 - static_cast<int>(st_s));
+        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wq, rt->d_b_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, rt->d_b_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, rt->d_b_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wr, rt->d_b_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.gate_attn, rt->d_b_gate, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.attn_sink_proj, rt->d_b_sinks, M, RT_Q_HEADS, RT_HIDDEN, 1.0f, 0.0f);
+        if (g_rc != 0) {
+            fprintf(stderr, "[ERROR] batch dense 6-proj cuBLAS failed (rc=%d, M=%d)\n", g_rc, M);
+            use_cublas_dense = false;
+            launch_batch_fused_attn_6proj(
+                rt->d_b_norm_q, bx_k, bx_v,
+                L.wq, L.wk, L.wv, L.wr, L.gate_attn, L.attn_sink_proj,
+                rt->d_b_q, rt->d_b_k, rt->d_b_v, rt->d_b_r, rt->d_b_gate, rt->d_b_sinks,
+                M, rt->stream);
+        }
     } else if (use_p12) {
         launch_batch_fused_attn_6proj_pico12(
             rt->d_b_norm_q, bx_k, bx_v,
@@ -2915,7 +2925,11 @@ static void batch_run_visit(
 
     // 9. Wo (sigmoid gate folded into stage2!) + Fused Post-Attn SConv4 & Residual Add
     if (use_cublas_dense) {
-        pf_cublas_gemm_bf16(rt->cublas, rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1.0f, 0.0f);
+        int wo_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1.0f, 0.0f);
+        if (wo_rc != 0) {
+            fprintf(stderr, "[ERROR] batch Wo cuBLAS failed (rc=%d, M=%d); falling back to BF16 kernel\n", wo_rc, M);
+            launch_dense_gemm_bf16(rt->d_b_attn_out, L.wo, rt->d_b_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1, rt->stream);
+        }
     } else if (use_p12) {
         launch_batch_dense_gemm_pico12(rt->d_b_attn_out, L.wo_p12, rt->d_b_wo_out, M, rt->stream);
     } else {
@@ -3915,18 +3929,18 @@ extern "C" int inkling_runtime_commit_tree_state(
 // ===========================================================================
 namespace inkling {
 
-static void pf_apply_lora_if_active(
+static int pf_apply_lora_if_active(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int active_slot,
     const __nv_bfloat16* x, __nv_bfloat16* y,
     __nv_bfloat16* a_ptr, __nv_bfloat16* b_ptr,
     float scale, int in_f, int out_f, int rank
 ) {
-    if (active_slot < 0 || rt->inplace_merged_slot == active_slot || !a_ptr || !b_ptr) return;
-    pf_lora_sgmv(rt->cublas, x, y, a_ptr, b_ptr, pf->d_lora_mid, scale, M, in_f, out_f, rank);
+    if (active_slot < 0 || rt->inplace_merged_slot == active_slot || !a_ptr || !b_ptr) return 0;
+    return pf_lora_sgmv(rt->cublas, x, y, a_ptr, b_ptr, pf->d_lora_mid, scale, M, in_f, out_f, rank);
 }
 
-static void pf_run_loop_control(
+static int pf_run_loop_control(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int phys_layer, int ctrl_idx, int active_slot,
     const float* cur_f32, const float* msg_f32, float* out_f32
@@ -3934,32 +3948,40 @@ static void pf_run_loop_control(
     const auto& L = rt->layers[phys_layer];
     int core_i = phys_layer - 6;
     const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
+    int rc = 0;
 
     batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, M), 256, 0, rt->stream>>>(cur_f32, msg_f32, pf->d_ctrl_in, M);
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ctrl_idx], pf->d_ctrl_mid, M, 64, 4608, 1.0f, 0.0f);
+    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ctrl_idx], pf->d_ctrl_mid, M, 64, 4608, 1.0f, 0.0f);
+    if (rc != 0) return rc;
     if (ls && ls->loaded) {
-        pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_ctrl_in, pf->d_ctrl_mid,
+        rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_ctrl_in, pf->d_ctrl_mid,
             ls->ctrl_a[core_i][ctrl_idx][0], ls->ctrl_b[core_i][ctrl_idx][0], ls->ctrl_scale, 4608, 64, ls->ctrl_rank);
+        if (rc != 0) return rc;
     }
 
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_forget[ctrl_idx], pf->d_ctrl_f, M, RT_HIDDEN, 64, 1.0f, 0.0f);
+    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_forget[ctrl_idx], pf->d_ctrl_f, M, RT_HIDDEN, 64, 1.0f, 0.0f);
+    if (rc != 0) return rc;
     if (ls && ls->loaded) {
-        pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_ctrl_mid, pf->d_ctrl_f,
+        rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_ctrl_mid, pf->d_ctrl_f,
             ls->ctrl_a[core_i][ctrl_idx][1], ls->ctrl_b[core_i][ctrl_idx][1], ls->ctrl_scale, 64, RT_HIDDEN, ls->ctrl_rank);
+        if (rc != 0) return rc;
     }
 
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_gain[ctrl_idx], pf->d_ctrl_g, M, RT_HIDDEN, 64, 1.0f, 0.0f);
+    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_gain[ctrl_idx], pf->d_ctrl_g, M, RT_HIDDEN, 64, 1.0f, 0.0f);
+    if (rc != 0) return rc;
     if (ls && ls->loaded) {
-        pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_ctrl_mid, pf->d_ctrl_g,
+        rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_ctrl_mid, pf->d_ctrl_g,
             ls->ctrl_a[core_i][ctrl_idx][2], ls->ctrl_b[core_i][ctrl_idx][2], ls->ctrl_scale, 64, RT_HIDDEN, ls->ctrl_rank);
+        if (rc != 0) return rc;
     }
 
     int n = M * RT_HIDDEN;
     apply_loop_control_f32_kernel<<<((n + 3) / 4 + 255) / 256, 256, 0, rt->stream>>>(
         cur_f32, msg_f32, pf->d_ctrl_f, pf->d_ctrl_g, out_f32, n);
+    return 0;
 }
 
-static void pf_run_visit(
+static int pf_run_visit(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int pos_base, int visit, int phys, int pass_idx,
     int active_slot, int seq_slot, int use_seq_bt, int& num_blocks
@@ -3968,6 +3990,7 @@ static void pf_run_visit(
     const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
     bool is_global = L.is_global;
     size_t m_hid_bytes = (size_t)M * RT_HIDDEN * sizeof(float);
+    int rc = 0;
 
     if (visit == 5) {
         cudaMemcpyAsync(pf->d_t_feats + (size_t)0 * M * RT_HIDDEN, pf->d_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
@@ -4002,9 +4025,12 @@ static void pf_run_visit(
             float* c_q = pf->d_mixed;
             float* c_k = pf->d_mixed + (size_t)M * RT_HIDDEN;
             float* c_v = pf->d_mixed + (size_t)2 * M * RT_HIDDEN;
-            pf_run_loop_control(rt, pf, M, phys, 1, active_slot, inp_k, pf->d_msgs + (size_t)M * RT_HIDDEN, c_k);
-            pf_run_loop_control(rt, pf, M, phys, 2, active_slot, inp_v, pf->d_msgs + (size_t)2 * M * RT_HIDDEN, c_v);
-            pf_run_loop_control(rt, pf, M, phys, 0, active_slot, inp_q, pf->d_msgs, c_q);
+            rc = pf_run_loop_control(rt, pf, M, phys, 1, active_slot, inp_k, pf->d_msgs + (size_t)M * RT_HIDDEN, c_k);
+            if (rc != 0) return rc;
+            rc = pf_run_loop_control(rt, pf, M, phys, 2, active_slot, inp_v, pf->d_msgs + (size_t)2 * M * RT_HIDDEN, c_v);
+            if (rc != 0) return rc;
+            rc = pf_run_loop_control(rt, pf, M, phys, 0, active_slot, inp_q, pf->d_msgs, c_q);
+            if (rc != 0) return rc;
             inp_q = c_q; inp_k = c_k; inp_v = c_v;
         }
 
@@ -4026,18 +4052,18 @@ static void pf_run_visit(
     }
 
     // 4. Dense Q, K, V, R, Gate, Sink projections via cuBLAS Tensor Cores (+ LoRA)
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.wq, pf->d_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
-    pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, pf->d_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
-    pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, pf->d_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.wr, pf->d_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f);
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.gate_attn, pf->d_gate, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.attn_sink_proj, pf->d_sinks, M, RT_Q_HEADS, RT_HIDDEN, 1.0f, 0.0f);
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.wq, pf->d_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, pf->d_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, pf->d_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.wr, pf->d_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.gate_attn, pf->d_gate, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.attn_sink_proj, pf->d_sinks, M, RT_Q_HEADS, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
 
     if (ls && ls->loaded) {
-        pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_norm_q, pf->d_q, ls->attn_a[phys][0], ls->attn_b[phys][0], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank);
-        pf_apply_lora_if_active(rt, pf, M, active_slot, bx_k, pf->d_k, ls->attn_a[phys][1], ls->attn_b[phys][1], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank);
-        pf_apply_lora_if_active(rt, pf, M, active_slot, bx_v, pf->d_v, ls->attn_a[phys][2], ls->attn_b[phys][2], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank);
-        pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_norm_q, pf->d_gate, ls->attn_a[phys][3], ls->attn_b[phys][3], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank);
+        if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_norm_q, pf->d_q, ls->attn_a[phys][0], ls->attn_b[phys][0], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank)) != 0) return rc;
+        if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, bx_k, pf->d_k, ls->attn_a[phys][1], ls->attn_b[phys][1], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank)) != 0) return rc;
+        if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, bx_v, pf->d_v, ls->attn_a[phys][2], ls->attn_b[phys][2], ls->attn_scale, RT_HIDDEN, RT_KV_DIM, ls->attn_rank)) != 0) return rc;
+        if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_norm_q, pf->d_gate, ls->attn_a[phys][3], ls->attn_b[phys][3], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank)) != 0) return rc;
     }
 
     // 5. Phase D: 2D Parallel Race-Free Causal SConv4 on K & V
@@ -4046,13 +4072,13 @@ static void pf_run_visit(
         ? (rt->d_seq_block_tables + (size_t)seq_slot * rt->max_global_pages)
         : rt->d_block_table;
     if (is_global) {
-        pf_cublas_gemm_bf16(rt->cublas, bx_k, L.k_sconv_proj, pf->d_dyn_bf16, M, 32, RT_HIDDEN, 1.0f, 0.0f);
+        if ((rc = pf_cublas_gemm_bf16(rt->cublas, bx_k, L.k_sconv_proj, pf->d_dyn_bf16, M, 32, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
         bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(pf->d_dyn_bf16, pf->d_dyn_f32, M * 32);
         launch_pf_sconv4_parallel(
             pf->d_k, L.k_sconv, pf->d_dyn_f32, st_visit, pf->d_k_conv,
             M, RT_KV_DIM, RT_KV_HEADS, 1.0f / 3.0f, rt->stream);
 
-        pf_cublas_gemm_bf16(rt->cublas, bx_v, L.v_sconv_proj, pf->d_dyn_bf16, M, 32, RT_HIDDEN, 1.0f, 0.0f);
+        if ((rc = pf_cublas_gemm_bf16(rt->cublas, bx_v, L.v_sconv_proj, pf->d_dyn_bf16, M, 32, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
         bf16_to_f32_kernel<<<(M * 32 + 31) / 32, 32, 0, rt->stream>>>(pf->d_dyn_bf16, pf->d_dyn_f32, M * 32);
         launch_pf_sconv4_parallel(
             pf->d_v, L.v_sconv, pf->d_dyn_f32, st_visit + RT_KV_DIM * 3, pf->d_v_conv,
@@ -4117,9 +4143,9 @@ static void pf_run_visit(
 
     // 9-10. Sigmoid Gate + Wo (+ LoRA) + Parallel Fused Post-Attn SConv4 & Residual Add
     mul_sigmoid_bf16_kernel<<<(M * RT_Q_DIM + 255) / 256, 256, 0, rt->stream>>>(pf->d_attn_out, pf->d_gate, M * RT_Q_DIM);
-    pf_cublas_gemm_bf16(rt->cublas, pf->d_attn_out, L.wo, pf->d_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1.0f, 0.0f);
+    if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_attn_out, L.wo, pf->d_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1.0f, 0.0f)) != 0) return rc;
     if (ls && ls->loaded) {
-        pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_attn_out, pf->d_wo_out, ls->attn_a[phys][4], ls->attn_b[phys][4], ls->attn_scale, RT_Q_DIM, RT_HIDDEN, ls->attn_rank);
+        if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_attn_out, pf->d_wo_out, ls->attn_a[phys][4], ls->attn_b[phys][4], ls->attn_scale, RT_Q_DIM, RT_HIDDEN, ls->attn_rank)) != 0) return rc;
     }
     const float inv_s5 = 1.0f / sqrtf(5.0f);
     int attn_add_a = 1;
@@ -4142,20 +4168,23 @@ static void pf_run_visit(
         batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
             pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
             num_blocks, 1, M, RT_HIDDEN);
-        pf_run_loop_control(rt, pf, M, phys, 3, active_slot, pf->d_mixed, pf->d_msgs + (size_t)3 * M * RT_HIDDEN, pf->d_mixed + (size_t)M * RT_HIDDEN);
+        rc = pf_run_loop_control(rt, pf, M, phys, 3, active_slot, pf->d_mixed, pf->d_msgs + (size_t)3 * M * RT_HIDDEN, pf->d_mixed + (size_t)M * RT_HIDDEN);
+        if (rc != 0) return rc;
         batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(pf->d_mixed + (size_t)M * RT_HIDDEN, L.mlp_norm, pf->d_norm_q, M, RT_HIDDEN);
     }
 
-    pf_run_moe_layer_pal4(
+    rc = pf_run_moe_layer_pal4(
         rt->cublas, pf, pf->d_norm_q,
         L.mlp_gate_w, L.mlp_gate_bias, L.is_mxfp8,
         L.w13_fp4, L.w13_scale, L.has_pal4 ? &L.w13_pal4 : nullptr, L.w13_amax, L.w13_outer_denom,
         L.w2_fp4, L.w2_scale, L.has_pal4 ? &L.w2_pal4 : nullptr, L.w2_amax, L.w2_outer_denom,
         pf->d_moe_out, M, rt->stream);
+    if (rc != 0) return rc;
 
     launch_pf_sconv4_residual_add_parallel(
         pf->d_moe_out, L.mlp_sconv, nullptr, st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3,
         pf->d_cur, 1, M, RT_HIDDEN, 1, inv_s5, rt->stream);
+    return 0;
 }
 
 } // namespace inkling
@@ -4181,6 +4210,7 @@ static int prefill_chunk_impl(
 
     if (!rt->pf_scratch) {
         rt->pf_scratch = prefill_scratch_create();
+        if (!rt->pf_scratch) return -3;
     }
     if (rt->l2_persist_win_bytes > 0) {
         cudaStreamAttrValue attr{};
@@ -4200,8 +4230,10 @@ static int prefill_chunk_impl(
 
     int num_blocks = 0;
     int visit = 0;
+    int rc = 0;
     for (int il = 0; il < 6; ++il) {
-        pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+        rc = pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+        if (rc != 0) return rc;
     }
 
     cudaMemcpyAsync(pf->d_prelude, pf->d_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
@@ -4227,12 +4259,14 @@ static int prefill_chunk_impl(
                     pf->d_bank, pf->d_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
                     bank_n, 4, M, RT_HIDDEN);
             }
-            pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+            rc = pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+            if (rc != 0) return rc;
         }
     }
 
     for (int il = 18; il < 24; ++il) {
-        pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+        rc = pf_run_visit(rt, pf, M, pos_base, visit++, il, 0, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+        if (rc != 0) return rc;
     }
 
     if (inject_dflash_ctx && rt->dflash) {
@@ -4264,7 +4298,7 @@ static int prefill_chunk_impl(
         for (int m0 = 0; m0 < M; m0 += InklingRuntimeHandle::MAX_BM) {
             int B = M - m0;
             if (B > InklingRuntimeHandle::MAX_BM) B = InklingRuntimeHandle::MAX_BM;
-            cublasGemmEx(
+            cublasStatus_t lp_st = cublasGemmEx(
                 rt->cublas,
                 CUBLAS_OP_T, CUBLAS_OP_N,
                 RT_VOCAB_UNPADDED, B, RT_HIDDEN,
@@ -4274,6 +4308,11 @@ static int prefill_chunk_impl(
                 &beta,
                 rt->d_b_logits, CUDA_R_32F, RT_VOCAB_UNPADDED,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (lp_st != CUBLAS_STATUS_SUCCESS) {
+                cudaStreamSynchronize(rt->stream);
+                fprintf(stderr, "[ERROR] logprob cublasGemmEx failed: status=%d (B=%d)\n", static_cast<int>(lp_st), B);
+                return -100 - static_cast<int>(lp_st);
+            }
             launch_log_softmax_softcap_targets(
                 rt->d_b_logits, pf->d_toks + m0, d_lp_tile, B, RT_VOCAB_UNPADDED, rt->stream);
             cudaMemcpyAsync(
