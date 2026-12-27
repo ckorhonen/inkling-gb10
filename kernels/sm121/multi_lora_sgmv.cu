@@ -1124,4 +1124,271 @@ void launch_multi_lora_hetero_sgmv(
         mid, b_ptrs, scales, ranks, token_slots, y, M, N, max_R);
 }
 
+// ---------------------------------------------------------------------------
+// Phase D2: High-Occupancy, Barrier-Free Parallel Fused Hetero Multi-LoRA SGMV
+//   - Keeps full blockIdx.y = m parallelism (64..512 CTAs saturating all 48 SMs!)
+//   - Cuts hetero SGMV CUDA graph nodes by 480/step (QKV+Gate: 8->2, FG: 4->2)
+//   - Strict isolation: token_slots[m] < 0 early-returns (base_leak == 0.0, Z3 #10)
+// ---------------------------------------------------------------------------
+__global__ __launch_bounds__(128, 4) void multi_lora_hetero_qkvg_shrink_par_kernel(
+    const __nv_bfloat16* __restrict__ x_q,
+    const __nv_bfloat16* __restrict__ x_k,
+    const __nv_bfloat16* __restrict__ x_v,
+    const void* const* __restrict__ a_q_tbl,
+    const void* const* __restrict__ a_k_tbl,
+    const void* const* __restrict__ a_v_tbl,
+    const void* const* __restrict__ a_g_tbl,
+    const int32_t* __restrict__ ranks,
+    const int32_t* __restrict__ token_slots,
+    float* __restrict__ mid_4x, // [4, B, max_R]
+    int B, int K, int max_R
+) {
+    int m = blockIdx.y;
+    if (m >= B) return;
+    int slot = token_slots[m];
+    if (slot < 0) return;
+
+    int proj = blockIdx.z; // 0=Q, 1=K, 2=V, 3=Gate
+    const __nv_bfloat16* x_proj = (proj == 1 && x_k) ? x_k : ((proj == 2 && x_v) ? x_v : x_q);
+    const void* const* a_tbl = (proj == 0) ? a_q_tbl : ((proj == 1) ? a_k_tbl : ((proj == 2) ? a_v_tbl : a_g_tbl));
+    const __nv_bfloat16* a_mat = static_cast<const __nv_bfloat16*>(a_tbl[slot]);
+    if (!a_mat) return;
+
+    int r_slot = ranks[slot];
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp_id;
+    if (r >= r_slot || r >= max_R) return;
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(x_proj + (size_t)m * K);
+    const uint4* a4 = reinterpret_cast<const uint4*>(a_mat + (size_t)r * K);
+
+    float acc = 0.0f;
+    int k_vecs = K / 8;
+    for (int kv = lane; kv < k_vecs; kv += 32) {
+        uint4 xp = __ldg(x4 + kv);
+        uint4 ap = __ldg(a4 + kv);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xp);
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ap);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 xf = __bfloat1622float2(x2[i]);
+            float2 af = __bfloat1622float2(a2[i]);
+            acc = fmaf(af.x, xf.x, fmaf(af.y, xf.y, acc));
+        }
+    }
+    acc = warp_sum_lora(acc);
+    if (lane == 0) mid_4x[((size_t)proj * B + m) * max_R + r] = acc;
+}
+
+__global__ __launch_bounds__(128, 4) void multi_lora_hetero_qkvg_expand_par_kernel(
+    const float* __restrict__ mid_4x,
+    const void* const* __restrict__ b_q_tbl,
+    const void* const* __restrict__ b_k_tbl,
+    const void* const* __restrict__ b_v_tbl,
+    const void* const* __restrict__ b_g_tbl,
+    __nv_bfloat16* __restrict__ y_q,
+    __nv_bfloat16* __restrict__ y_k,
+    __nv_bfloat16* __restrict__ y_v,
+    __nv_bfloat16* __restrict__ y_g,
+    const float* __restrict__ scales,
+    const int32_t* __restrict__ ranks,
+    const int32_t* __restrict__ token_slots,
+    int B, int max_R
+) {
+    int m = blockIdx.y;
+    if (m >= B) return;
+    int slot = token_slots[m];
+    if (slot < 0) return;
+
+    int blk = blockIdx.x;
+    int proj, local_n, n_dim;
+    const void* const* b_tbl;
+    __nv_bfloat16* y_mat;
+    if (blk < 24) {
+        proj = 0; local_n = blk * 128 + threadIdx.x; n_dim = LORA_Q_OUT; b_tbl = b_q_tbl; y_mat = y_q;
+    } else if (blk < 32) {
+        proj = 1; local_n = (blk - 24) * 128 + threadIdx.x; n_dim = LORA_KV_OUT; b_tbl = b_k_tbl; y_mat = y_k;
+    } else if (blk < 40) {
+        proj = 2; local_n = (blk - 32) * 128 + threadIdx.x; n_dim = LORA_KV_OUT; b_tbl = b_v_tbl; y_mat = y_v;
+    } else {
+        proj = 3; local_n = (blk - 40) * 128 + threadIdx.x; n_dim = LORA_Q_OUT; b_tbl = b_g_tbl; y_mat = y_g;
+    }
+
+    const __nv_bfloat16* b_mat = static_cast<const __nv_bfloat16*>(b_tbl[slot]);
+    if (!b_mat) return;
+    int r_slot = ranks[slot];
+    if (r_slot <= 0) return;
+    if (r_slot > max_R) r_slot = max_R;
+
+    extern __shared__ float s_mid[];
+    const float* mid_row = mid_4x + ((size_t)proj * B + m) * max_R;
+    for (int r = threadIdx.x; r < r_slot; r += blockDim.x) {
+        s_mid[r] = mid_row[r];
+    }
+    __syncthreads();
+
+    if (local_n >= n_dim) return;
+    const __nv_bfloat16* b_row = b_mat + (size_t)local_n * r_slot;
+    float acc = 0.0f;
+    const uint4* b4 = reinterpret_cast<const uint4*>(b_row);
+    int r_vecs = r_slot / 8;
+    for (int rv = 0; rv < r_vecs; ++rv) {
+        uint4 bp = __ldg(b4 + rv);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bp);
+        int base = rv * 8;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 bf = __bfloat1622float2(b2[i]);
+            acc = fmaf(bf.x, s_mid[base + 2 * i], fmaf(bf.y, s_mid[base + 2 * i + 1], acc));
+        }
+    }
+    for (int r = r_vecs * 8; r < r_slot; ++r) {
+        acc = fmaf(__bfloat162float(__ldg(b_row + r)), s_mid[r], acc);
+    }
+    size_t idx = (size_t)m * n_dim + local_n;
+    float prev = __bfloat162float(y_mat[idx]);
+    y_mat[idx] = __float2bfloat16(prev + acc * scales[slot]);
+}
+
+__global__ __launch_bounds__(128, 4) void multi_lora_hetero_fg_shrink_par_kernel(
+    const __nv_bfloat16* __restrict__ x_fg,
+    const void* const* __restrict__ af_tbl,
+    const void* const* __restrict__ ag_tbl,
+    const int32_t* __restrict__ ranks,
+    const int32_t* __restrict__ token_slots,
+    float* __restrict__ mid_2x, // [2, B, max_R]
+    int B, int K, int max_R
+) {
+    int m = blockIdx.y;
+    if (m >= B) return;
+    int slot = token_slots[m];
+    if (slot < 0) return;
+
+    int proj = blockIdx.z; // 0=forget, 1=gain
+    const void* const* a_tbl = proj ? ag_tbl : af_tbl;
+    const __nv_bfloat16* a_mat = static_cast<const __nv_bfloat16*>(a_tbl[slot]);
+    if (!a_mat) return;
+
+    int r_slot = ranks[slot];
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp_id;
+    if (r >= r_slot || r >= max_R) return;
+
+    const uint4* x4 = reinterpret_cast<const uint4*>(x_fg + (size_t)m * K);
+    const uint4* a4 = reinterpret_cast<const uint4*>(a_mat + (size_t)r * K);
+
+    float acc = 0.0f;
+    int k_vecs = K / 8;
+    for (int kv = lane; kv < k_vecs; kv += 32) {
+        uint4 xp = __ldg(x4 + kv);
+        uint4 ap = __ldg(a4 + kv);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xp);
+        const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&ap);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 xf = __bfloat1622float2(x2[i]);
+            float2 af = __bfloat1622float2(a2[i]);
+            acc = fmaf(af.x, xf.x, fmaf(af.y, xf.y, acc));
+        }
+    }
+    acc = warp_sum_lora(acc);
+    if (lane == 0) mid_2x[((size_t)proj * B + m) * max_R + r] = acc;
+}
+
+__global__ __launch_bounds__(128, 4) void multi_lora_hetero_fg_expand_par_kernel(
+    const float* __restrict__ mid_2x,
+    const void* const* __restrict__ bf_tbl,
+    const void* const* __restrict__ bg_tbl,
+    const float* __restrict__ scales,
+    const int32_t* __restrict__ ranks,
+    const int32_t* __restrict__ token_slots,
+    __nv_bfloat16* __restrict__ y_forget,
+    __nv_bfloat16* __restrict__ y_gain,
+    int B, int N, int max_R
+) {
+    int m = blockIdx.y;
+    if (m >= B) return;
+    int slot = token_slots[m];
+    if (slot < 0) return;
+
+    int proj = blockIdx.z; // 0=forget, 1=gain
+    const void* const* b_tbl = proj ? bg_tbl : bf_tbl;
+    const __nv_bfloat16* b_mat = static_cast<const __nv_bfloat16*>(b_tbl[slot]);
+    if (!b_mat) return;
+    int r_slot = ranks[slot];
+    if (r_slot <= 0) return;
+    if (r_slot > max_R) r_slot = max_R;
+
+    extern __shared__ float s_mid[];
+    const float* mid_row = mid_2x + ((size_t)proj * B + m) * max_R;
+    for (int r = threadIdx.x; r < r_slot; r += blockDim.x) {
+        s_mid[r] = mid_row[r];
+    }
+    __syncthreads();
+
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+
+    __nv_bfloat16* y_mat = proj ? y_gain : y_forget;
+    const __nv_bfloat16* b_row = b_mat + (size_t)n * r_slot;
+    float acc = 0.0f;
+    const uint4* b4 = reinterpret_cast<const uint4*>(b_row);
+    int r_vecs = r_slot / 8;
+    for (int rv = 0; rv < r_vecs; ++rv) {
+        uint4 bp = __ldg(b4 + rv);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bp);
+        int base = rv * 8;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 bf = __bfloat1622float2(b2[i]);
+            acc = fmaf(bf.x, s_mid[base + 2 * i], fmaf(bf.y, s_mid[base + 2 * i + 1], acc));
+        }
+    }
+    for (int r = r_vecs * 8; r < r_slot; ++r) {
+        acc = fmaf(__bfloat162float(__ldg(b_row + r)), s_mid[r], acc);
+    }
+    size_t idx = (size_t)m * N + n;
+    float prev = __bfloat162float(y_mat[idx]);
+    y_mat[idx] = __float2bfloat16(prev + acc * scales[slot]);
+}
+
+void launch_multi_lora_hetero_qkvg_fused(
+    const __nv_bfloat16* x_q, const __nv_bfloat16* x_k, const __nv_bfloat16* x_v,
+    __nv_bfloat16* y_q, __nv_bfloat16* y_k, __nv_bfloat16* y_v, __nv_bfloat16* y_g,
+    const void* const* a_q_tbl, const void* const* a_k_tbl,
+    const void* const* a_v_tbl, const void* const* a_g_tbl,
+    const void* const* b_q_tbl, const void* const* b_k_tbl,
+    const void* const* b_v_tbl, const void* const* b_g_tbl,
+    const float* scales, const int32_t* ranks, const int32_t* token_slots,
+    float* mid_4x, int B, int K, int max_R, cudaStream_t stream
+) {
+    if (B <= 0 || max_R <= 0) return;
+    dim3 g1((max_R + 3) / 4, B, 4);
+    multi_lora_hetero_qkvg_shrink_par_kernel<<<g1, 128, 0, stream>>>(
+        x_q, x_k, x_v, a_q_tbl, a_k_tbl, a_v_tbl, a_g_tbl, ranks, token_slots, mid_4x, B, K, max_R);
+    dim3 g2(LORA_QKVG_OUT / 128, B);
+    size_t smem = (size_t)max_R * sizeof(float);
+    multi_lora_hetero_qkvg_expand_par_kernel<<<g2, 128, smem, stream>>>(
+        mid_4x, b_q_tbl, b_k_tbl, b_v_tbl, b_g_tbl, y_q, y_k, y_v, y_g, scales, ranks, token_slots, B, max_R);
+}
+
+void launch_multi_lora_hetero_loop_ctrl_fg_fused(
+    const __nv_bfloat16* x_fg, __nv_bfloat16* y_forget, __nv_bfloat16* y_gain,
+    const void* const* af_tbl, const void* const* bf_tbl,
+    const void* const* ag_tbl, const void* const* bg_tbl,
+    const float* scales, const int32_t* ranks, const int32_t* token_slots,
+    float* mid_2x, int B, int mid_dim, int out_fg, int max_R, cudaStream_t stream
+) {
+    if (B <= 0 || max_R <= 0) return;
+    dim3 g1((max_R + 3) / 4, B, 2);
+    multi_lora_hetero_fg_shrink_par_kernel<<<g1, 128, 0, stream>>>(
+        x_fg, af_tbl, ag_tbl, ranks, token_slots, mid_2x, B, mid_dim, max_R);
+    dim3 g2((out_fg + 127) / 128, B, 2);
+    size_t smem = (size_t)max_R * sizeof(float);
+    multi_lora_hetero_fg_expand_par_kernel<<<g2, 128, smem, stream>>>(
+        mid_2x, bf_tbl, bg_tbl, scales, ranks, token_slots, y_forget, y_gain, B, out_fg, max_R);
+}
+
 } // namespace inkling

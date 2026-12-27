@@ -136,4 +136,29 @@ void pf_run_moe_from_top8_pal4(
     cudaStream_t stream
 );
 
+void launch_pf_attn_bf16(
+    const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
+    const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
+    const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+    const int32_t* block_table, int pos_base, int is_swa, int M,
+    __nv_bfloat16* out, cudaStream_t stream);
+
+void launch_pf_attn_kv12s(
+    const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
+    const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
+    const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
+    const int32_t* block_table, int pos_base, int M,
+    __nv_bfloat16* out, cudaStream_t stream);
+
+void launch_pf_sconv4_parallel(
+    const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
+    float* state, __nv_bfloat16* dst,
+    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream);
+
+void launch_pf_sconv4_residual_add_parallel(
+    const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
+    float* state, float* res_cur_f32, int add_a,
+    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream);
+
 } // namespace inkling
