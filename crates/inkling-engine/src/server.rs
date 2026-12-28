@@ -280,13 +280,13 @@ fn ms_spec_adaptive_enabled() -> bool {
 
 fn ms_spec_prefill_k() -> usize {
     static K_PF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *K_PF.get_or_init(|| {
-        std::env::var("INKLING_MS_SPEC_PREFILL_K")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0)
-            .min(7)
-    })
+    *K_PF.get_or_init(|| parse_ms_spec_prefill_k(std::env::var("INKLING_MS_SPEC_PREFILL_K").ok().as_deref()))
+}
+
+fn parse_ms_spec_prefill_k(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .min(7)
 }
 
 /// Estimated GB10 multi-seq speculative verify + commit wall time (ms) for total ragged rows `t_total`.
@@ -3477,12 +3477,20 @@ mod tests {
 
     #[test]
     fn clamps_prefill_chunk_caps_safely() {
-        use super::clamp_pf_chunk;
+        use super::{clamp_pf_chunk, parse_ms_spec_prefill_k};
         assert_eq!(clamp_pf_chunk(None, 4096), 4096);
         assert_eq!(clamp_pf_chunk(Some("1024"), 2048), 1024);
         assert_eq!(clamp_pf_chunk(Some("64"), 2048), 256);
         assert_eq!(clamp_pf_chunk(Some("8192"), 2048), 4096);
         assert_eq!(clamp_pf_chunk(Some("bad"), 1536), 1536);
+
+        // R225 empirical default: keep speculative drafting active during prefill overlap (K=2)
+        // so dflash_valid is not cleared across concurrent arrivals.
+        assert_eq!(parse_ms_spec_prefill_k(None), 2);
+        assert_eq!(parse_ms_spec_prefill_k(Some("0")), 0);
+        assert_eq!(parse_ms_spec_prefill_k(Some("5")), 5);
+        assert_eq!(parse_ms_spec_prefill_k(Some("99")), 7);
+        assert_eq!(parse_ms_spec_prefill_k(Some("bad")), 2);
     }
 
     #[test]
