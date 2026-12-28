@@ -24,16 +24,16 @@ pub const DEFAULT_DFLASH2_V5_DIR: &str =
 pub const MAX_VERIFY_M: usize = 8;
 
 /// Maximum verbatim suffix-match (SAM-256) verify width (1 anchor + 255 continuation tokens).
-/// R221: Configurable max logical prefill chunk (default 2048; subtiled SWA-1024 inside CUDA).
-/// Set `INKLING_PF_MAX_CHUNK=1024` to A/B against R220 on the exact same binary.
+/// R221/R224: Configurable max logical prefill chunk (default 4096; subtiled SWA-1024 inside CUDA).
+/// Set `INKLING_PF_MAX_CHUNK=2048` or `1024` to A/B against R221/R220 on the exact same binary.
 pub fn pf_max_chunk() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("INKLING_PF_MAX_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2048)
-            .clamp(256, 2048)
+            .unwrap_or(4096)
+            .clamp(256, 4096)
     })
 }
 
@@ -2245,7 +2245,16 @@ impl InklingEngineRuntime {
         .with_context(|| format!("invalid JSON in {}", cfg_path.display()))?;
         let dcfg = &cfg_json["dflash_config"];
         let softcap = dcfg["final_logit_softcapping"].as_f64().unwrap_or(30.0) as f32;
-        let mask_token_id = dcfg["mask_token_id"].as_i64().unwrap_or(200_056) as i32;
+        let mask_token_id_i64 = dcfg["mask_token_id"].as_i64().unwrap_or(200_056);
+        let mask_token_id = i32::try_from(mask_token_id_i64)
+            .ok()
+            .filter(|&id| (0..200_058).contains(&id))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid dflash2 mask_token_id={} (expected [0, 200058))",
+                    mask_token_id_i64
+                )
+            })?;
 
         let st_path = drafter_dir.join("model.safetensors");
         let st = SafeTensorsFile::open(&st_path)
@@ -3821,15 +3830,20 @@ impl InklingEngineRuntime {
             let mut toks: Vec<u32> = Vec::with_capacity(64);
             let mut sslots: Vec<i32> = Vec::with_capacity(b);
             let mut seg_starts: Vec<usize> = Vec::with_capacity(b);
-            let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
             let mut pos_bases: Vec<usize> = Vec::with_capacity(b);
             let mut aslots: Vec<i32> = Vec::with_capacity(b);
+            let mut seg_drafts: Vec<[u32; 8]> = Vec::with_capacity(b);
+            let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
+            let mut neural_misses: Vec<(usize, i32, u32, usize, usize)> = Vec::new();
+            let use_batch_draft = std::env::var("INKLING_MS_SPEC_BATCH_DRAFT")
+                .ok()
+                .as_deref()
+                != Some("0");
 
             for (i, item) in active.iter_mut().enumerate() {
-                let seg_start = toks.len();
                 let tokens_left = item.max_new_tokens.saturating_sub(item.out.len()).max(1);
                 let reserve_rest = b - 1 - i;
-                let max_t_here = 64usize.saturating_sub(toks.len() + reserve_rest).max(1);
+                let max_t_here = 64usize.saturating_sub(i + reserve_rest).max(1);
                 let mut max_l = (1 + item.draft_k).min(tokens_left).min(max_t_here).min(8);
                 max_l = max_l.min(max_kv_toks.saturating_sub(item.pos)).max(1);
                 for boundary in [1024usize, 16384usize] {
@@ -3837,42 +3851,70 @@ impl InklingEngineRuntime {
                         max_l = (boundary - item.pos).max(1);
                     }
                 }
+                let mut d8 = [item.next_tok; 8];
                 let mut seg_len = 1usize;
                 if max_l > 1 {
                     if force_mismatch_every.map_or(false, |ev| ev > 0 && step_num % ev == 0) {
-                        toks.push(item.next_tok);
                         for j in 1..max_l {
                             // Alternate distinct sentinel token IDs unlikely to match any prediction
                             // to stress rollback & accepted-only commit!
-                            toks.push(if j % 2 == 1 { 199_991 } else { 199_993 });
+                            d8[j] = if j % 2 == 1 { 199_991 } else { 199_993 };
                         }
                         seg_len = max_l;
                     } else {
                         item.sam.sync_before_query_with_digits(&item.history, &self.digit_codec);
                         if let Some((sam_draft, slen)) = item.sam.match_draft_16(&item.history, item.next_tok, max_l) {
                             let eff = slen.min(max_l).max(1);
-                            toks.extend_from_slice(&sam_draft[..eff]);
+                            d8[..eff].copy_from_slice(&sam_draft[..eff]);
                             seg_len = eff;
                         } else if item.dflash_valid && item.pos + max_l <= ms_global_cap {
-                            let (draft8, _margin) = self.gpu.draft_block8_conf_seq(item.seq_slot, true, item.next_tok, item.pos)?;
-                            anyhow::ensure!(
-                                draft8[0] == item.next_tok,
-                                "drafter anchor mismatch (got {}, expected {})",
-                                draft8[0],
-                                item.next_tok
-                            );
-                            toks.extend_from_slice(&draft8[..max_l]);
-                            seg_len = max_l;
-                        } else {
-                            toks.push(item.next_tok);
+                            neural_misses.push((i, item.seq_slot, item.next_tok, item.pos, max_l));
                         }
                     }
-                } else {
-                    toks.push(item.next_tok);
                 }
+                seg_drafts.push(d8);
+                seg_lens.push(seg_len);
+            }
+
+            // R225/Astra P1#2: Chunk neural misses in batches of <= 8 so >8 concurrent misses never abort.
+            for chunk in neural_misses.chunks(8) {
+                if use_batch_draft && chunk.len() >= 2 {
+                    let b_slots: Vec<i32> = chunk.iter().map(|x| x.1).collect();
+                    let b_toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
+                    let b_pos: Vec<usize> = chunk.iter().map(|x| x.3).collect();
+                    let (drafts, _probs, _margins, _means) = self.gpu.draft_block8_batch_seq(&b_slots, &b_toks, &b_pos)?;
+                    for (k, &(idx, _slot, anchor, _pos, max_l)) in chunk.iter().enumerate() {
+                        anyhow::ensure!(
+                            drafts[k][0] == anchor,
+                            "batched drafter anchor mismatch (got {}, expected {})",
+                            drafts[k][0],
+                            anchor
+                        );
+                        seg_drafts[idx][..max_l].copy_from_slice(&drafts[k][..max_l]);
+                        seg_lens[idx] = max_l;
+                    }
+                } else {
+                    for &(idx, slot, anchor, pos, max_l) in chunk {
+                        let (draft8, _margin) = self.gpu.draft_block8_conf_seq(slot, true, anchor, pos)?;
+                        anyhow::ensure!(
+                            draft8[0] == anchor,
+                            "drafter anchor mismatch (got {}, expected {})",
+                            draft8[0],
+                            anchor
+                        );
+                        seg_drafts[idx][..max_l].copy_from_slice(&draft8[..max_l]);
+                        seg_lens[idx] = max_l;
+                    }
+                }
+            }
+
+            for (i, item) in active.iter().enumerate() {
+                let seg_start = toks.len();
+                let seg_len = seg_lens[i].min(64usize.saturating_sub(toks.len() + (b - 1 - i))).max(1);
+                toks.extend_from_slice(&seg_drafts[i][..seg_len]);
                 sslots.push(item.seq_slot);
                 seg_starts.push(seg_start);
-                seg_lens.push(seg_len);
+                seg_lens[i] = seg_len;
                 pos_bases.push(item.pos);
                 aslots.push(item.adapter_slot);
             }

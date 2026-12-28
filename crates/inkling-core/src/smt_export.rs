@@ -72,17 +72,17 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "12_moe_tile_partition_bijection",
-            description: "Symbolic QF_LIA proof for R220/R221 GPU LPT flat-worklist BN=128 MoE prefill (BM=64, M<=2048): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 384 = PF_MOE_WORKLIST_CAP across M in [1, 2048].",
+            description: "Symbolic QF_LIA proof for R220/R221/R224 GPU LPT flat-worklist BN=128 MoE prefill (BM=64, M<=4096): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 640 = PF_MOE_WORKLIST_CAP across M in [1, 4096].",
             smt2: SMT_MOE_TILE_PARTITION_BIJECTION,
         },
         SmtTheorem {
             name: "13_moe_ordered_reduction",
-            description: "Symbolic QF_LIA proof for R220/R221 deterministic slot indexing in y_slots: for M in [1, 2048], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
+            description: "Symbolic QF_LIA proof for R220/R221/R224 deterministic slot indexing in y_slots: for M in [1, 4096], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
             smt2: SMT_MOE_ORDERED_REDUCTION,
         },
         SmtTheorem {
             name: "14_prefill_swa_subtile_safety",
-            description: "Symbolic QF_LIA proof for R221 subtiled M<=2048 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtile sub=1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + 1024, and (5) subtiles {0, 1024} partition [0, M) exhaustively and disjointly.",
+            description: "Symbolic QF_LIA proof for R221/R224 subtiled M<=4096 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles sub >= 1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) subtiles {0, 1024, 2048, 3072} partition [0, M) exhaustively and disjointly.",
             smt2: SMT_PREFILL_SWA_SUBTILE_SAFETY,
         },
         SmtTheorem {
@@ -104,6 +104,11 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
             name: "18_ragged_spec_sconv4_soundness",
             description: "Symbolic QF_LIA proof for R222 causal SConv4 3-tap shift recurrence soundness: unrolling (h0, h1, h2) <- (h1, h2, x_l) over symbolic initial state (s0, s1, s2) and inputs (x0..x4), committed post-step (acc - 1) matches sequential M=1 state identically for every acc in [1..5], and acc=0 leaves the initial state (s0, s1, s2) completely untouched.",
             smt2: SMT_RAGGED_SPEC_SCONV4_SOUNDNESS,
+        },
+        SmtTheorem {
+            name: "19_batched_dflash2_slot_isolation",
+            description: "Symbolic QF_NIA proof for R225 batched DFlash2 proposals and batched context scatter across max_seqs in [2, 16], B in [1, min(8, max_seqs)], and general ctx_cap >= max_seqs: (1) explicit global-write guard g_write_ok rejects out-of-capacity raw positions pos_base + j >= ms_global_cap and bounds physical offsets inside [0, ctx_cap), (2) distinct eligible sequence slots map to disjoint global and SWA-4096 physical slices (including SWA positions >= ms_global_cap), (3) same-slot scatter writes at distinct j1 != j2 are strictly injective, (4) gather source indices soff + j stay within [0, src_stride), and (5) causal dyn_conv guard (gm mod 8 > 0) never reads across sequence boundaries.",
+            smt2: SMT_BATCHED_DFLASH2_SLOT_ISOLATION,
         },
     ]
 }
@@ -1043,7 +1048,7 @@ const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE 
 (declare-const me_any Int)
 
 (assert (>= M 1))
-(assert (<= M 2048))
+(assert (<= M 4096))
 (assert (>= off 0))
 (assert (>= me 0))
 (assert (<= (+ off me) (* 8 M)))
@@ -1107,8 +1112,8 @@ const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE 
     ; (5) Floor-division superadditivity lemma: div(a, 64) + div(b, 64) <= div(a + b, 64)
     ;     (by induction over 128 experts with sum me_e = 8*M, sum nt_e <= max_tiles)
     (> (+ (div a 64) (div b 64)) (div (+ a b) 64))
-    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (384 for M <= 2048)
-    (> max_tiles 384)
+    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (640 for M <= 4096)
+    (> max_tiles 640)
 ))
 
 (check-sat)
@@ -1126,7 +1131,7 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (declare-const s Int)
 
 (assert (>= M 1))
-(assert (<= M 2048))
+(assert (<= M 4096))
 (assert (and (>= m1 0) (< m1 M) (>= k1 0) (< k1 8)))
 (assert (and (>= m2 0) (< m2 M) (>= k2 0) (< k2 8)))
 (assert (and (>= s 0) (< s (* 8 M))))
@@ -1157,7 +1162,7 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (check-sat)
 "#;
 
-const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221 Subtiled M<=2048 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
+const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224 Subtiled M<=4096 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
 ; Non-vacuous QF_LIA refutation proof (expected result: unsat).
 (set-logic QF_LIA)
 
@@ -1174,9 +1179,9 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221 Subtiled M<=2
 (declare-const tok Int)
 
 (assert (>= M 1))
-(assert (<= M 2048))
+(assert (<= M 4096))
 (assert (>= pos_base 0))
-(assert (or (= sub 0) (= sub 1024)))
+(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072)))
 (assert (< sub M))
 
 (define-fun sub_m_of ((s Int)) Int
@@ -1195,11 +1200,11 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221 Subtiled M<=2
 (assert (and (>= k (live_lo q)) (<= k q)))
 (assert (and (>= tok 0) (< tok M)))
 
-; Subtile membership derived directly from sub_m_of(0) and sub_m_of(1024)
-(define-fun in_sub0 ((m Int)) Bool
-  (and (>= m 0) (< m (sub_m_of 0))))
-(define-fun in_sub1 ((m Int)) Bool
-  (and (> M 1024) (>= m 1024) (< m (+ 1024 (sub_m_of 1024)))))
+; Subtile membership derived directly from sub_m_of over {0, 1024, 2048, 3072}
+(define-fun in_sub0 ((m Int)) Bool (and (>= m 0) (< m (sub_m_of 0))))
+(define-fun in_sub1 ((m Int)) Bool (and (> M 1024) (>= m 1024) (< m (+ 1024 (sub_m_of 1024)))))
+(define-fun in_sub2 ((m Int)) Bool (and (> M 2048) (>= m 2048) (< m (+ 2048 (sub_m_of 2048)))))
+(define-fun in_sub3 ((m Int)) Bool (and (> M 3072) (>= m 3072) (< m (+ 3072 (sub_m_of 3072)))))
 
 ; NEGATION: try to violate any SWA-2048 ring non-aliasing or subtile partition invariant
 (assert (or
@@ -1209,13 +1214,15 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221 Subtiled M<=2
     (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
     ; (3) A later write w > q in the same subtile overwrites a key k live for query q
     (and (> w q) (= (mod w 2048) (mod k 2048)))
-    ; (4) In subtile 1 (sub=1024), if a write w aliases any p_old in [0, pos_base], p_old is strictly dead (q - p_old >= 1024)
-    (and (= sub 1024) (>= p_old 0) (<= p_old pos_base)
+    ; (4) In later subtiles (sub >= 1024), any earlier p_old <= sub_pos - 1024 aliased by w is strictly dead (q - p_old >= 1024)
+    (and (>= sub 1024) (>= p_old 0) (<= p_old (- sub_pos 1024))
          (= (mod w 2048) (mod p_old 2048))
          (< (- q p_old) 1024))
-    ; (5) Subtiles {0, 1024} fail to cover [0, M) exhaustively or overlap
-    (not (or (in_sub0 tok) (in_sub1 tok)))
-    (and (in_sub0 tok) (in_sub1 tok))
+    ; (5) Subtiles {0, 1024, 2048, 3072} fail to cover [0, M) exhaustively or overlap
+    (not (or (in_sub0 tok) (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)))
+    (and (in_sub0 tok) (or (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)))
+    (and (in_sub1 tok) (or (in_sub2 tok) (in_sub3 tok)))
+    (and (in_sub2 tok) (in_sub3 tok))
 ))
 
 (check-sat)
@@ -1466,6 +1473,96 @@ const SMT_RAGGED_SPEC_SCONV4_SOUNDNESS: &str = r#"; Theorem 18: R222 Ragged Spec
 (check-sat)
 "#;
 
+const SMT_BATCHED_DFLASH2_SLOT_ISOLATION: &str = r#"; Theorem 19: R225 Batched DFlash2 Proposal & Context-Scatter Slot Isolation
+; Strengthened non-vacuous QF_NIA refutation proof (expected result: unsat).
+(set-logic QF_NIA)
+
+(declare-const ctx_cap Int)
+(declare-const max_seqs Int)
+(declare-const B Int)
+(declare-const src_stride Int)
+(declare-const s1 Int)
+(declare-const s2 Int)
+(declare-const pb1 Int)
+(declare-const pb2 Int)
+(declare-const soff1 Int)
+(declare-const soff2 Int)
+(declare-const c1 Int)
+(declare-const c2 Int)
+(declare-const j1 Int)
+(declare-const j2 Int)
+(declare-const j1b Int)
+(declare-const b_idx Int)
+(declare-const m_idx Int)
+
+; General valid runtime configurations: max_seqs in [2, 16], B in [1, min(8, max_seqs)]
+(assert (and (>= max_seqs 2) (<= max_seqs 16)))
+(assert (and (>= B 1) (<= B max_seqs) (<= B 8)))
+(assert (>= ctx_cap max_seqs))
+(assert (>= src_stride 1))
+
+(define-fun ms_gcap () Int (div ctx_cap max_seqs))
+(define-fun swa_cap () Int 4096)
+
+; Distinct valid sequence slots
+(assert (and (>= s1 0) (< s1 max_seqs)))
+(assert (and (>= s2 0) (< s2 max_seqs)))
+(assert (not (= s1 s2)))
+
+; Accepted counts, gather offsets, and raw base positions (NO upper bound assumed on pb + j!)
+(assert (and (>= c1 1) (<= c1 8)))
+(assert (and (>= c2 1) (<= c2 8)))
+(assert (and (>= j1 0) (< j1 c1)))
+(assert (and (>= j1b 0) (< j1b c1)))
+(assert (and (>= j2 0) (< j2 c2)))
+(assert (>= pb1 0))
+(assert (>= pb2 0))
+(assert (and (>= soff1 0) (<= (+ soff1 c1) src_stride)))
+(assert (and (>= soff2 0) (<= (+ soff2 c2) src_stride)))
+
+(define-fun p1 () Int (+ pb1 j1))
+(define-fun p1b () Int (+ pb1 j1b))
+(define-fun p2 () Int (+ pb2 j2))
+
+; Valid batched token row gm = b_idx * 8 + m_idx
+(assert (and (>= b_idx 0) (< b_idx B)))
+(assert (and (>= m_idx 0) (< m_idx 8)))
+(define-fun gm () Int (+ (* b_idx 8) m_idx))
+
+; Explicit CUDA write-eligibility guards matching d5_write_ctx_kv_scatter_kernel
+(define-fun g_write_ok ((sl Int) (pos Int)) Bool
+  (and (>= sl 0) (< sl max_seqs) (>= pos 0) (< pos ms_gcap)))
+(define-fun swa_write_ok ((sl Int) (pos Int)) Bool
+  (and (>= sl 0) (< sl max_seqs) (>= pos 0)))
+
+; Physical linear KV slot offsets (in units of D5_KV_DIM); NO masking mod on global offset!
+(define-fun g_addr ((sl Int) (pos Int)) Int (+ (* sl ms_gcap) pos))
+(define-fun swa_addr ((sl Int) (pos Int)) Int (+ (* sl swa_cap) (mod pos swa_cap)))
+
+; NEGATION: try to violate global guard, KV isolation/bounds, injectivity, gather bounds, or conv guard
+(assert (or
+    ; (1) Eligible global write targets out-of-capacity pos or escapes [0, ctx_cap)
+    (and (g_write_ok s1 p1) (or (>= p1 ms_gcap) (< (g_addr s1 p1) 0) (>= (g_addr s1 p1) ctx_cap)))
+    (and (g_write_ok s2 p2) (or (>= p2 ms_gcap) (< (g_addr s2 p2) 0) (>= (g_addr s2 p2) ctx_cap)))
+    ; (2) Distinct eligible sequences alias in global KV scatter/read
+    (and (g_write_ok s1 p1) (g_write_ok s2 p2) (= (g_addr s1 p1) (g_addr s2 p2)))
+    ; (3) Same-slot global scatter writes at distinct j1 != j1b alias (non-injective)
+    (and (not (= j1 j1b)) (g_write_ok s1 p1) (g_write_ok s1 p1b) (= (g_addr s1 p1) (g_addr s1 p1b)))
+    ; (4) Distinct eligible sequences alias in SWA-4096 KV or escape [0, max_seqs * 4096)
+    (and (swa_write_ok s1 p1) (swa_write_ok s2 p2) (= (swa_addr s1 p1) (swa_addr s2 p2)))
+    (and (swa_write_ok s1 p1) (or (< (swa_addr s1 p1) 0) (>= (swa_addr s1 p1) (* max_seqs swa_cap))))
+    ; (5) Gather source index escapes [0, src_stride)
+    (or (< (+ soff1 j1) 0) (>= (+ soff1 j1) src_stride))
+    (or (< (+ soff2 j2) 0) (>= (+ soff2 j2) src_stride))
+    ; (6) Causal dyn_conv guard (gm mod 8 > 0) reads from a different sequence
+    (and (> (mod gm 8) 0) (not (= (div (- gm 1) 8) b_idx)))
+    ; (7) At block start (m_idx = 0), guard mistakenly allows reading previous sequence
+    (and (= m_idx 0) (> (mod gm 8) 0))
+))
+
+(check-sat)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,7 +1570,7 @@ mod tests {
 
     #[test]
     fn z3_proves_fast_theorems_01_to_07_unsat() {
-        // Verify Z3 binary is available and proves fast theorems 01..07, 09, and 10 UNSAT in <2s.
+        // Verify Z3 binary is available and proves fast theorems 01..07, 09..19 UNSAT.
         // Theorem 08 (B<=16 DDTree QF_UFBV, ~150s) runs in `z3_proves_theorem_08_ddtree_unsat`
         // and in `verification/prove_all.sh`.
         let z3_check = Command::new("z3").arg("--version").output();
@@ -1484,7 +1581,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
-        assert_eq!(paths.len(), 18, "expected exactly 18 Z3 SMT theorems");
+        assert_eq!(paths.len(), 19, "expected exactly 19 Z3 SMT theorems");
         for (idx, path) in paths.iter().enumerate() {
             if idx == 7 {
                 continue;

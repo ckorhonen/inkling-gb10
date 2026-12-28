@@ -10,11 +10,11 @@ namespace inkling {
 
 struct ScalePal4Gpu;
 
-// Z3 Theorem #14 (R221 subtiled SWA-2048 ring, logical window 1024):
-// Logical projections & MoE run at M <= PF_MAX=2048 (halving MoE weight DRAM bytes/token!),
+// Z3 Theorem #14 (R221/R224 subtiled SWA-2048 ring, logical window 1024):
+// Logical projections & MoE run at M <= PF_MAX=4096 (amortizing MoE weight DRAM bytes/token!),
 // while SWA-1024 KV writes & attention strictly execute in <= PF_SWA_SUBTILE=1024 physical subtiles
 // so [sub_pos - 1023 .. sub_pos + sub_m - 1] (span <= 2046 < 2048) stays injective mod 2048.
-constexpr int PF_MAX = 2048;
+constexpr int PF_MAX = 4096;
 constexpr int PF_SWA_SUBTILE = 1024;
 constexpr int PF_HIDDEN = 2304;
 constexpr int PF_INTER = 1152;
@@ -27,7 +27,7 @@ constexpr int PF_REL_DIM = 384;
 constexpr int PF_NUM_EXPERTS = 128;
 constexpr int PF_TOP_K = 8;
 constexpr int PF_SWA_MASK = 2047;
-constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 384 (BM=64, M<=2048)
+constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 640 (BM=64, M<=4096)
 constexpr float PF_ROUTE_SCALE = 8.0f;
 constexpr float PF_GATE_CAP = 4.0f;
 constexpr float PF_UP_CAP = 25.0f;
@@ -62,6 +62,7 @@ struct PrefillScratch {
     __nv_bfloat16* d_ctrl_mid;// [PF_MAX, 64]
     __nv_bfloat16* d_ctrl_f;  // [PF_MAX, 2304]
     __nv_bfloat16* d_ctrl_g;  // [PF_MAX, 2304]
+    __nv_bfloat16* d_ctrl_fg; // [PF_MAX, 4608] (R224 fused forget+gain GEMM output)
     __nv_bfloat16* d_lora_mid;// [PF_MAX, 64]
     // 100% GPU-side CSR MoE routing & fused SMEM-dequant Tensor Core workspaces
     // (zero cudaStreamSynchronize, zero host staging, zero 15.9 MB BF16 weight staging!)
@@ -147,7 +148,8 @@ void launch_pf_attn_bf16(
     const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
     const int32_t* block_table, int pos_base, int is_swa, int M,
-    __nv_bfloat16* out, cudaStream_t stream);
+    __nv_bfloat16* out, cudaStream_t stream,
+    const __nv_bfloat16* gate = nullptr);
 
 void launch_pf_attn_kv12s(
     const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
@@ -155,7 +157,8 @@ void launch_pf_attn_kv12s(
     const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
     const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
     const int32_t* block_table, int pos_base, int M,
-    __nv_bfloat16* out, cudaStream_t stream);
+    __nv_bfloat16* out, cudaStream_t stream,
+    const __nv_bfloat16* gate = nullptr);
 
 void launch_pf_write_kv_swa_subtile(
     const __nv_bfloat16* k_cur,

@@ -283,6 +283,17 @@ extern "C" {
         out_draft8_host: *mut i32,
         out_mean_margin_host: *mut f32,
     ) -> i32;
+    fn inkling_runtime_draft_block8_batch_seq(
+        handle: *mut c_void,
+        b: i32,
+        seq_slots_host: *const i32,
+        anchor_toks_host: *const i32,
+        anchor_pos_host: *const i32,
+        out_drafts8_host: *mut i32,
+        out_pos_probs_host: *mut f32,
+        out_pos_margins_host: *mut f32,
+        out_mean_margins_host: *mut f32,
+    ) -> i32;
     fn inkling_runtime_forward_multi_seq_spec(
         handle: *mut c_void,
         tokens_host: *const i32,
@@ -560,7 +571,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=2048).contains(&count));
+            assert!((1..=4096).contains(&count));
             let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
             let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -594,7 +605,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            if !(1..=2048).contains(&count) {
+            if !(1..=4096).contains(&count) {
                 return Err(CudaError::InvalidArgument);
             }
             const VOCAB: u32 = 200_058;
@@ -674,6 +685,82 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             let _ = (seq_slot, ms_mode, anchor_tok, anchor_pos);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    /// R225: Batched multi-sequence DFlash2 proposals (shared weight reads + single D2H/sync).
+    #[allow(clippy::type_complexity)]
+    pub fn draft_block8_batch_seq(
+        &mut self,
+        seq_slots: &[i32],
+        anchor_toks: &[u32],
+        anchor_pos: &[usize],
+    ) -> Result<(Vec<[u32; 8]>, Vec<[f32; 7]>, Vec<[f32; 7]>, Vec<f32>), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            const VOCAB: u32 = 200_058;
+            let b = seq_slots.len();
+            if b == 0 || b > 8 || anchor_toks.len() != b || anchor_pos.len() != b {
+                return Err(CudaError::InvalidArgument);
+            }
+            let mut toks_i32 = Vec::with_capacity(b);
+            let mut pos_i32 = Vec::with_capacity(b);
+            for i in 0..b {
+                if seq_slots[i] < 0 || anchor_toks[i] >= VOCAB {
+                    return Err(CudaError::InvalidArgument);
+                }
+                for j in (i + 1)..b {
+                    if seq_slots[i] == seq_slots[j] {
+                        return Err(CudaError::InvalidArgument);
+                    }
+                }
+                toks_i32.push(i32::try_from(anchor_toks[i]).map_err(|_| CudaError::InvalidArgument)?);
+                pos_i32.push(i32::try_from(anchor_pos[i]).map_err(|_| CudaError::InvalidArgument)?);
+            }
+            let mut out_drafts = vec![0i32; b * 8];
+            let mut out_probs = vec![0.0f32; b * 7];
+            let mut out_margins = vec![0.0f32; b * 7];
+            let mut out_means = vec![0.0f32; b];
+            let rc = unsafe {
+                inkling_runtime_draft_block8_batch_seq(
+                    self.handle,
+                    b as i32,
+                    seq_slots.as_ptr(),
+                    toks_i32.as_ptr(),
+                    pos_i32.as_ptr(),
+                    out_drafts.as_mut_ptr(),
+                    out_probs.as_mut_ptr(),
+                    out_margins.as_mut_ptr(),
+                    out_means.as_mut_ptr(),
+                )
+            };
+            map_cuda_rc(rc)?;
+            let mut drafts = Vec::with_capacity(b);
+            let mut probs = Vec::with_capacity(b);
+            let mut margins = Vec::with_capacity(b);
+            for i in 0..b {
+                let mut d8 = [0u32; 8];
+                for j in 0..8 {
+                    let v = out_drafts[i * 8 + j];
+                    if v < 0 || (v as u32) >= VOCAB {
+                        return Err(CudaError::InvalidArgument);
+                    }
+                    d8[j] = v as u32;
+                }
+                let mut p7 = [0.0f32; 7];
+                let mut m7 = [0.0f32; 7];
+                p7.copy_from_slice(&out_probs[i * 7..(i + 1) * 7]);
+                m7.copy_from_slice(&out_margins[i * 7..(i + 1) * 7]);
+                drafts.push(d8);
+                probs.push(p7);
+                margins.push(m7);
+            }
+            Ok((drafts, probs, margins, out_means))
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slots, anchor_toks, anchor_pos);
             Err(CudaError::NotAvailable)
         }
     }
@@ -1166,7 +1253,7 @@ impl GpuRuntime {
         }
     }
 
-    /// R13-B/R15/R221: Fast cuBLAS Tensor Core chunked prefill for `1..=2048` tokens (subtiled SWA-1024; keeps decode CUDA graphs untouched).
+    /// R13-B/R15/R221/R224: Fast cuBLAS Tensor Core chunked prefill for `1..=4096` tokens (subtiled SWA-1024; keeps decode CUDA graphs untouched).
     pub fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -1177,7 +1264,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=2048).contains(&count));
+            assert!((1..=4096).contains(&count));
             let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
             let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -1213,7 +1300,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            assert!((1..=2048).contains(&count));
+            assert!((1..=4096).contains(&count));
             assert_eq!(next_tokens.len(), count);
             assert_eq!(out_logprobs.len(), count);
             let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;

@@ -301,6 +301,17 @@ int inkling_runtime_draft_block8_conf_seq(
     int32_t* out_draft8_host,
     float* out_mean_margin_host
 );
+int inkling_runtime_draft_block8_batch_seq(
+    void* handle,
+    int B,
+    const int32_t* seq_slots_host,
+    const int32_t* anchor_toks_host,
+    const int32_t* anchor_pos_host,
+    int32_t* out_drafts8_host,
+    float* out_pos_probs_host,
+    float* out_pos_margins_host,
+    float* out_mean_margins_host
+);
 int inkling_runtime_forward_multi_seq_spec(
     void* handle,
     const int32_t* tokens_host,

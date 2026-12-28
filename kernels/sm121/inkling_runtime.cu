@@ -84,14 +84,16 @@ void launch_pf_attn_bf16(
     const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
     const int32_t* block_table, int pos_base, int is_swa, int M,
-    __nv_bfloat16* out, cudaStream_t stream);
+    __nv_bfloat16* out, cudaStream_t stream,
+    const __nv_bfloat16* gate);
 void launch_pf_attn_kv12s(
     const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
     const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
     const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
     const int32_t* block_table, int pos_base, int M,
-    __nv_bfloat16* out, cudaStream_t stream);
+    __nv_bfloat16* out, cudaStream_t stream,
+    const __nv_bfloat16* gate);
 void launch_pf_sconv4_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, __nv_bfloat16* dst,
@@ -107,10 +109,13 @@ DFlashDrafterGpu* dflash_create_and_init(const InklingDFlashUpload* up, const __
 DFlashDrafterGpu* dflash2_v5_create_and_init(const InklingDFlash2V5Upload* up, const __nv_bfloat16* target_unembed, int ctx_cap, int max_seqs, cudaStream_t stream);
 int dflash_ms_global_cap(const DFlashDrafterGpu* df);
 int dflash_inject_context_seq_strided(DFlashDrafterGpu* df, int seq_slot, int ms_mode, const float* t_feats, int count, int src_stride, int src_off, int pos_base, cudaStream_t stream);
+int dflash_inject_context_batch_strided(DFlashDrafterGpu* df, int B, const int32_t* seq_slots_host, const int32_t* src_offs_host, const int32_t* pos_bases_host, const int32_t* counts_host, int src_stride, const float* t_feats, cudaStream_t stream);
+void dflash_free_batch_scratch(DFlashDrafterGpu* df);
 void dflash_inject_context(DFlashDrafterGpu* df, const float* t_feats, int count, int pos_base, cudaStream_t stream);
 void dflash_draft_block8(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, cudaStream_t stream);
 void dflash_draft_block8_conf(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
 int dflash_draft_block8_conf_seq(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int seq_slot, int ms_mode, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
+int dflash_draft_block8_batch_seq(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int B, const int32_t* seq_slots_host, const int32_t* anchor_toks_host, const int32_t* anchor_pos_host, int32_t* out_drafts8_host, float* out_pos_probs_host, float* out_pos_margins_host, float* out_mean_margins_host, cudaStream_t stream);
 int dflash_last_draft_confidences(const DFlashDrafterGpu* df, float* out_probs, int max_n);
 int dflash_last_draft_margins(const DFlashDrafterGpu* df, float* out_margins, int max_n);
 
@@ -886,6 +891,49 @@ __global__ void apply_loop_control_f32_kernel(
     }
 }
 
+// R224: Fused loop-control apply reading row-interleaved [f (RT_HIDDEN), g (RT_HIDDEN)] from pf->d_ctrl_fg.
+__global__ void apply_loop_control_fg_f32_kernel(
+    const float* cur,
+    const float* __restrict__ msg,
+    const __nv_bfloat16* __restrict__ fg_bf16,
+    float* out,
+    int M
+) {
+    int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y;
+    int base = col4 * 4;
+    if (m >= M || base >= RT_HIDDEN) return;
+    size_t tok_off = (size_t)m * RT_HIDDEN;
+    size_t fg_off = (size_t)m * (2 * RT_HIDDEN);
+    if (base + 3 < RT_HIDDEN) {
+        float4 c = *reinterpret_cast<const float4*>(cur + tok_off + base);
+        float4 mv = *reinterpret_cast<const float4*>(msg + tok_off + base);
+        uint2 fp = __ldg(reinterpret_cast<const uint2*>(fg_bf16 + fg_off + base));
+        uint2 gp = __ldg(reinterpret_cast<const uint2*>(fg_bf16 + fg_off + RT_HIDDEN + base));
+        const __nv_bfloat162* f2 = reinterpret_cast<const __nv_bfloat162*>(&fp);
+        const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gp);
+        float2 fa = __bfloat1622float2(f2[0]), fb = __bfloat1622float2(f2[1]);
+        float2 ga = __bfloat1622float2(g2[0]), gb = __bfloat1622float2(g2[1]);
+        float4 o;
+        float f0 = tanhf(fa.x), g0 = tanhf(ga.x);
+        float f1 = tanhf(fa.y), g1 = tanhf(ga.y);
+        float f2v = tanhf(fb.x), g2v = tanhf(gb.x);
+        float f3 = tanhf(fb.y), g3 = tanhf(gb.y);
+        o.x = (c.x - f0 * c.x) + g0 * mv.x;
+        o.y = (c.y - f1 * c.y) + g1 * mv.y;
+        o.z = (c.z - f2v * c.z) + g2v * mv.z;
+        o.w = (c.w - f3 * c.w) + g3 * mv.w;
+        *reinterpret_cast<float4*>(out + tok_off + base) = o;
+    } else {
+        for (int c_i = base; c_i < RT_HIDDEN; ++c_i) {
+            float f = tanhf(__bfloat162float(fg_bf16[fg_off + c_i]));
+            float g = tanhf(__bfloat162float(fg_bf16[fg_off + RT_HIDDEN + c_i]));
+            float c = cur[tok_off + c_i];
+            out[tok_off + c_i] = (c - f * c) + g * msg[tok_off + c_i];
+        }
+    }
+}
+
 // Hill-Climb R6: Vectorized Multi-SM MoE Router (32 blocks x 4 warps = 128 warps, uint4 loads!)
 __global__ void moe_router_logits_fast_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -1203,10 +1251,11 @@ struct LayerWeightsGpu {
     __nv_bfloat16* v_sconv_proj; // global only [32, 2304]
     __nv_bfloat16* attn_sconv;
     __nv_bfloat16* mlp_sconv;
-    // Loop controllers (core layers 6..18 only: 4 controllers x {down, forget, gain})
+    // Loop controllers (core layers 6..18 only: 4 controllers x {down, forget, gain, fused fg})
     __nv_bfloat16* ctrl_down[4];
     __nv_bfloat16* ctrl_forget[4];
     __nv_bfloat16* ctrl_gain[4];
+    __nv_bfloat16* ctrl_fg[4]; // R224: contiguous [2 * RT_HIDDEN, 64] BF16 for fused prefill GEMM
     // MoE router & NVFP4/MXFP8 experts
     bool is_mxfp8;
     __nv_bfloat16* mlp_gate_w;
@@ -2333,7 +2382,11 @@ extern "C" int inkling_runtime_upload_root(
         memcpy(tmp.data() + 3 * RT_HIDDEN, fq  + (2 * i + 1) * RT_HIDDEN, RT_HIDDEN * 4);
         rt->loop_msg_q[i] = static_cast<float*>(gpu_alloc_copy(tmp.data(), 4 * RT_HIDDEN * 4, rt->stream));
     }
-    cudaStreamSynchronize(rt->stream);
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    if (sync_err != cudaSuccess) {
+        fprintf(stderr, "[ERROR] inkling_runtime_upload_loop_msg_queries sync failed: %s\n", cudaGetErrorString(sync_err));
+        return static_cast<int>(sync_err);
+    }
     return 0;
 }
 
@@ -2424,6 +2477,26 @@ extern "C" int inkling_runtime_upload_layer(
             L.ctrl_down[c] = static_cast<__nv_bfloat16*>(gpu_alloc_copy(up->ctrl_down[c], 64 * 4608 * 2, rt->stream));
             L.ctrl_forget[c] = static_cast<__nv_bfloat16*>(gpu_alloc_copy(up->ctrl_forget[c], RT_HIDDEN * 64 * 2, rt->stream));
             L.ctrl_gain[c] = static_cast<__nv_bfloat16*>(gpu_alloc_copy(up->ctrl_gain[c], RT_HIDDEN * 64 * 2, rt->stream));
+            // R224/Astra P2#11: Pack contiguous [ctrl_forget; ctrl_gain] ([2 * RT_HIDDEN, 64]) to halve
+            // prefill controller GEMMs; publish pointer only after verified D2D copies & sync.
+            if (L.ctrl_forget[c] && L.ctrl_gain[c]) {
+                size_t half_bytes = (size_t)RT_HIDDEN * 64 * 2;
+                __nv_bfloat16* d_fg = nullptr;
+                if (cudaMalloc(&d_fg, half_bytes * 2) == cudaSuccess && d_fg) {
+                    cudaError_t c1 = cudaMemcpyAsync(d_fg, L.ctrl_forget[c], half_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+                    cudaError_t c2 = (c1 == cudaSuccess)
+                        ? cudaMemcpyAsync(d_fg + (size_t)RT_HIDDEN * 64, L.ctrl_gain[c], half_bytes, cudaMemcpyDeviceToDevice, rt->stream)
+                        : c1;
+                    cudaError_t cs = (c2 == cudaSuccess) ? cudaStreamSynchronize(rt->stream) : c2;
+                    if (cs == cudaSuccess) {
+                        L.ctrl_fg[c] = d_fg;
+                    } else {
+                        cudaFree(d_fg);
+                        fprintf(stderr, "[WARN] ctrl_fg pack failed for layer %d ctrl %d (%s); using 2-GEMM path\n",
+                                phys, c, cudaGetErrorString(cs));
+                    }
+                }
+            }
         }
     }
 
@@ -2495,7 +2568,11 @@ extern "C" int inkling_runtime_upload_layer(
             L.w2_scale = static_cast<uint8_t*>(gpu_alloc_copy(up->w2_scale, 128ull * 2304 * 72, rt->stream));
         }
     }
-    cudaStreamSynchronize(rt->stream);
+    cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+    if (sync_err != cudaSuccess) {
+        fprintf(stderr, "[ERROR] inkling_runtime_upload_layer %d sync failed: %s\n", phys, cudaGetErrorString(sync_err));
+        return static_cast<int>(sync_err);
+    }
     return 0;
 }
 
@@ -2721,6 +2798,17 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     if (!handle) return;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     cudaStreamSynchronize(rt->stream);
+    if (rt->dflash) {
+        inkling::dflash_free_batch_scratch(rt->dflash);
+    }
+    for (int l = 6; l < 18; ++l) {
+        for (int c = 0; c < 4; ++c) {
+            if (rt->layers[l].ctrl_fg[c]) {
+                cudaFree(rt->layers[l].ctrl_fg[c]);
+                rt->layers[l].ctrl_fg[c] = nullptr;
+            }
+        }
+    }
     for (auto& kv : rt->graph_cache) {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     }
@@ -4128,6 +4216,16 @@ static int pf_run_loop_control(
         if (rc != 0) return rc;
     }
 
+    if (!(ls && ls->loaded) && L.ctrl_fg[ctrl_idx] && pf->d_ctrl_fg) {
+        // R224: Single fused forget+gain cuBLAS GEMM (cuts 96 -> 48 controller GEMMs per prefill slab!).
+        rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ctrl_idx], pf->d_ctrl_fg, M, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+        if (rc != 0) return rc;
+        dim3 grid((((RT_HIDDEN + 3) / 4) + 255) / 256, M);
+        apply_loop_control_fg_f32_kernel<<<grid, 256, 0, rt->stream>>>(
+            cur_f32, msg_f32, pf->d_ctrl_fg, out_f32, M);
+        return 0;
+    }
+
     rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_forget[ctrl_idx], pf->d_ctrl_f, M, RT_HIDDEN, 64, 1.0f, 0.0f);
     if (rc != 0) return rc;
     if (ls && ls->loaded) {
@@ -4288,7 +4386,7 @@ static int pf_run_visit(
                 pf->d_q, pf->d_r, L.rel_logits_proj_t, pf->d_sinks,
                 rt->global_k_kv12[g_slot], rt->global_k_kv12_spill[g_slot],
                 rt->global_v_kv12[g_slot], rt->global_v_kv12_spill[g_slot],
-                bt, pos_base, M, pf->d_attn_out, rt->stream);
+                bt, pos_base, M, pf->d_attn_out, rt->stream, pf->d_gate);
         } else {
             batch_write_kv_kernel<<<dim3((RT_KV_DIM + 255) / 256, M), 256, 0, rt->stream>>>(
                 pf->d_k_conv, pf->d_v_conv, rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
@@ -4296,11 +4394,11 @@ static int pf_run_visit(
             launch_pf_attn_bf16(
                 pf->d_q, pf->d_r, L.rel_logits_proj_t, pf->d_sinks,
                 rt->global_k_pages[g_slot], rt->global_v_pages[g_slot],
-                bt, pos_base, 0, M, pf->d_attn_out, rt->stream);
+                bt, pos_base, 0, M, pf->d_attn_out, rt->stream, pf->d_gate);
         }
     } else {
-        // R221 / Z3 Theorem #14: Execute SWA-1024 ring writes & attention strictly in <= 1024-token
-        // physical subtiles so M=2048 logical MoE slabs never clobber live ring entries mod 2048.
+        // R221/R224 / Z3 Theorem #14: Execute SWA-1024 ring writes & attention strictly in <= 1024-token
+        // physical subtiles so M<=4096 logical MoE slabs never clobber live ring entries mod 2048.
         int l_slot = (visit / 6) * 5 + (visit % 6);
         size_t swa_seq_off = (size_t)seq_slot * RT_SWA_RING * RT_KV_DIM;
         __nv_bfloat16* swa_k = rt->swa_k_ring[l_slot] + swa_seq_off;
@@ -4318,12 +4416,12 @@ static int pf_run_visit(
                 L.rel_logits_proj_t,
                 pf->d_sinks + (size_t)sub * RT_Q_HEADS,
                 swa_k, swa_v, nullptr, sub_pos, 1, sub_m,
-                pf->d_attn_out + (size_t)sub * RT_Q_DIM, rt->stream);
+                pf->d_attn_out + (size_t)sub * RT_Q_DIM, rt->stream,
+                pf->d_gate + (size_t)sub * RT_Q_DIM);
         }
     }
 
-    // 9-10. Sigmoid Gate + Wo (+ LoRA) + Parallel Fused Post-Attn SConv4 & Residual Add
-    mul_sigmoid_bf16_kernel<<<(M * RT_Q_DIM + 255) / 256, 256, 0, rt->stream>>>(pf->d_attn_out, pf->d_gate, M * RT_Q_DIM);
+    // 9-10. Wo (+ LoRA) + Parallel Fused Post-Attn SConv4 & Residual Add (sigmoid gate fused in pf_fa_store_out!)
     if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_attn_out, L.wo, pf->d_wo_out, M, RT_HIDDEN, RT_Q_DIM, 1.0f, 0.0f)) != 0) return rc;
     if (ls && ls->loaded) {
         if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_attn_out, pf->d_wo_out, ls->attn_a[phys][4], ls->attn_b[phys][4], ls->attn_scale, RT_Q_DIM, RT_HIDDEN, ls->attn_rank)) != 0) return rc;
@@ -4584,6 +4682,34 @@ extern "C" int inkling_runtime_draft_block8_conf_seq(
     int rc = inkling::dflash_draft_block8_conf_seq(
         rt->dflash, rt->embed, rt->embed_norm, seq_slot, ms_mode,
         anchor_tok, anchor_pos, 0, out_draft8_host, out_mean_margin_host, rt->stream);
+    if (rc != 0) return rc;
+    return static_cast<int>(cudaPeekAtLastError());
+}
+
+extern "C" int inkling_runtime_draft_block8_batch_seq(
+    void* handle,
+    int B,
+    const int32_t* seq_slots_host,
+    const int32_t* anchor_toks_host,
+    const int32_t* anchor_pos_host,
+    int32_t* out_drafts8_host,
+    float* out_pos_probs_host,
+    float* out_pos_margins_host,
+    float* out_mean_margins_host
+) {
+    if (!handle || !seq_slots_host || !anchor_toks_host || !anchor_pos_host || !out_drafts8_host) return -1;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->dflash) return -1;
+    if (B <= 0 || B > rt->max_seqs || B > 8) return -1;
+    for (int b = 0; b < B; ++b) {
+        if (anchor_toks_host[b] < 0 || anchor_toks_host[b] >= RT_VOCAB_UNPADDED) return -1;
+        if (seq_slots_host[b] < 0 || seq_slots_host[b] >= rt->max_seqs) return -1;
+    }
+    int rc = inkling::dflash_draft_block8_batch_seq(
+        rt->dflash, rt->embed, rt->embed_norm, B,
+        seq_slots_host, anchor_toks_host, anchor_pos_host,
+        out_drafts8_host, out_pos_probs_host, out_pos_margins_host, out_mean_margins_host,
+        rt->stream);
     if (rc != 0) return rc;
     return static_cast<int>(cudaPeekAtLastError());
 }
@@ -5711,23 +5837,44 @@ extern "C" int inkling_runtime_commit_multi_seq_spec(
             rt->d_ms_b_seq_slots, rt->d_ms_b_seg_start, rt->d_ms_b_accepted,
             rt->last_ms_spec_T, B, rt->stream);
         // 4. Inject accepted-only 4-tap target features into each sequence's drafter context
+        //    R225: Use single gather/project/scatter batched call when B > 1!
         if (inject_dflash_ctx && rt->dflash) {
-            for (int b = 0; b < B; ++b) {
-                int acc = accepted_lens_host[b];
-                if (acc > 0) {
-                    int inj_rc = inkling::dflash_inject_context_seq_strided(
-                        rt->dflash,
-                        rt->last_ms_spec_seq_slots[b],
-                        1,
-                        rt->d_t_feats,
-                        acc,
-                        rt->last_ms_spec_T,
-                        rt->last_ms_spec_seg_start[b],
-                        rt->last_ms_spec_pos_base[b],
-                        rt->stream);
-                    if (inj_rc != 0) {
-                        cudaStreamSynchronize(rt->stream);
-                        return inj_rc;
+            static const bool use_batch_inj = [] {
+                const char* ev = getenv("INKLING_MS_SPEC_BATCH_DRAFT");
+                return !(ev && ev[0] == '0' && ev[1] == '\0');
+            }();
+            if (use_batch_inj && B > 1 && B <= 8) {
+                int inj_rc = inkling::dflash_inject_context_batch_strided(
+                    rt->dflash, B,
+                    rt->last_ms_spec_seq_slots,
+                    rt->last_ms_spec_seg_start,
+                    rt->last_ms_spec_pos_base,
+                    accepted_lens_host,
+                    rt->last_ms_spec_T,
+                    rt->d_t_feats,
+                    rt->stream);
+                if (inj_rc != 0) {
+                    cudaStreamSynchronize(rt->stream);
+                    return inj_rc;
+                }
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    int acc = accepted_lens_host[b];
+                    if (acc > 0) {
+                        int inj_rc = inkling::dflash_inject_context_seq_strided(
+                            rt->dflash,
+                            rt->last_ms_spec_seq_slots[b],
+                            1,
+                            rt->d_t_feats,
+                            acc,
+                            rt->last_ms_spec_T,
+                            rt->last_ms_spec_seg_start[b],
+                            rt->last_ms_spec_pos_base[b],
+                            rt->stream);
+                        if (inj_rc != 0) {
+                            cudaStreamSynchronize(rt->stream);
+                            return inj_rc;
+                        }
                     }
                 }
             }

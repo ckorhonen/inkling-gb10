@@ -206,7 +206,7 @@ fn should_force_no_think_text_prefix(req: &ChatCompletionRequest) -> bool {
 fn clamp_pf_chunk(raw: Option<&str>, default_val: usize) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default_val)
-        .clamp(256, 2048)
+        .clamp(256, 4096)
 }
 
 fn pf_active_chunk_cap() -> usize {
@@ -221,7 +221,7 @@ fn pf_idle_chunk_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let env = std::env::var("INKLING_PF_IDLE_CHUNK").ok();
-        clamp_pf_chunk(env.as_deref(), 2048)
+        clamp_pf_chunk(env.as_deref(), 4096)
     })
 }
 
@@ -235,27 +235,187 @@ fn ms_spec_enabled() -> bool {
     })
 }
 
-fn ms_spec_draft_k(batch_size: usize) -> usize {
-    static K_C2: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    static K_C4: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    static K_C6: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    static K_C8: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let parse = |name: &str, def: usize| {
-        std::env::var(name)
+fn ms_spec_batch_draft_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_MS_SPEC_BATCH_DRAFT")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(def)
-            .min(7)
+            .as_deref()
+            != Some("0")
+    })
+}
+
+fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
+    static K_C2: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+    static K_C4: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+    static K_C6: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+    static K_C8: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+    let parse = |name: &str, def: usize| {
+        match std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(v) => (v.min(7), true),
+            None => (def, false),
+        }
     };
+    let def_hi = if ms_spec_batch_draft_enabled() { 2 } else { 0 };
     if batch_size <= 2 {
         *K_C2.get_or_init(|| parse("INKLING_MS_SPEC_K_C2", 5))
     } else if batch_size <= 4 {
         *K_C4.get_or_init(|| parse("INKLING_MS_SPEC_K_C4", 2))
     } else if batch_size <= 6 {
-        *K_C6.get_or_init(|| parse("INKLING_MS_SPEC_K_C6", 0))
+        *K_C6.get_or_init(|| parse("INKLING_MS_SPEC_K_C6", def_hi))
     } else {
-        *K_C8.get_or_init(|| parse("INKLING_MS_SPEC_K_C8", 0))
+        *K_C8.get_or_init(|| parse("INKLING_MS_SPEC_K_C8", def_hi))
     }
+}
+
+fn ms_spec_adaptive_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_MS_SPEC_ADAPTIVE")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
+}
+
+fn ms_spec_prefill_k() -> usize {
+    static K_PF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K_PF.get_or_init(|| {
+        std::env::var("INKLING_MS_SPEC_PREFILL_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(7)
+    })
+}
+
+/// Estimated GB10 multi-seq speculative verify + commit wall time (ms) for total ragged rows `t_total`.
+fn ms_spec_est_verify_ms(t_total: usize, max_l_gt4: bool) -> f64 {
+    let base = if t_total <= 1 {
+        23.0
+    } else if t_total <= 8 {
+        23.0 + (t_total - 1) as f64 * 2.5
+    } else if t_total <= 16 {
+        40.5 + (t_total - 8) as f64 * 1.75
+    } else if t_total <= 32 {
+        54.5 + (t_total - 16) as f64 * 1.15
+    } else {
+        72.9 + (t_total - 32) as f64 * 1.03
+    };
+    let attn_pen = if max_l_gt4 { 1.5 } else { 0.0 };
+    base + attn_pen
+}
+
+/// R223/Astra P2#4: Exact bounded DP per-request verify-budget allocator across `B` concurrent sequences.
+/// `surv[i]` holds monotonic prefix survival probabilities `S(i, 1..=k)` for candidate drafts after anchor.
+/// Optimizes `sum(E[accepted_i]) / (draft_cost_ms + ms_spec_est_verify_ms(sum(l_i), any(l_i > 4)))`
+/// globally across `(total_rows in B..=64, max_l_gt4 in {false, true})` subject to `1 <= l[i] <= max_l[i]`.
+fn allocate_ms_spec_lengths(
+    max_l: &[usize],
+    surv: &[&[f64]],
+    draft_cost_ms: f64,
+) -> Vec<usize> {
+    let b = max_l.len();
+    if b == 0 {
+        return Vec::new();
+    }
+    const MAX_T: usize = 64;
+    let caps: Vec<usize> = max_l.iter().map(|&m| m.clamp(1, 8)).collect();
+    if b > MAX_T {
+        return vec![1usize; b];
+    }
+
+    // dp[t][gt4] = max expected accepted tokens using processed requests summing to t rows with any(l > 4) == gt4.
+    let mut dp = [[f64::NEG_INFINITY; 2]; MAX_T + 1];
+    dp[0][0] = 0.0;
+    let mut choice = vec![[[0u8; 2]; MAX_T + 1]; b];
+    let mut prev_gt4 = vec![[[0u8; 2]; MAX_T + 1]; b];
+
+    for i in 0..b {
+        let mut next = [[f64::NEG_INFINITY; 2]; MAX_T + 1];
+        let cap_i = caps[i];
+        // Precompute incremental expected accepted tokens for l = 1..=cap_i
+        let mut gain = [0.0f64; 9];
+        gain[1] = 1.0;
+        for l in 2..=cap_i {
+            let s = surv.get(i).and_then(|v| v.get(l - 2)).copied().unwrap_or(0.0);
+            let sv = if s.is_finite() && s > 0.0 { s } else { 0.0 };
+            gain[l] = gain[l - 1] + sv;
+        }
+        let rem_min = b - 1 - i;
+        for t in i..=(MAX_T - rem_min) {
+            for gt4 in 0..2usize {
+                let cur = dp[t][gt4];
+                if !cur.is_finite() {
+                    continue;
+                }
+                let max_here = cap_i.min(MAX_T - rem_min - t);
+                for l in 1..=max_here {
+                    let nt = t + l;
+                    let ng = if gt4 != 0 || l > 4 { 1 } else { 0 };
+                    let nv = cur + gain[l];
+                    if nv > next[nt][ng] {
+                        next[nt][ng] = nv;
+                        choice[i][nt][ng] = l as u8;
+                        prev_gt4[i][nt][ng] = gt4 as u8;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+
+    let mut best_tps = f64::NEG_INFINITY;
+    let mut best_t = b;
+    let mut best_g = 0usize;
+    for t in b..=MAX_T {
+        for gt4 in 0..2usize {
+            let exp_acc = dp[t][gt4];
+            if !exp_acc.is_finite() {
+                continue;
+            }
+            let tps = exp_acc / (draft_cost_ms + ms_spec_est_verify_ms(t, gt4 != 0));
+            if tps > best_tps {
+                best_tps = tps;
+                best_t = t;
+                best_g = gt4;
+            }
+        }
+    }
+
+    let mut lens = vec![1usize; b];
+    let mut t = best_t;
+    let mut g = best_g;
+    for i in (0..b).rev() {
+        let l = choice[i][t][g] as usize;
+        if l == 0 {
+            return vec![1usize; b];
+        }
+        lens[i] = l;
+        let pg = prev_gt4[i][t][g] as usize;
+        t -= l;
+        g = pg;
+    }
+    lens
+}
+
+/// Convert raw DFlash2 per-position probs/margins into calibrated prefix survival probabilities `S(1..=k)`.
+/// R223/Astra P2#6: Reject absent / all-zero or non-finite confidence vectors instead of mapping 0 -> 0.2209.
+fn calibrated_prefix_survival(probs: &[f32; 7], margins: &[f32; 7]) -> [f64; 7] {
+    let mut out = [0.0f64; 7];
+    if probs.iter().any(|p| !p.is_finite())
+        || margins.iter().any(|m| !m.is_finite())
+        || probs.iter().all(|&p| p == 0.0)
+    {
+        return out;
+    }
+    let mut cum = 1.0f64;
+    for k in 0..7 {
+        let p = crate::runtime::calibrate_draft_slot_prob(k, probs[k], margins[k]).clamp(0.0, 1.0);
+        cum *= p;
+        out[k] = cum;
+    }
+    out
 }
 
 fn ms_spec_max_l_for_pos(pos: usize, desired_l: usize, max_kv_toks: usize) -> usize {
@@ -1131,6 +1291,9 @@ fn engine_worker(
         first_emitted: usize,
         cached_prompt_tokens: usize,
         dflash_valid: bool,
+        spec_ema_accept: f32,
+        dflash_cooldown: u8,
+        dflash_zero_alloc_streak: u8,
         history: Vec<u32>,
         sam: RollingSuffixMatcher,
         event_tx: mpsc::Sender<GenEvent>,
@@ -1324,6 +1487,9 @@ fn engine_worker(
                                     first_emitted: emitted,
                                     cached_prompt_tokens: res.cached_prompt_tokens,
                                     dflash_valid: use_ms_spec && yield_pos <= ms_global_cap,
+                                    spec_ema_accept: 2.5,
+                                    dflash_cooldown: 0,
+                                    dflash_zero_alloc_streak: 0,
                                     history,
                                     sam,
                                     event_tx: job.event_tx,
@@ -1446,7 +1612,14 @@ fn engine_worker(
         // R222: Batched Linear Speculative Decoding (C >= 1) via ragged shared-KV verify + accepted-only commit!
         // Bypass to un-speculated forward_multi_seq when ms_spec_draft_k(B) == 0 (empirically faster at C >= 6
         // until batched multi-seq drafting removes sequential drafter overhead).
-        if !active.is_empty() && use_ms_spec && ms_spec_draft_k(active.len()) > 0 {
+        // R223/Astra P2#7: Compute effective speculative cap BEFORE dispatch so explicit
+        // INKLING_MS_SPEC_PREFILL_K and INKLING_MS_SPEC_K_C* overrides are always honored.
+        let (eff_base_k, _eff_k_explicit) = if prefilling.is_empty() {
+            ms_spec_draft_k_info(active.len())
+        } else {
+            (ms_spec_prefill_k(), true)
+        };
+        if !active.is_empty() && use_ms_spec && eff_base_k > 0 {
             let mut step_items: Vec<ActiveSeq> = Vec::with_capacity(active.len());
             for item in active.drain(..) {
                 if item.client_closed.load(Ordering::Acquire) {
@@ -1457,30 +1630,56 @@ fn engine_worker(
             }
             if !step_items.is_empty() {
                 let b = step_items.len();
-                let base_k = if prefilling.is_empty() { ms_spec_draft_k(b) } else { 0 };
-                let mut toks: Vec<u32> = Vec::with_capacity(64);
-                let mut sslots: Vec<i32> = Vec::with_capacity(b);
-                let mut seg_starts: Vec<usize> = Vec::with_capacity(b);
-                let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
-                let mut pos_bases: Vec<usize> = Vec::with_capacity(b);
-                let mut aslots: Vec<i32> = Vec::with_capacity(b);
+                let adaptive_spec = ms_spec_adaptive_enabled();
+                let (base_k, k_is_explicit) = if prefilling.is_empty() {
+                    ms_spec_draft_k_info(b)
+                } else {
+                    (ms_spec_prefill_k(), true)
+                };
+                // R223: Two-phase collect-then-allocate across all B sequences.
+                struct CandDraft {
+                    tokens: [u32; 8],
+                    avail_l: usize,
+                    surv: [f64; 7],
+                    used_neural: bool,
+                    used_sam: bool,
+                }
+                let mut cands: Vec<CandDraft> = Vec::with_capacity(b);
+                let mut max_ls: Vec<usize> = Vec::with_capacity(b);
                 let mut draft_err: Option<String> = None;
+                let mut neural_misses: Vec<(usize, i32, u32, usize, usize)> = Vec::new();
+                let batch_draft = ms_spec_batch_draft_enabled();
 
                 for (i, item) in step_items.iter_mut().enumerate() {
-                    let seg_start = toks.len();
                     let tokens_left = item.max_tokens.saturating_sub(item.out.len()).max(1);
                     let reserve_rest = b - 1 - i;
-                    let max_t_here = 64usize.saturating_sub(toks.len() + reserve_rest).max(1);
-                    let desired_l = (1 + base_k).min(tokens_left).min(max_t_here).min(8);
+                    let max_t_here = 64usize.saturating_sub(i + reserve_rest).max(1);
+                    let max_k_cap = if adaptive_spec && prefilling.is_empty() && !k_is_explicit {
+                        base_k.max(if b <= 4 { 7 } else { base_k })
+                    } else {
+                        base_k
+                    };
+                    let desired_l = (1 + max_k_cap).min(tokens_left).min(max_t_here).min(8);
                     let max_l = ms_spec_max_l_for_pos(item.pos, desired_l, max_kv_toks);
 
-                    let mut seg_len = 1usize;
+                    let mut cand = CandDraft {
+                        tokens: [item.next_tok; 8],
+                        avail_l: 1,
+                        surv: [0.0f64; 7],
+                        used_neural: false,
+                        used_sam: false,
+                    };
+
                     if max_l > 1 {
                         item.sam.sync_before_query_with_digits(&item.history, &rt.digit_codec);
                         if let Some((sam_draft, slen)) = item.sam.match_draft_16(&item.history, item.next_tok, max_l) {
                             let eff = slen.min(max_l).max(1);
-                            toks.extend_from_slice(&sam_draft[..eff]);
-                            seg_len = eff;
+                            cand.tokens[..eff].copy_from_slice(&sam_draft[..eff]);
+                            cand.avail_l = eff;
+                            cand.used_sam = true;
+                            for j in 0..eff.saturating_sub(1).min(7) {
+                                cand.surv[j] = 0.92f64.powi((j + 1) as i32);
+                            }
                         } else if let Some((rec_draft, slen)) = item.sam.match_repeating_record_16(
                             &item.history,
                             item.next_tok,
@@ -1488,38 +1687,84 @@ fn engine_worker(
                             max_l,
                         ) {
                             let eff = slen.min(max_l).max(1);
-                            toks.extend_from_slice(&rec_draft[..eff]);
-                            seg_len = eff;
+                            cand.tokens[..eff].copy_from_slice(&rec_draft[..eff]);
+                            cand.avail_l = eff;
+                            cand.used_sam = true;
+                            for j in 0..eff.saturating_sub(1).min(7) {
+                                cand.surv[j] = 0.90f64.powi((j + 1) as i32);
+                            }
                         } else if item.dflash_valid && item.pos + max_l <= ms_global_cap {
-                            match rt.gpu.draft_block8_conf_seq(item.seq_slot, true, item.next_tok, item.pos) {
-                                Ok((draft8, _margin)) => {
-                                    if draft8[0] != item.next_tok {
+                            if adaptive_spec && item.dflash_cooldown > 0 {
+                                item.dflash_cooldown -= 1;
+                            } else {
+                                neural_misses.push((i, item.seq_slot, item.next_tok, item.pos, max_l));
+                            }
+                        }
+                    }
+                    max_ls.push(cand.avail_l);
+                    cands.push(cand);
+                }
+
+                // R225/Astra P1#2: Chunk neural misses in batches of <= 8 so >8 concurrent misses never abort.
+                let neural_calls = neural_misses.len();
+                let mut draft_cost_ms = 0.0f64;
+                'draft_chunks: for chunk in neural_misses.chunks(8) {
+                    if batch_draft && chunk.len() >= 2 {
+                        draft_cost_ms += 2.6 + (chunk.len() - 1) as f64 * 0.45;
+                        let b_slots: Vec<i32> = chunk.iter().map(|x| x.1).collect();
+                        let b_toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
+                        let b_pos: Vec<usize> = chunk.iter().map(|x| x.3).collect();
+                        match rt.gpu.draft_block8_batch_seq(&b_slots, &b_toks, &b_pos) {
+                            Ok((drafts, probs, margins, _means)) => {
+                                for (k, &(idx, _slot, anchor, _pos, max_l)) in chunk.iter().enumerate() {
+                                    if drafts[k][0] != anchor {
+                                        draft_err = Some(format!(
+                                            "batched drafter anchor mismatch (got {}, expected {})",
+                                            drafts[k][0], anchor
+                                        ));
+                                        break 'draft_chunks;
+                                    }
+                                    cands[idx].tokens[..max_l].copy_from_slice(&drafts[k][..max_l]);
+                                    cands[idx].avail_l = max_l;
+                                    cands[idx].surv = calibrated_prefix_survival(&probs[k], &margins[k]);
+                                    cands[idx].used_neural = true;
+                                    max_ls[idx] = max_l;
+                                }
+                            }
+                            Err(e) => {
+                                draft_err = Some(e.to_string());
+                                break 'draft_chunks;
+                            }
+                        }
+                    } else {
+                        for &(idx, slot, anchor, pos, max_l) in chunk {
+                            draft_cost_ms += 2.6;
+                            match rt.gpu.draft_block8_conf_seq(slot, true, anchor, pos) {
+                                Ok((draft8, margin)) => {
+                                    if draft8[0] != anchor {
                                         draft_err = Some(format!(
                                             "drafter anchor mismatch (got {}, expected {})",
-                                            draft8[0], item.next_tok
+                                            draft8[0], anchor
                                         ));
-                                        break;
+                                        break 'draft_chunks;
                                     }
-                                    toks.extend_from_slice(&draft8[..max_l]);
-                                    seg_len = max_l;
+                                    let probs = rt.gpu.dflash_last_draft_confidences().unwrap_or([0.0; 7]);
+                                    let margins = rt.gpu.dflash_last_draft_margins().unwrap_or([margin; 7]);
+                                    cands[idx].tokens[..max_l].copy_from_slice(&draft8[..max_l]);
+                                    cands[idx].avail_l = max_l;
+                                    cands[idx].surv = calibrated_prefix_survival(&probs, &margins);
+                                    cands[idx].used_neural = true;
+                                    max_ls[idx] = max_l;
                                 }
                                 Err(e) => {
                                     draft_err = Some(e.to_string());
-                                    break;
+                                    break 'draft_chunks;
                                 }
                             }
-                        } else {
-                            toks.push(item.next_tok);
                         }
-                    } else {
-                        toks.push(item.next_tok);
                     }
-                    sslots.push(item.seq_slot);
-                    seg_starts.push(seg_start);
-                    seg_lens.push(seg_len);
-                    pos_bases.push(item.pos);
-                    aslots.push(item.adapter_slot);
                 }
+                let _ = neural_calls;
 
                 if let Some(msg) = draft_err {
                     for item in step_items {
@@ -1533,6 +1778,34 @@ fn engine_worker(
                     }
                     sched.reset_if_empty();
                     continue;
+                }
+
+                let chosen_ls = if adaptive_spec && prefilling.is_empty() && b >= 1 {
+                    let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
+                    allocate_ms_spec_lengths(&max_ls, &surv_refs, draft_cost_ms)
+                } else {
+                    max_ls.clone()
+                };
+
+                let mut toks: Vec<u32> = Vec::with_capacity(64);
+                let mut sslots: Vec<i32> = Vec::with_capacity(b);
+                let mut seg_starts: Vec<usize> = Vec::with_capacity(b);
+                let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
+                let mut pos_bases: Vec<usize> = Vec::with_capacity(b);
+                let mut aslots: Vec<i32> = Vec::with_capacity(b);
+                let mut attempted_neural_vec: Vec<bool> = Vec::with_capacity(b);
+                let mut verified_neural_vec: Vec<bool> = Vec::with_capacity(b);
+                for (i, item) in step_items.iter().enumerate() {
+                    let seg_start = toks.len();
+                    let seg_len = chosen_ls[i].clamp(1, cands[i].avail_l).min(64usize.saturating_sub(toks.len() + (b - 1 - i)));
+                    toks.extend_from_slice(&cands[i].tokens[..seg_len]);
+                    sslots.push(item.seq_slot);
+                    seg_starts.push(seg_start);
+                    seg_lens.push(seg_len);
+                    pos_bases.push(item.pos);
+                    aslots.push(item.adapter_slot);
+                    attempted_neural_vec.push(cands[i].used_neural);
+                    verified_neural_vec.push(cands[i].used_neural && seg_len > 1);
                 }
 
                 let t_total = toks.len();
@@ -1588,6 +1861,23 @@ fn engine_worker(
                         break;
                     }
                     let accepted = emitted.len().max(1);
+                    if verified_neural_vec[i] {
+                        item.dflash_zero_alloc_streak = 0;
+                        item.spec_ema_accept = 0.75 * item.spec_ema_accept + 0.25 * (accepted as f32);
+                        if accepted <= 1 && item.spec_ema_accept < 1.25 {
+                            item.dflash_cooldown = 3;
+                        } else {
+                            item.dflash_cooldown = 0;
+                        }
+                    } else if attempted_neural_vec[i] {
+                        // R223/Astra P2#5: Repeatedly paying for neural drafts allocated 0 spec rows
+                        // triggers bounded cooldown without distorting verified acceptance EMA.
+                        item.dflash_zero_alloc_streak = item.dflash_zero_alloc_streak.saturating_add(1);
+                        if item.dflash_zero_alloc_streak >= 2 {
+                            item.dflash_cooldown = 3;
+                            item.dflash_zero_alloc_streak = 0;
+                        }
+                    }
                     let commit_n = if finished || item.client_closed.load(Ordering::Acquire) {
                         0
                     } else {
@@ -1960,6 +2250,9 @@ fn engine_worker(
                         first_emitted: 1,
                         cached_prompt_tokens: 0,
                         dflash_valid: use_ms_spec && n <= ms_global_cap,
+                        spec_ema_accept: 2.5,
+                        dflash_cooldown: 0,
+                        dflash_zero_alloc_streak: 0,
                         history,
                         sam,
                         event_tx: pf.event_tx,
@@ -3185,10 +3478,38 @@ mod tests {
     #[test]
     fn clamps_prefill_chunk_caps_safely() {
         use super::clamp_pf_chunk;
-        assert_eq!(clamp_pf_chunk(None, 2048), 2048);
+        assert_eq!(clamp_pf_chunk(None, 4096), 4096);
         assert_eq!(clamp_pf_chunk(Some("1024"), 2048), 1024);
         assert_eq!(clamp_pf_chunk(Some("64"), 2048), 256);
-        assert_eq!(clamp_pf_chunk(Some("8192"), 2048), 2048);
+        assert_eq!(clamp_pf_chunk(Some("8192"), 2048), 4096);
         assert_eq!(clamp_pf_chunk(Some("bad"), 1536), 1536);
+    }
+
+    #[test]
+    fn adaptive_ms_spec_allocator_respects_bounds_and_prefers_high_confidence() {
+        use super::{allocate_ms_spec_lengths, calibrated_prefix_survival, ms_spec_max_l_for_pos};
+        let high = [0.95f64, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65];
+        let low = [0.10f64, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let lens = allocate_ms_spec_lengths(&[8, 8, 8, 8], &[&high, &low, &high, &low], 5.2);
+        assert_eq!(lens.len(), 4);
+        assert!(lens.iter().sum::<usize>() <= 64);
+        assert!(lens.iter().all(|&l| (1..=8).contains(&l)));
+        assert!(lens[0] > lens[1], "high-conf seq should get larger verify budget than low-conf: {:?}", lens);
+        assert_eq!(lens[1], 1);
+
+        // Astra P2#4 regression: DP must explore [4, 2] past rejected [5, 1] penalty boundary (draft=3.05ms).
+        let s0 = [0.95f64, 0.90, 0.85, 0.45, 0.10, 0.0, 0.0];
+        let s1 = [0.44f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let dp_lens = allocate_ms_spec_lengths(&[8, 8], &[&s0, &s1], 3.05);
+        assert_eq!(dp_lens, vec![4, 2], "DP should prefer [4, 2] over stopping at [4, 1]: {:?}", dp_lens);
+
+        // Astra P2#6 regression: all-zero / absent confidence vector must map to zero survival.
+        assert_eq!(calibrated_prefix_survival(&[0.0; 7], &[0.0; 7]), [0.0; 7]);
+        assert_eq!(calibrated_prefix_survival(&[0.5; 7], &[f32::NAN; 7]), [0.0; 7]);
+
+        // Split boundaries {1024, 16384} respected
+        assert_eq!(ms_spec_max_l_for_pos(1022, 8, 262144), 2);
+        assert_eq!(ms_spec_max_l_for_pos(16381, 8, 262144), 3);
+        assert_eq!(ms_spec_max_l_for_pos(1024, 8, 1026), 2);
     }
 }
