@@ -16,6 +16,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
+#include <cuda/atomic>
 #include <math.h>
 #include <math_constants.h>
 
@@ -4035,14 +4036,16 @@ __global__ void batch_cert_exact_bf16_tiles_stage1_kernel(
         }
         part_vals[(size_t)m * CERT_EXACT_SPLITS + split] = mv;
         part_ids[(size_t)m * CERT_EXACT_SPLITS + split] = mi;
-        __threadfence();
-        int prev = atomicAdd(&done_cnt[m], 1);
+        cuda::atomic_ref<int, cuda::thread_scope_device> done_ref(done_cnt[m]);
+        int prev = done_ref.fetch_add(1, cuda::memory_order_acq_rel);
         if (prev == CERT_EXACT_SPLITS - 1) {
-            float bv = part_vals[(size_t)m * CERT_EXACT_SPLITS];
-            int32_t bi = part_ids[(size_t)m * CERT_EXACT_SPLITS];
+            volatile const float* pv = part_vals + (size_t)m * CERT_EXACT_SPLITS;
+            volatile const int32_t* pi = part_ids + (size_t)m * CERT_EXACT_SPLITS;
+            float bv = pv[0];
+            int32_t bi = pi[0];
             for (int s = 1; s < CERT_EXACT_SPLITS; ++s) {
-                float v = part_vals[(size_t)m * CERT_EXACT_SPLITS + s];
-                int32_t id = part_ids[(size_t)m * CERT_EXACT_SPLITS + s];
+                float v = pv[s];
+                int32_t id = pi[s];
                 if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
             }
             out_argmax[m] = bi;
@@ -5664,9 +5667,36 @@ __device__ __forceinline__ int multiseq_splits_for_pos(int pos, int is_swa) {
     return (pos < 1024) ? 6 : ((pos < 16384) ? 24 : 48);
 }
 
+// R227: Bit-exact on-the-fly relative bias (eliminates 48 x 75 MB/step rel_bias DRAM writes in C4/C8!).
+__device__ __forceinline__ float b_eval_rel_bias(
+    const float* __restrict__ rel_bias,
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj_t,
+    const __nv_bfloat16* __restrict__ sinks,
+    int tok, int qh, int dist
+) {
+    if (rel_bias) {
+        int r_idx = (dist < 1024) ? dist : 1024;
+        return rel_bias[((size_t)tok * B_Q_HEADS + qh) * 1025 + r_idx];
+    }
+    float neg_sink = -__bfloat162float(__ldg(sinks + (size_t)tok * B_Q_HEADS + qh));
+    if (dist >= 1024) return neg_sink;
+    const __nv_bfloat16* rh = r_cur + ((size_t)tok * B_Q_HEADS + qh) * B_D_REL;
+    const __nv_bfloat16* pt = rel_proj_t + (size_t)dist * B_D_REL;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < B_D_REL; ++k) {
+        acc = fmaf(__bfloat162float(__ldg(rh + k)), __bfloat162float(__ldg(pt + k)), acc);
+    }
+    return acc + neg_sink;
+}
+
 __global__ __launch_bounds__(96, 4) void multiseq_attn_bf16_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [B, 24, 128]
-    const float* __restrict__ rel_bias,               // [B, 24, 1025]
+    const float* __restrict__ rel_bias,               // [B, 24, 1025] or nullptr (on-the-fly)
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj_t,
+    const __nv_bfloat16* __restrict__ sinks,
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,
     const int32_t* __restrict__ d_seq_block_tables,
@@ -5764,7 +5794,7 @@ __global__ __launch_bounds__(96, 4) void multiseq_attn_bf16_stage1_kernel(
                     float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
 
                     float dot = fmaf(q0, ka.x, fmaf(q1, ka.y, fmaf(q2, kc.x, q3 * kc.y)));
-                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)b * B_Q_HEADS + qh) * 1025 + r_idx];
+                    float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, b, qh, dist);
 
                     float new_m = fmaxf(m_run, score);
                     float exp_old = (m_run == -INFINITY) ? 0.0f : __expf(m_run - new_m);
@@ -5791,7 +5821,10 @@ __global__ __launch_bounds__(96, 4) void multiseq_attn_bf16_stage1_kernel(
 
 __global__ __launch_bounds__(256, 2) void multiseq_attn_kv12s_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [B, 24, 128]
-    const float* __restrict__ rel_bias,               // [B, 24, 1025]
+    const float* __restrict__ rel_bias,               // [B, 24, 1025] or nullptr (on-the-fly)
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj_t,
+    const __nv_bfloat16* __restrict__ sinks,
     const Kv12sHead* __restrict__ k_heads,
     const Kv12sSpill* __restrict__ k_spills,
     const Kv12sHead* __restrict__ v_heads,
@@ -5888,7 +5921,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_attn_kv12s_stage1_kernel(
                     float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
 
                     float dot = fmaf(q0, ka.x, fmaf(q1, ka.y, fmaf(q2, kc.x, q3 * kc.y)));
-                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)b * B_Q_HEADS + qh) * 1025 + r_idx];
+                    float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, b, qh, dist);
 
                     float new_m = fmaxf(m_run, score);
                     float exp_old = (m_run == -INFINITY) ? 0.0f : __expf(m_run - new_m);
@@ -5917,6 +5950,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_attn_kv12s_stage1_kernel(
 
 void launch_multiseq_attn_bf16_stage1(
     const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* r_cur, const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
     const int32_t* d_seq_block_tables, int max_global_pages, size_t swa_seq_stride,
     const int32_t* d_seq_slots, const int32_t* d_seq_pos,
@@ -5926,12 +5960,13 @@ void launch_multiseq_attn_bf16_stage1(
 ) {
     dim3 grid(B_KV_HEADS, max_splits, B);
     multiseq_attn_bf16_stage1_kernel<<<grid, 96, 0, stream>>>(
-        q, rel_bias, k_cache, v_cache, d_seq_block_tables, max_global_pages, swa_seq_stride,
+        q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, d_seq_block_tables, max_global_pages, swa_seq_stride,
         d_seq_slots, d_seq_pos, is_swa, max_splits, B, partial_out, partial_m, partial_l);
 }
 
 void launch_multiseq_attn_kv12s_stage1(
     const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* r_cur, const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
     const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
     const int32_t* d_seq_block_tables, int max_global_pages,
@@ -5942,7 +5977,7 @@ void launch_multiseq_attn_kv12s_stage1(
 ) {
     dim3 grid(B_KV_HEADS, max_splits, B);
     multiseq_attn_kv12s_stage1_kernel<<<grid, 256, 0, stream>>>(
-        q, rel_bias, k_heads, k_spills, v_heads, v_spills, d_seq_block_tables, max_global_pages,
+        q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, d_seq_block_tables, max_global_pages,
         d_seq_slots, d_seq_pos, max_splits, B, partial_out, partial_m, partial_l);
 }
 
@@ -6068,7 +6103,10 @@ __global__ void multiseq_spec_sconv4_residual_add_kernel(
 template <int MR_SUB>
 __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
-    const float* __restrict__ rel_bias,               // [T, 24, 1025]
+    const float* __restrict__ rel_bias,               // [T, 24, 1025] or nullptr (on-the-fly)
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj_t,
+    const __nv_bfloat16* __restrict__ sinks,
     const __nv_bfloat16* __restrict__ k_cache,        // live prefix KV (READ-ONLY)
     const __nv_bfloat16* __restrict__ v_cache,
     const __nv_bfloat16* __restrict__ k_stage,        // private staging [T, 8, 128]
@@ -6194,7 +6232,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
                         if (!is_swa || dist < 1024) {
                             int r_idx = (dist < 1024) ? dist : 1024;
                             float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
-                            float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                            float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, dist);
                             float new_m = fmaxf(m_run[t], score);
                             float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
                             float exp_cur = __expf(score - new_m);
@@ -6246,7 +6284,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
                     int dist = l - j;
                     int r_idx = (dist < 1024) ? dist : 1024;
                     float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
-                    float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                    float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, dist);
                     float new_m = fmaxf(m_run[t], score);
                     float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
                     float exp_cur = __expf(score - new_m);
@@ -6279,7 +6317,10 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
 template <int MR_SUB>
 __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
-    const float* __restrict__ rel_bias,               // [T, 24, 1025]
+    const float* __restrict__ rel_bias,               // [T, 24, 1025] or nullptr (on-the-fly)
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj_t,
+    const __nv_bfloat16* __restrict__ sinks,
     const Kv12sHead* __restrict__ k_heads,
     const Kv12sSpill* __restrict__ k_spills,
     const Kv12sHead* __restrict__ v_heads,
@@ -6402,7 +6443,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
                             int dist = cur_pos[t] - pos;
                             int r_idx = (dist < 1024) ? dist : 1024;
                             float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
-                            float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                            float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, dist);
                             float new_m = fmaxf(m_run[t], score);
                             float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
                             float exp_cur = __expf(score - new_m);
@@ -6455,7 +6496,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
                         int dist = l - j;
                         int r_idx = (dist < 1024) ? dist : 1024;
                         float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
-                        float score = b_warp_allreduce(dot) + rel_bias[((size_t)(seg_start + l) * B_Q_HEADS + qh) * 1025 + r_idx];
+                        float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, dist);
                         float new_m = fmaxf(m_run[t], score);
                         float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
                         float exp_cur = __expf(score - new_m);
@@ -6490,6 +6531,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
 
 void launch_multiseq_spec_attn_bf16_stage1(
     const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* r_cur, const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
     const __nv_bfloat16* k_stage, const __nv_bfloat16* v_stage,
     const int32_t* d_seq_block_tables, int max_global_pages, size_t swa_seq_stride,
@@ -6502,13 +6544,14 @@ void launch_multiseq_spec_attn_bf16_stage1(
     dim3 grid(B_KV_HEADS, max_splits, B);
     int threads = max_l_gt4 ? 192 : 96;
     multiseq_spec_attn_bf16_stage1_kernel<4><<<grid, threads, 0, stream>>>(
-        q, rel_bias, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
+        q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
         swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
         is_swa, max_splits, B, partial_out, partial_m, partial_l);
 }
 
 void launch_multiseq_spec_attn_kv12s_stage1(
     const __nv_bfloat16* q, const float* rel_bias,
+    const __nv_bfloat16* r_cur, const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
     const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
     const __nv_bfloat16* k_stage, const __nv_bfloat16* v_stage,
@@ -6522,7 +6565,7 @@ void launch_multiseq_spec_attn_kv12s_stage1(
     dim3 grid(B_KV_HEADS, max_splits, B);
     (void)max_l_gt4;
     multiseq_spec_attn_kv12s_stage1_kernel<4><<<grid, 256, 0, stream>>>(
-        q, rel_bias, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+        q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
         d_seq_block_tables, max_global_pages,
         d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
         max_splits, B, partial_out, partial_m, partial_l);

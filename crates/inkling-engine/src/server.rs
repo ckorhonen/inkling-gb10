@@ -11,6 +11,7 @@
 
 use crate::runtime::{InklingEngineRuntime, RollingSuffixMatcher, StreamGenResult};
 use crate::scheduler::MultiLoraScheduler;
+use crate::vision::{self, PreprocessedImage};
 use anyhow::Result;
 use inkling_core::budget::{MemoryBudgetPlan, MemoryBudgetRequest};
 use inkling_core::config::Inkling2Config;
@@ -1194,6 +1195,7 @@ enum GenEvent {
 
 struct GenJob {
     prompt_ids: Vec<u32>,
+    vision: Option<Vec<(PreprocessedImage, usize)>>,
     max_tokens: usize,
     adapter_slot: i32,
     ignore_eos: bool,
@@ -1270,6 +1272,7 @@ fn engine_worker(
         adapter_slot: i32,
         adapter_id: Option<u32>,
         prompt_ids: Vec<u32>,
+        vision: Option<Vec<(PreprocessedImage, usize)>>,
         prefill_pos: usize,
         max_tokens: usize,
         ignore_eos: bool,
@@ -1378,7 +1381,13 @@ fn engine_worker(
 
         // Zero-regression C=1 fast path: when only ONE request is active/queued, run
         // yieldable DDTree + SAM-256 + prefix-cache! Never yield when max_concurrent_seqs < 2.
-        if active.is_empty() && prefilling.is_empty() && pending_gen.len() == 1 && pending_lp.is_empty() {
+        // Vision requests bypass the solo prefix-cache fast path so they always go through prefill overrides.
+        if active.is_empty()
+            && prefilling.is_empty()
+            && pending_gen.len() == 1
+            && pending_lp.is_empty()
+            && pending_gen.front().is_some_and(|j| j.vision.is_none())
+        {
             let job = pending_gen.pop_front().unwrap();
             let event_tx = job.event_tx.clone();
             let closed_tok = Arc::clone(&job.client_closed);
@@ -1655,6 +1664,7 @@ fn engine_worker(
                 adapter_slot: job.adapter_slot,
                 adapter_id,
                 prompt_ids: job.prompt_ids,
+                vision: job.vision,
                 prefill_pos: 0,
                 max_tokens: job.max_tokens,
                 ignore_eos: job.ignore_eos,
@@ -2155,7 +2165,13 @@ fn engine_worker(
                     break;
                 }
                 let n = pf.prompt_ids.len();
-                if pf.adapter_slot != -1 || pf.prefill_pos != 0 || pf.max_tokens == 0 || n < 18 || n > 513 {
+                if pf.adapter_slot != -1
+                    || pf.vision.is_some()
+                    || pf.prefill_pos != 0
+                    || pf.max_tokens == 0
+                    || n < 18
+                    || n > 513
+                {
                     break;
                 }
                 let sl = n - 1;
@@ -2303,18 +2319,47 @@ fn engine_worker(
             let mut pf_err: Option<String> = None;
             let mut ready_first: Option<u32> = None;
 
-            if use_ms_spec {
+            let has_vision = pf.vision.is_some();
+            if let Some(ref imgs) = pf.vision {
+                let patch_refs: Vec<&[f32]> = imgs.iter().map(|(im, _)| im.patches.as_slice()).collect();
+                let gh: Vec<i32> = imgs.iter().map(|(im, _)| im.grid_h_tok as i32).collect();
+                let gw: Vec<i32> = imgs.iter().map(|(im, _)| im.grid_w_tok as i32).collect();
+                let sp: Vec<i32> = imgs.iter().map(|(_, p)| *p as i32).collect();
+                if let Err(e) = rt.gpu.set_vision_overrides_from_images(pf.seq_slot, &patch_refs, &gh, &gw, &sp) {
+                    pf_err = Some(format!("vision encode failed: {}", e));
+                }
+            }
+
+            if pf_err.is_none() && use_ms_spec {
                 // Preserve exact sequential decode arithmetic for short prompt tails (<= 16 tokens)
-                // while still injecting 4-tap drafter context for every prompt token [0..n).
-                if n.saturating_sub(pf.prefill_pos) >= 17 {
+                // while still injecting 4-tap drafter context for every prompt token within drafter_ctx_cap.
+                // Vision prompts always prefill ALL 0..n-1 tokens via prefill_seq_chunk_ex so every image token
+                // receives its post-RMSNorm embedding override!
+                if has_vision && pf.prefill_pos < n - 1 {
                     let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
                     let end = pf.prefill_pos + chunk;
+                    let inj = end <= rt.drafter_ctx_cap;
                     if let Err(e) = rt.gpu.prefill_seq_chunk_ex(
                         pf.seq_slot,
                         &pf.prompt_ids[pf.prefill_pos..end],
                         pf.prefill_pos,
                         pf.adapter_slot,
-                        true,
+                        inj,
+                    ) {
+                        pf_err = Some(e.to_string());
+                    } else {
+                        pf.prefill_pos = end;
+                    }
+                } else if n.saturating_sub(pf.prefill_pos) >= 17 {
+                    let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
+                    let end = pf.prefill_pos + chunk;
+                    let inj = end <= rt.drafter_ctx_cap;
+                    if let Err(e) = rt.gpu.prefill_seq_chunk_ex(
+                        pf.seq_slot,
+                        &pf.prompt_ids[pf.prefill_pos..end],
+                        pf.prefill_pos,
+                        pf.adapter_slot,
+                        inj,
                     ) {
                         pf_err = Some(e.to_string());
                     } else {
@@ -2326,6 +2371,7 @@ fn engine_worker(
                         if pf.client_closed.load(Ordering::Acquire) {
                             break;
                         }
+                        let inj_tok = pf.prefill_pos + 1 <= rt.drafter_ctx_cap;
                         if let Err(e) = rt.gpu.forward_multi_seq_spec(
                             &[pf.prompt_ids[pf.prefill_pos]],
                             &[pf.seq_slot],
@@ -2339,7 +2385,7 @@ fn engine_worker(
                             pf_err = Some(e.to_string());
                             break;
                         }
-                        if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], true) {
+                        if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], inj_tok) {
                             pf_err = Some(e.to_string());
                             break;
                         }
@@ -2351,6 +2397,7 @@ fn engine_worker(
                 // so short concurrent prompts (C4/C8 barriers) do not pay an extra decode-interleave round!
                 if pf_err.is_none() && !pf.client_closed.load(Ordering::Acquire) && pf.prefill_pos == n - 1 {
                     let mut first = [0u32; 1];
+                    let inj_last = n <= rt.drafter_ctx_cap;
                     if let Err(e) = rt.gpu.forward_multi_seq_spec(
                         &[pf.prompt_ids[n - 1]],
                         &[pf.seq_slot],
@@ -2362,13 +2409,13 @@ fn engine_worker(
                         Some(&mut first),
                     ) {
                         pf_err = Some(e.to_string());
-                    } else if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], true) {
+                    } else if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], inj_last) {
                         pf_err = Some(e.to_string());
                     } else {
                         ready_first = Some(first[0]);
                     }
                 }
-            } else if n.saturating_sub(pf.prefill_pos) >= 17 {
+            } else if pf_err.is_none() && (has_vision || n.saturating_sub(pf.prefill_pos) >= 17) {
                 let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
                 let end = pf.prefill_pos + chunk;
                 if let Err(e) = rt.gpu.prefill_seq_chunk(
@@ -2396,7 +2443,7 @@ fn engine_worker(
                         }
                     }
                 }
-            } else {
+            } else if pf_err.is_none() {
                 let mut steps = 0usize;
                 while pf.prefill_pos < n - 1 && steps < tail_cap {
                     if pf.client_closed.load(Ordering::Acquire) {
@@ -2433,6 +2480,9 @@ fn engine_worker(
                 }
             }
 
+            if has_vision {
+                rt.gpu.clear_vision_overrides();
+            }
             if let Some(msg) = pf_err {
                 let _ = sched.finish_sequence(pf.seq_id);
                 let _ = pf.event_tx.send(GenEvent::Error(msg.clone()));
@@ -2533,6 +2583,7 @@ impl std::fmt::Display for DispatchErr {
 fn dispatch_generation(
     tx: &mpsc::SyncSender<EngineMsg>,
     prompt_ids: &[u32],
+    vision: Option<Vec<(PreprocessedImage, usize)>>,
     max_tokens: usize,
     slot: i32,
     ignore_eos: bool,
@@ -2544,6 +2595,7 @@ fn dispatch_generation(
     let _closed_guard = ClientClosedGuard(Arc::clone(&client_closed));
     match tx.try_send(EngineMsg::Generate(GenJob {
         prompt_ids: prompt_ids.to_vec(),
+        vision,
         max_tokens,
         adapter_slot: slot,
         ignore_eos,
@@ -2795,6 +2847,7 @@ fn handle_client(
                 match dispatch_generation(
                     &tx,
                     &prompt_ids,
+                    None,
                     req.max_tokens,
                     slot,
                     req.ignore_eos,
@@ -2848,6 +2901,7 @@ fn handle_client(
                 match dispatch_generation(
                     &tx,
                     &prompt_ids,
+                    None,
                     req.max_tokens,
                     slot,
                     req.ignore_eos,
@@ -2897,6 +2951,24 @@ fn handle_client(
             );
 
             let force_text_prefix = should_force_no_think_text_prefix(&req);
+            let image_urls = vision::extract_image_urls_from_messages(&req.messages);
+            let mut decoded_images: Vec<PreprocessedImage> = Vec::with_capacity(image_urls.len());
+            for u in &image_urls {
+                let raw = match vision::decode_data_url(u) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": e.to_string()}));
+                        return;
+                    }
+                };
+                match vision::preprocess_image_bytes(&raw) {
+                    Ok(im) => decoded_images.push(im),
+                    Err(e) => {
+                        let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": e.to_string()}));
+                        return;
+                    }
+                }
+            }
             let mut rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, false);
             if force_text_prefix {
                 rendered.push_str("<|message_model|><|content_text|>");
@@ -2905,7 +2977,33 @@ fn handle_client(
                 let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "tokenization failed"}));
                 return;
             };
-            let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+            let (prompt_ids, vision_payload): (Vec<u32>, Option<Vec<(PreprocessedImage, usize)>>) =
+                if decoded_images.is_empty() {
+                    (enc.get_ids().to_vec(), None)
+                } else {
+                    let mut expanded = Vec::with_capacity(enc.get_ids().len() + decoded_images.iter().map(|im| im.num_tokens()).sum::<usize>());
+                    let mut img_iter = decoded_images.into_iter();
+                    let mut vis_list = Vec::with_capacity(image_urls.len());
+                    for &tok in enc.get_ids() {
+                        if tok == vision::IMAGE_TOKEN_ID {
+                            let Some(im) = img_iter.next() else {
+                                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "image placeholder count exceeds provided images"}));
+                                return;
+                            };
+                            let start = expanded.len();
+                            let nt = im.num_tokens();
+                            expanded.resize(start + nt, vision::IMAGE_TOKEN_ID);
+                            vis_list.push((im, start));
+                        } else {
+                            expanded.push(tok);
+                        }
+                    }
+                    if img_iter.next().is_some() {
+                        let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "provided more images than image placeholders"}));
+                        return;
+                    }
+                    (expanded, Some(vis_list))
+                };
             if let Err(msg) = validate_prompt_token_ids(&prompt_ids) {
                 let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
                 return;
@@ -3011,6 +3109,7 @@ fn handle_client(
                 match dispatch_generation(
                     &tx,
                     &prompt_ids,
+                    vision_payload,
                     max_tokens,
                     slot,
                     req.ignore_eos,
@@ -3083,6 +3182,7 @@ fn handle_client(
                 match dispatch_generation(
                     &tx,
                     &prompt_ids,
+                    vision_payload,
                     max_tokens,
                     slot,
                     req.ignore_eos,

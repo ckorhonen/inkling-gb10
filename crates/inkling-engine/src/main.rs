@@ -3,6 +3,7 @@
 mod runtime;
 mod scheduler;
 mod server;
+mod vision;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};

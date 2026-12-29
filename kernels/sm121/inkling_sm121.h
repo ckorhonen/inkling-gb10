@@ -516,6 +516,60 @@ int inkling_runtime_prefill_chunk_logprobs(
     int adapter_slot,
     float* out_logprobs_host
 );
+
+// Native BF16 Inkling-2-Mini vision tower (422 tensors, ~636.5 MB)
+typedef struct {
+    const void* ln1_w;
+    const void* ln1_b;
+    const void* q_w;
+    const void* q_b;
+    const void* k_w;
+    const void* k_b;
+    const void* v_w;
+    const void* v_b;
+    const void* o_w;
+    const void* o_b;
+    const void* ls1;
+    const void* ln2_w;
+    const void* ln2_b;
+    const void* fc1_w;
+    const void* fc1_b;
+    const void* fc2_w;
+    const void* fc2_b;
+    const void* ls2;
+} InklingVisionLayerUpload;
+
+typedef struct {
+    const void* patch_embed_w;
+    const void* pos_embed;
+    const void* class_embed;
+    const void* cls_pos_embed;
+    const void* ln_pre_w;
+    const void* ln_pre_b;
+    InklingVisionLayerUpload layers[23];
+    const void* proj_in_w;
+    const void* proj_out_w;
+} InklingVisionUpload;
+
+int inkling_runtime_upload_vision(void* handle, const InklingVisionUpload* up);
+int inkling_runtime_has_vision(void* handle);
+int inkling_runtime_set_vision_overrides_from_images(
+    void* handle,
+    int seq_slot,
+    int num_images,
+    const float* const* patches_host,
+    const int32_t* grid_h_tok_host,
+    const int32_t* grid_w_tok_host,
+    const int32_t* prompt_start_pos_host
+);
+void inkling_runtime_clear_vision_overrides(void* handle);
+int inkling_runtime_encode_vision_debug(
+    void* handle,
+    const float* patches_host,
+    int grid_h_tok,
+    int grid_w_tok,
+    uint16_t* out_bf16_host
+);
 void inkling_runtime_destroy(void* handle);
 
 #ifdef __cplusplus

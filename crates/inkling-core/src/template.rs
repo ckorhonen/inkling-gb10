@@ -284,6 +284,7 @@ pub fn render_chat_template(
                                     || ptype == "input_image"
                                     || ptype == "image_url"
                                 {
+                                    parts.push_str(&rtok);
                                     parts.push_str(
                                         "<|content_image|><|unused_200054|><|end_message|>",
                                     );

@@ -2180,6 +2180,73 @@ impl InklingEngineRuntime {
             t0.elapsed().as_secs_f64()
         );
 
+        // R227: Auto-load native BF16 Inkling2Vision tower (422 tensors, 636.5 MB) when present.
+        if st.tensor_bytes("model.visual.proj_out.weight").is_ok() {
+            let tv0 = Instant::now();
+            let mut vis_layers = [inkling_cuda::VisionLayerUploadRaw {
+                ln1_w: std::ptr::null(),
+                ln1_b: std::ptr::null(),
+                q_w: std::ptr::null(),
+                q_b: std::ptr::null(),
+                k_w: std::ptr::null(),
+                k_b: std::ptr::null(),
+                v_w: std::ptr::null(),
+                v_b: std::ptr::null(),
+                o_w: std::ptr::null(),
+                o_b: std::ptr::null(),
+                ls1: std::ptr::null(),
+                ln2_w: std::ptr::null(),
+                ln2_b: std::ptr::null(),
+                fc1_w: std::ptr::null(),
+                fc1_b: std::ptr::null(),
+                fc2_w: std::ptr::null(),
+                fc2_b: std::ptr::null(),
+                ls2: std::ptr::null(),
+            }; 23];
+            let ptr = |name: &str| -> Result<*const std::ffi::c_void> {
+                Ok(st.tensor_bytes(name)?.as_ptr() as *const std::ffi::c_void)
+            };
+            for l in 0..23 {
+                let p = format!("model.visual.backbone.layers.{}", l);
+                vis_layers[l] = inkling_cuda::VisionLayerUploadRaw {
+                    ln1_w: ptr(&format!("{}.ln_1.weight", p))?,
+                    ln1_b: ptr(&format!("{}.ln_1.bias", p))?,
+                    q_w: ptr(&format!("{}.self_attn.q_proj.weight", p))?,
+                    q_b: ptr(&format!("{}.self_attn.q_proj.bias", p))?,
+                    k_w: ptr(&format!("{}.self_attn.k_proj.weight", p))?,
+                    k_b: ptr(&format!("{}.self_attn.k_proj.bias", p))?,
+                    v_w: ptr(&format!("{}.self_attn.v_proj.weight", p))?,
+                    v_b: ptr(&format!("{}.self_attn.v_proj.bias", p))?,
+                    o_w: ptr(&format!("{}.self_attn.out_proj.weight", p))?,
+                    o_b: ptr(&format!("{}.self_attn.out_proj.bias", p))?,
+                    ls1: ptr(&format!("{}.ls_1.gamma", p))?,
+                    ln2_w: ptr(&format!("{}.ln_2.weight", p))?,
+                    ln2_b: ptr(&format!("{}.ln_2.bias", p))?,
+                    fc1_w: ptr(&format!("{}.mlp.c_fc.weight", p))?,
+                    fc1_b: ptr(&format!("{}.mlp.c_fc.bias", p))?,
+                    fc2_w: ptr(&format!("{}.mlp.c_proj.weight", p))?,
+                    fc2_b: ptr(&format!("{}.mlp.c_proj.bias", p))?,
+                    ls2: ptr(&format!("{}.ls_2.gamma", p))?,
+                };
+            }
+            let up = inkling_cuda::VisionUploadRaw {
+                patch_embed_w: ptr("model.visual.backbone.embeddings.patch_embedding.weight")?,
+                pos_embed: ptr("model.visual.backbone.embeddings.position_embedding")?,
+                class_embed: ptr("model.visual.backbone.embeddings.class_embedding")?,
+                cls_pos_embed: ptr("model.visual.backbone.embeddings.cls_position_embedding")?,
+                ln_pre_w: ptr("model.visual.backbone.ln_pre.weight")?,
+                ln_pre_b: ptr("model.visual.backbone.ln_pre.bias")?,
+                layers: vis_layers,
+                proj_in_w: ptr("model.visual.proj_in.weight")?,
+                proj_out_w: ptr("model.visual.proj_out.weight")?,
+            };
+            gpu.upload_vision(&up)?;
+            eprintln!(
+                "[VISION] Loaded 422 native BF16 Inkling2Vision tensors (636.5 MB) in {:.2}s",
+                tv0.elapsed().as_secs_f64()
+            );
+        }
+
         let digit_codec = DigitCodec::from_tokenizer(&tokenizer);
         eprintln!(
             "[LOAD] Built DigitCodec with {} pure-ASCII 1..3-digit tokens",
@@ -2655,11 +2722,12 @@ impl InklingEngineRuntime {
         let mut pos = start_pos;
         while end_pos.saturating_sub(pos) >= 64 {
             let chunk = (end_pos - pos).min(pf_max_chunk());
+            let inj = inject_dflash_ctx && (pos + chunk <= self.drafter_ctx_cap);
             if let Err(e) = self.gpu.prefill_chunk(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
                 adapter_slot,
-                inject_dflash_ctx,
+                inj,
             ) {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
@@ -2668,13 +2736,14 @@ impl InklingEngineRuntime {
         }
         while pos < end_pos {
             let chunk = (end_pos - pos).min(8);
+            let inj = inject_dflash_ctx && (pos + chunk <= self.drafter_ctx_cap);
             if let Err(e) = self.gpu.forward_batch(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
                 adapter_slot,
                 false,
                 false,
-                inject_dflash_ctx,
+                inj,
                 None,
             ) {
                 self.prefix_cache.invalidate_all();
@@ -2745,13 +2814,14 @@ impl InklingEngineRuntime {
         }
 
         let mut argmax = [0u32; 1];
+        let inj_last = inject_dflash_ctx && (n <= self.drafter_ctx_cap);
         if let Err(e) = self.gpu.forward_batch(
             &prompt_tokens[n - 1..n],
             n - 1,
             adapter_slot,
             true,
             false,
-            inject_dflash_ctx,
+            inj_last,
             Some(&mut argmax),
         ) {
             self.prefix_cache.invalidate_all();
@@ -3020,10 +3090,9 @@ impl InklingEngineRuntime {
                 }
             }
 
-            // Fail-safe guard: legacy 3-layer drafter cannot safely attend past its allocated ctx_cap.
-            let legacy_drafter_oob =
-                !is_v5 && (self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap);
-            if !used_sam && !legacy_drafter_oob {
+            // Fail-safe guard: never attend drafter past its allocated ctx_cap (v3 or v5).
+            let drafter_oob = self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap;
+            if !used_sam && !drafter_oob {
                 used_draft = true;
                 if ddtree_active {
                     match self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes()) {

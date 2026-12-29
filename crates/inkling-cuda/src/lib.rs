@@ -480,7 +480,63 @@ extern "C" {
         adapter_slot: i32,
         out_logprobs_host: *mut f32,
     ) -> i32;
+    fn inkling_runtime_upload_vision(handle: *mut c_void, up: *const VisionUploadRaw) -> i32;
+    fn inkling_runtime_has_vision(handle: *mut c_void) -> i32;
+    fn inkling_runtime_set_vision_overrides_from_images(
+        handle: *mut c_void,
+        seq_slot: i32,
+        num_images: i32,
+        patches_host: *const *const f32,
+        grid_h_tok_host: *const i32,
+        grid_w_tok_host: *const i32,
+        prompt_start_pos_host: *const i32,
+    ) -> i32;
+    fn inkling_runtime_clear_vision_overrides(handle: *mut c_void);
+    fn inkling_runtime_encode_vision_debug(
+        handle: *mut c_void,
+        patches_host: *const f32,
+        grid_h_tok: i32,
+        grid_w_tok: i32,
+        out_bf16_host: *mut u16,
+    ) -> i32;
     fn inkling_runtime_destroy(handle: *mut c_void);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VisionLayerUploadRaw {
+    pub ln1_w: *const std::ffi::c_void,
+    pub ln1_b: *const std::ffi::c_void,
+    pub q_w: *const std::ffi::c_void,
+    pub q_b: *const std::ffi::c_void,
+    pub k_w: *const std::ffi::c_void,
+    pub k_b: *const std::ffi::c_void,
+    pub v_w: *const std::ffi::c_void,
+    pub v_b: *const std::ffi::c_void,
+    pub o_w: *const std::ffi::c_void,
+    pub o_b: *const std::ffi::c_void,
+    pub ls1: *const std::ffi::c_void,
+    pub ln2_w: *const std::ffi::c_void,
+    pub ln2_b: *const std::ffi::c_void,
+    pub fc1_w: *const std::ffi::c_void,
+    pub fc1_b: *const std::ffi::c_void,
+    pub fc2_w: *const std::ffi::c_void,
+    pub fc2_b: *const std::ffi::c_void,
+    pub ls2: *const std::ffi::c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VisionUploadRaw {
+    pub patch_embed_w: *const std::ffi::c_void,
+    pub pos_embed: *const std::ffi::c_void,
+    pub class_embed: *const std::ffi::c_void,
+    pub cls_pos_embed: *const std::ffi::c_void,
+    pub ln_pre_w: *const std::ffi::c_void,
+    pub ln_pre_b: *const std::ffi::c_void,
+    pub layers: [VisionLayerUploadRaw; 23],
+    pub proj_in_w: *const std::ffi::c_void,
+    pub proj_out_w: *const std::ffi::c_void,
 }
 
 /// Safe Rust wrapper around the resident `sm_121a` 48-visit Inkling-2-Mini GPU runtime.
@@ -494,6 +550,105 @@ pub struct GpuRuntime {
 unsafe impl Send for GpuRuntime {}
 
 impl GpuRuntime {
+    pub fn upload_vision(&mut self, up: &VisionUploadRaw) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let rc = unsafe { inkling_runtime_upload_vision(self.handle, up as *const _) };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = up;
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        #[cfg(has_cuda_sm121)]
+        {
+            unsafe { inkling_runtime_has_vision(self.handle) != 0 }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            false
+        }
+    }
+
+    pub fn set_vision_overrides_from_images(
+        &mut self,
+        seq_slot: i32,
+        patches: &[&[f32]],
+        grid_h_tok: &[i32],
+        grid_w_tok: &[i32],
+        prompt_start_pos: &[i32],
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let n = patches.len();
+            if n == 0 {
+                unsafe { inkling_runtime_clear_vision_overrides(self.handle) };
+                return Ok(());
+            }
+            if grid_h_tok.len() != n || grid_w_tok.len() != n || prompt_start_pos.len() != n {
+                return Err(CudaError::InvalidArgument);
+            }
+            let ptrs: Vec<*const f32> = patches.iter().map(|s| s.as_ptr()).collect();
+            let rc = unsafe {
+                inkling_runtime_set_vision_overrides_from_images(
+                    self.handle,
+                    seq_slot,
+                    n as i32,
+                    ptrs.as_ptr(),
+                    grid_h_tok.as_ptr(),
+                    grid_w_tok.as_ptr(),
+                    prompt_start_pos.as_ptr(),
+                )
+            };
+            map_cuda_rc(rc)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slot, patches, grid_h_tok, grid_w_tok, prompt_start_pos);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
+    pub fn clear_vision_overrides(&mut self) {
+        #[cfg(has_cuda_sm121)]
+        unsafe {
+            inkling_runtime_clear_vision_overrides(self.handle);
+        }
+    }
+
+    pub fn encode_vision_debug(
+        &mut self,
+        patches: &[f32],
+        grid_h_tok: i32,
+        grid_w_tok: i32,
+    ) -> Result<Vec<u16>, CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let nt = (grid_h_tok * grid_w_tok) as usize;
+            let mut out = vec![0u16; nt * 2304];
+            let rc = unsafe {
+                inkling_runtime_encode_vision_debug(
+                    self.handle,
+                    patches.as_ptr(),
+                    grid_h_tok,
+                    grid_w_tok,
+                    out.as_mut_ptr(),
+                )
+            };
+            map_cuda_rc(rc)?;
+            Ok(out)
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (patches, grid_h_tok, grid_w_tok);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
     pub fn create(max_global_pages: i32, max_lora_slots: i32) -> Result<Self, CudaError> {
         Self::create_ex(max_global_pages, max_lora_slots, true, false)
     }
