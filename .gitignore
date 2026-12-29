@@ -1,0 +1,28 @@
+# Build artifacts
+/target
+**/target
+*.o
+*.a
+*.so
+*.dylib
+*.ptx
+*.cubin
+*.out
+
+# Model weights & checkpoints (NEVER commit weights or secrets)
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.ilora
+*.ckpt
+*.onnx
+
+# Logs & scratch
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+.env
+.env.*

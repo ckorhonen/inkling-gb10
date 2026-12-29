@@ -1,0 +1,29 @@
+inkling-gb10
+Copyright 2026 Chris Korhonen
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at http://www.apache.org/licenses/LICENSE-2.0 (also in LICENSE).
+
+This project is designed to serve and credit the following upstream models,
+draft checkpoints, and published techniques (no endorsement implied):
+
+  - Thinking Machines Lab, Inkling-2-Mini (Apache-2.0)
+    https://huggingface.co/thinkingmachines/Inkling-2-Mini
+
+  - Diffbot, Inkling-2-Mini-DFlash2-DGX-Spark / t5a drafter (Apache-2.0)
+    https://huggingface.co/diffbot/Inkling-2-Mini-DFlash2-DGX-Spark
+    (derived from Cameron Basham's Inkling-2-Mini-DFlash2-Global L13)
+
+  - Inco AI, Inkling-2-Mini-DFlash2 (Apache-2.0)
+    https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
+
+  - z-lab, DFlash block-diffusion speculative decoding
+    https://github.com/z-lab/dflash
+
+  - Andy Shu (@blaesus), dsgb10 / PICO 12-bit exact exponent-palette coding
+    concept (MIT)
+    https://github.com/blaesus/dsgb10
+
+Model weights and draft checkpoints are not redistributed in this repository.
+Users must obtain them separately under their respective licenses.

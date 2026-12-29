@@ -1,0 +1,19 @@
+[package]
+name = "inkling-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "inkling-gb10"
+path = "src/main.rs"
+
+[dependencies]
+inkling-core = { path = "../inkling-core" }
+inkling-weights = { path = "../inkling-weights" }
+inkling-cuda = { path = "../inkling-cuda" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
