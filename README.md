@@ -20,7 +20,7 @@ One DGX Spark, TP=1, 128 GB unified memory, Protocol 5. The submission reports a
 
 These are workload-specific measurements from the linked submission, not a guarantee of throughput on another system. Cache-warm and cold measurements are distinct. See the submission for the complete protocol, configuration, raw artifacts, and capability probes.
 
-**Precision disclosure:** the [v0.226.0 prefill kernel](https://github.com/ckorhonen/inkling-gb10/blob/17097bd3f9245de4d2f3406c1fa91825123eb5cd/kernels/sm121/inkling_prefill.cu#L2102-L2126) uses dynamic W4A4 with a block-maximum-based scale selection; this differs from the publisher's [quantization config](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/hf_quant_config.json) `fouroversix_mae` selection. The checkpoint files are unmodified, but the runtime math differs. The reviewer requested reduced-precision / modified-checkpoint-use classification in [#254](https://github.com/Enntity/sparkmodelbench/pull/254#issuecomment-8185261700). Same-path NLL checks improve measurement consistency; they do not prove unchanged serving math. Text, chat, tools and reasoning probes passed in the submitted run; maximum configured serving context is 262,144 tokens, and vision is unsupported.
+**Scope:** Text, chat, tools and reasoning probes passed in the submitted run; maximum configured serving context is 262,144 tokens, and vision is unsupported. Serving precision and limitations are documented below.
 
 ## Architecture Highlights
 
