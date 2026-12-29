@@ -24,6 +24,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
+#include <atomic>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1352,6 +1353,7 @@ struct LoraSlotGpu {
 struct InklingRuntimeHandle {
     cudaStream_t stream;
     cublasHandle_t cublas;
+    void* d_cublas_ws;
     PrefillScratch* pf_scratch; // lazily allocated on first prefill_chunk call (0 RAM for short runs!)
     TcMoeSmallScratch* tc_moe_scratch; // R210: pre-allocated CUDA-Graph-safe Grouped TC MoE scratch (M <= 64)
     int tc_moe_min_m;                  // R213b: INKLING_TC_MOE_MIN_M (default 48, 4/4 diff=None)
@@ -1900,6 +1902,18 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     cublasCreate(&rt->cublas);
     cublasSetStream(rt->cublas, rt->stream);
     cublasSetMathMode(rt->cublas, CUBLAS_DEFAULT_MATH);
+    {
+        constexpr size_t kWsBytes = 32ULL * 1024 * 1024;
+        if (cudaMalloc(&rt->d_cublas_ws, kWsBytes) == cudaSuccess) {
+            if (cublasSetWorkspace(rt->cublas, rt->d_cublas_ws, kWsBytes) != CUBLAS_STATUS_SUCCESS) {
+                cudaFree(rt->d_cublas_ws);
+                rt->d_cublas_ws = nullptr;
+            }
+        } else {
+            cudaGetLastError();
+            rt->d_cublas_ws = nullptr;
+        }
+    }
     rt->pf_scratch = nullptr;
     rt->max_global_pages = max_global_pages;
     rt->max_lora_slots = max_lora_slots;
@@ -2955,6 +2969,7 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     if (rt->d_vis_pos) cudaFree(rt->d_vis_pos);
     if (rt->tc_moe_scratch) inkling::tc_moe_small_scratch_destroy(rt->tc_moe_scratch);
     if (rt->cublas) cublasDestroy(rt->cublas);
+    if (rt->d_cublas_ws) cudaFree(rt->d_cublas_ws);
     cudaStreamDestroy(rt->stream);
     delete[] rt->lora_slots;
     delete rt;
@@ -3553,8 +3568,8 @@ extern "C" int inkling_runtime_forward_batch(
         launch_snap_kv12s_spill_cnt_all8(live_ptrs, snap_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
     }
 
-    // R15/R211: CUDA Graph caching for ALL 15 widths M in {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128}!
-    bool use_graph = (M >= 1 && M <= 6) || (M == 8) || (M == 12) || (M == 16) || (M == 24) || (M == 32) || (M == 48) || (M == 64) || (M == 96) || (M == 128);
+    // R15/R211/R228: CUDA Graph caching for ALL 17 widths M in {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256}!
+    bool use_graph = (M >= 1 && M <= 6) || (M == 8) || (M == 12) || (M == 16) || (M == 24) || (M == 32) || (M == 48) || (M == 64) || (M == 96) || (M == 128) || (M == 192) || (M == 256);
     if (use_graph) {
         auto key = std::make_tuple(M, adapter_slot, split_bucket, swa_split_bucket, compute_logits, capture_sconv_hist, rt->inplace_merged_slot);
         auto it = rt->graph_cache.find(key);
@@ -4553,8 +4568,19 @@ static int pf_run_visit(
             size_t swa_seq_off = (size_t)seq_slot * RT_SWA_RING * RT_KV_DIM;
             __nv_bfloat16* swa_k = rt->swa_k_ring[l_slot] + swa_seq_off;
             __nv_bfloat16* swa_v = rt->swa_v_ring[l_slot] + swa_seq_off;
-            for (int sub = 0; sub < M; sub += PF_SWA_SUBTILE) {
-                int sub_m = (M - sub < PF_SWA_SUBTILE) ? (M - sub) : PF_SWA_SUBTILE;
+            static std::atomic<int> swa_sub_a{-1};
+            int swa_sub = swa_sub_a.load(std::memory_order_relaxed);
+            if (swa_sub < 0) {
+                const char* ev = getenv("INKLING_PF_SWA_SUBTILE");
+                int v = (ev && ev[0]) ? atoi(ev) : 768;
+                v = (v < 64) ? 64 : ((v > PF_SWA_SUBTILE) ? PF_SWA_SUBTILE : v);
+                v = (v / 64) * 64;
+                if (v < 64) v = 64;
+                swa_sub = v;
+                swa_sub_a.store(swa_sub, std::memory_order_relaxed);
+            }
+            for (int sub = 0; sub < M; sub += swa_sub) {
+                int sub_m = (M - sub < swa_sub) ? (M - sub) : swa_sub;
                 int sub_pos = pos_base + sub;
                 launch_pf_write_kv_swa_subtile(
                     pf->d_k_conv + (size_t)sub * RT_KV_DIM,
@@ -4677,6 +4703,10 @@ static int prefill_chunk_impl(
     if (!rt->pf_scratch) {
         rt->pf_scratch = prefill_scratch_create();
         if (!rt->pf_scratch) return -3;
+        const char* dis_pw = getenv("INKLING_DISABLE_PREWARM");
+        if (!(dis_pw && dis_pw[0] == '1' && dis_pw[1] == '\0')) {
+            pf_prewarm_cublas(rt->cublas, rt->pf_scratch, rt->stream);
+        }
     }
     if (rt->l2_persist_win_bytes > 0) {
         cudaStreamAttrValue attr{};
@@ -5133,6 +5163,10 @@ extern "C" int inkling_runtime_prefill_short_batch(
     if (!rt->pf_scratch) {
         rt->pf_scratch = prefill_scratch_create();
         if (!rt->pf_scratch) return -3;
+        const char* dis_pw = getenv("INKLING_DISABLE_PREWARM");
+        if (!(dis_pw && dis_pw[0] == '1' && dis_pw[1] == '\0')) {
+            pf_prewarm_cublas(rt->cublas, rt->pf_scratch, rt->stream);
+        }
     }
     if (rt->l2_persist_win_bytes > 0) {
         cudaStreamAttrValue attr{};

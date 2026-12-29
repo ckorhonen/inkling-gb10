@@ -17,6 +17,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
+#include <atomic>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1403,9 +1404,9 @@ static bool d5_draft_nvfp4_enabled() {
 
 static bool d5_draft_all_nvfp4_enabled() {
     const char* env = getenv("INKLING_DFLASH2_ALL_NVFP4");
-    if (!env || !env[0]) return false;
-    return (strcmp(env, "1") == 0 || strcasecmp(env, "on") == 0 ||
-            strcasecmp(env, "true") == 0 || strcasecmp(env, "yes") == 0);
+    if (!env || !env[0]) return true;
+    return !(strcmp(env, "0") == 0 || strcasecmp(env, "off") == 0 ||
+             strcasecmp(env, "false") == 0 || strcasecmp(env, "no") == 0);
 }
 
 static int d5_hot_vocab_cap() {
@@ -4120,7 +4121,7 @@ __global__ void d5_gather_draft_hidden_batch_kernel(
 }
 
 template <int B_TILE>
-__global__ __launch_bounds__(256, 2) void d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel(
+__global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel(
     const __half* __restrict__ x_h,
     int B_act,
     const uint8_t* __restrict__ hot_fp4,
@@ -4395,14 +4396,33 @@ static void d5_emit_draft_batch_graph_body(
         df->b_norm, df->b_h_draft, df->use_nvfp4 ? df->b_h_draft_h : nullptr, B);
 
     if (df->use_nvfp4) {
-        for (int b0 = 0; b0 < B; b0 += 2) {
-            int ch = (B - b0 < 2) ? (B - b0) : 2;
-            d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel<2><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
-                df->b_h_draft_h + (size_t)b0 * D5_DRAFT_POS * D5_HIDDEN, ch,
-                df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
-                df->hot_vocab_n, D5_HIDDEN,
-                df->b_topk_s1_vals + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK,
-                df->b_topk_s1_ids + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+        static std::atomic<int> btile_a{-1};
+        int btile = btile_a.load(std::memory_order_relaxed);
+        if (btile < 0) {
+            const char* ev = getenv("INKLING_D5_HEAD_BTILE");
+            btile = (ev && ev[0] == '4' && ev[1] == '\0') ? 4 : 2;
+            btile_a.store(btile, std::memory_order_relaxed);
+        }
+        if (btile == 4 && B >= 3) {
+            for (int b0 = 0; b0 < B; b0 += 4) {
+                int ch = (B - b0 < 4) ? (B - b0) : 4;
+                d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel<4><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+                    df->b_h_draft_h + (size_t)b0 * D5_DRAFT_POS * D5_HIDDEN, ch,
+                    df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+                    df->hot_vocab_n, D5_HIDDEN,
+                    df->b_topk_s1_vals + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK,
+                    df->b_topk_s1_ids + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+            }
+        } else {
+            for (int b0 = 0; b0 < B; b0 += 2) {
+                int ch = (B - b0 < 2) ? (B - b0) : 2;
+                d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel<2><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+                    df->b_h_draft_h + (size_t)b0 * D5_DRAFT_POS * D5_HIDDEN, ch,
+                    df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+                    df->hot_vocab_n, D5_HIDDEN,
+                    df->b_topk_s1_vals + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK,
+                    df->b_topk_s1_ids + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+            }
         }
     } else {
         for (int b0 = 0; b0 < B; ++b0) {

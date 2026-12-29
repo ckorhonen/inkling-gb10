@@ -61,8 +61,8 @@ pub const GB10_VERIFY_WIDTHS_MS: [(usize, f64); 17] = [
     (192, 110.0),
     (256, 120.0),
 ];
-/// Calibrated Wave 9 (R212) 5-layer `dflash2-v5` draft latency (ms).
-pub const GB10_DRAFT_MS: f64 = 2.9;
+/// Calibrated R228 5-layer all-NVFP4 `dflash2-v5` draft latency (ms, measured avg=2.441 ms).
+pub const GB10_DRAFT_MS: f64 = 2.44;
 /// Expected per-token continuation acceptance probability for verbatim 12-gram SAM hits.
 #[allow(dead_code)]
 pub const SAM_CONTINUE_PROB: f64 = 0.94;
@@ -148,6 +148,18 @@ fn vcap_calibrated_enabled() -> bool {
                 .as_str(),
             "legacy" | "raw" | "0" | "off" | "false"
         )
+    })
+}
+
+#[inline]
+fn spec_min_p1_env() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("INKLING_SPEC_MIN_P1")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.30)
+            .clamp(0.0, 0.95)
     })
 }
 
@@ -1484,6 +1496,10 @@ pub fn select_adaptive_verify_width_specdec_cal(
         } else {
             probs
         };
+        let min_p1 = spec_min_p1_env();
+        if min_p1 > 0.0 && (eff_probs[0] as f64) < min_p1 {
+            return 1;
+        }
         let mut best_m = 1usize;
         let mut best_tps = -1.0f64;
         for &m in &GRAPH_VERIFY_WIDTHS {
@@ -3298,6 +3314,8 @@ impl InklingEngineRuntime {
                 } else {
                     cap_verify_m_for_pos(pos, remaining.min(tn), max_kv_toks)
                 }
+            } else if !used_sam && drafter_oob {
+                1
             } else {
                 let (pos_probs, pos_margins) = if !used_sam {
                     (

@@ -130,7 +130,14 @@ struct PrefillScratch {
     uint8_t* d_inter_fp4;          // [PF_MAX * PF_TOP_K, PF_INTER / 2]
     uint8_t* d_inter_sc;           // [PF_MAX * PF_TOP_K, PF_INTER / 16]
     float* d_inter_rscale;         // [PF_MAX * PF_TOP_K]
+    // R228: Native sm_121a mxf8f6f4 m16n8k32 MXFP8 block-scaled Tensor-Core prefill scratch (~93 MiB total)
+    uint8_t* d_x_fp8;              // [PF_MAX, PF_HIDDEN]
+    uint8_t* d_x_ue8m0;            // [PF_MAX, PF_HIDDEN / 32]
+    uint8_t* d_inter_fp8;          // [PF_MAX * PF_TOP_K, PF_INTER]
+    uint8_t* d_inter_ue8m0;        // [PF_MAX * PF_TOP_K, PF_INTER / 32]
 };
+
+void pf_prewarm_cublas(cublasHandle_t cublas, PrefillScratch* pf, cudaStream_t stream);
 
 int pf_run_moe_layer_pal4(
     cublasHandle_t cublas,

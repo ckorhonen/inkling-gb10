@@ -264,7 +264,7 @@ fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
     if batch_size <= 2 {
         *K_C2.get_or_init(|| parse("INKLING_MS_SPEC_K_C2", 5))
     } else if batch_size <= 4 {
-        *K_C4.get_or_init(|| parse("INKLING_MS_SPEC_K_C4", 2))
+        *K_C4.get_or_init(|| parse("INKLING_MS_SPEC_K_C4", 3))
     } else if batch_size <= 6 {
         *K_C6.get_or_init(|| parse("INKLING_MS_SPEC_K_C6", def_hi))
     } else {
@@ -1257,6 +1257,25 @@ fn engine_worker(
         }
     }
     let _alive_guard = WorkerAliveGuard(worker_alive);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !std::env::var("INKLING_PIN_X925").is_ok_and(|v| v == "0") {
+        // DGX Spark GB10 Grace topology: Cortex-X925 P-cores = 5-9, 15-19 (3.9 GHz)
+        // Cortex-A725 E-cores = 0-4, 10-14 (2.8 GHz). Pin GPU worker to X925 via raw syscall.
+        #[repr(C)]
+        struct CpuSet {
+            bits: [u64; 16],
+        }
+        let mut cs = CpuSet { bits: [0u64; 16] };
+        for cpu in [5usize, 6, 7, 8, 9, 15, 16, 17, 18, 19] {
+            cs.bits[cpu / 64] |= 1u64 << (cpu % 64);
+        }
+        extern "C" {
+            fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
+        }
+        let rc = unsafe { sched_setaffinity(0, std::mem::size_of::<CpuSet>(), &cs) };
+        eprintln!("[WORKER] sched_setaffinity(X925 5-9,15-19) rc={}", rc);
+    }
 
     let mut sched = match make_scheduler_for(&rt) {
         Ok(s) => s,
