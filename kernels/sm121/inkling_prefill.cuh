@@ -10,12 +10,13 @@ namespace inkling {
 
 struct ScalePal4Gpu;
 
-// Z3 Theorem #14 (R221/R224 subtiled SWA-2048 ring, logical window 1024):
-// Logical projections & MoE run at M <= PF_MAX=4096 (amortizing MoE weight DRAM bytes/token!),
+// Z3 Theorem #14 (R221/R224/R226 subtiled SWA-2048 ring, logical window 1024):
+// Logical projections & MoE run at M <= PF_MAX=8192 (amortizing MoE weight DRAM bytes/token!),
 // while SWA-1024 KV writes & attention strictly execute in <= PF_SWA_SUBTILE=1024 physical subtiles
 // so [sub_pos - 1023 .. sub_pos + sub_m - 1] (span <= 2046 < 2048) stays injective mod 2048.
-constexpr int PF_MAX = 4096;
+constexpr int PF_MAX = 8192;
 constexpr int PF_SWA_SUBTILE = 1024;
+constexpr int PF_GLOBAL_GATHER_CAP = 131072; // R226: lazy contiguous BF16 scratch for KV12S global attn (512 MiB K+V max)
 constexpr int PF_HIDDEN = 2304;
 constexpr int PF_INTER = 1152;
 constexpr int PF_Q_HEADS = 24;
@@ -27,7 +28,7 @@ constexpr int PF_REL_DIM = 384;
 constexpr int PF_NUM_EXPERTS = 128;
 constexpr int PF_TOP_K = 8;
 constexpr int PF_SWA_MASK = 2047;
-constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 640 (BM=64, M<=4096)
+constexpr int PF_MOE_WORKLIST_CAP = (PF_MAX * PF_TOP_K) / 64 + PF_NUM_EXPERTS; // 1152 (BM=64, M<=8192)
 constexpr float PF_ROUTE_SCALE = 8.0f;
 constexpr float PF_GATE_CAP = 4.0f;
 constexpr float PF_UP_CAP = 25.0f;
@@ -83,6 +84,17 @@ struct PrefillScratch {
     uint32_t* d_moe_worklist;      // [PF_MOE_WORKLIST_CAP] packed (expert << 16) | m_tile
     int32_t* d_moe_num_tiles;      // [1] GPU-side total worklist tile count
     float* d_lp_tile;              // [PF_MAX] per-handle logprob scratch (eliminates static race)
+    // R226: Lazily allocated contiguous BF16 scratch for once-per-visit KV12S global attention gather
+    __nv_bfloat16* d_g_kv_k;       // [g_kv_cap, PF_KV_DIM]
+    __nv_bfloat16* d_g_kv_v;       // [g_kv_cap, PF_KV_DIM]
+    int g_kv_cap;
+    // R226g: Native sm_121a m16n8k64 NVFP4 block-scaled Tensor-Core prefill scratch (51 MiB total)
+    uint8_t* d_x_fp4;              // [PF_MAX, PF_HIDDEN / 2]
+    uint8_t* d_x_sc;               // [PF_MAX, PF_HIDDEN / 16]
+    float* d_x_rscale;             // [PF_MAX]
+    uint8_t* d_inter_fp4;          // [PF_MAX * PF_TOP_K, PF_INTER / 2]
+    uint8_t* d_inter_sc;           // [PF_MAX * PF_TOP_K, PF_INTER / 16]
+    float* d_inter_rscale;         // [PF_MAX * PF_TOP_K]
 };
 
 int pf_run_moe_layer_pal4(
@@ -152,6 +164,16 @@ void launch_pf_attn_bf16(
     const __nv_bfloat16* gate = nullptr);
 
 void launch_pf_attn_kv12s(
+    const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
+    const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
+    const Kv12sHead* k_heads, const Kv12sSpill* k_spills,
+    const Kv12sHead* v_heads, const Kv12sSpill* v_spills,
+    const int32_t* block_table, int pos_base, int M,
+    __nv_bfloat16* out, cudaStream_t stream,
+    const __nv_bfloat16* gate = nullptr);
+
+void launch_pf_attn_kv12s_gathered(
+    PrefillScratch* pf,
     const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
     const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
     const Kv12sHead* k_heads, const Kv12sSpill* k_spills,

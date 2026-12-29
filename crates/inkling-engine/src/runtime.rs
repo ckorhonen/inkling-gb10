@@ -24,16 +24,16 @@ pub const DEFAULT_DFLASH2_V5_DIR: &str =
 pub const MAX_VERIFY_M: usize = 8;
 
 /// Maximum verbatim suffix-match (SAM-256) verify width (1 anchor + 255 continuation tokens).
-/// R221/R224: Configurable max logical prefill chunk (default 4096; subtiled SWA-1024 inside CUDA).
-/// Set `INKLING_PF_MAX_CHUNK=2048` or `1024` to A/B against R221/R220 on the exact same binary.
+/// R221/R224/R226: Configurable max logical prefill chunk (default 8192; subtiled SWA-1024 inside CUDA).
+/// Set `INKLING_PF_MAX_CHUNK=4096`, `2048`, or `1024` to A/B on the exact same binary.
 pub fn pf_max_chunk() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("INKLING_PF_MAX_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4096)
-            .clamp(256, 4096)
+            .unwrap_or(8192)
+            .clamp(256, 8192)
     })
 }
 

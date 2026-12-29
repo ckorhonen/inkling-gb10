@@ -72,17 +72,17 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "12_moe_tile_partition_bijection",
-            description: "Symbolic QF_LIA proof for R220/R221/R224 GPU LPT flat-worklist BN=128 MoE prefill (BM=64, M<=4096): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 640 = PF_MOE_WORKLIST_CAP across M in [1, 4096].",
+            description: "Symbolic QF_LIA proof for R220/R221/R224/R226 GPU LPT flat-worklist BN=128 MoE prefill (BM=64, M<=8192): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 1152 = PF_MOE_WORKLIST_CAP across M in [1, 8192].",
             smt2: SMT_MOE_TILE_PARTITION_BIJECTION,
         },
         SmtTheorem {
             name: "13_moe_ordered_reduction",
-            description: "Symbolic QF_LIA proof for R220/R221/R224 deterministic slot indexing in y_slots: for M in [1, 4096], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
+            description: "Symbolic QF_LIA proof for R220/R221/R224/R226 deterministic slot indexing in y_slots: for M in [1, 8192], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
             smt2: SMT_MOE_ORDERED_REDUCTION,
         },
         SmtTheorem {
             name: "14_prefill_swa_subtile_safety",
-            description: "Symbolic QF_LIA proof for R221/R224 subtiled M<=4096 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles sub >= 1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) subtiles {0, 1024, 2048, 3072} partition [0, M) exhaustively and disjointly.",
+            description: "Symbolic QF_LIA proof for R221/R224/R226 subtiled M<=8192 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles sub >= 1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) subtiles {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168} partition [0, M) exhaustively and disjointly.",
             smt2: SMT_PREFILL_SWA_SUBTILE_SAFETY,
         },
         SmtTheorem {
@@ -1048,7 +1048,7 @@ const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE 
 (declare-const me_any Int)
 
 (assert (>= M 1))
-(assert (<= M 4096))
+(assert (<= M 8192))
 (assert (>= off 0))
 (assert (>= me 0))
 (assert (<= (+ off me) (* 8 M)))
@@ -1112,8 +1112,8 @@ const SMT_MOE_TILE_PARTITION_BIJECTION: &str = r#"; Theorem 12: R220 BN=128 MoE 
     ; (5) Floor-division superadditivity lemma: div(a, 64) + div(b, 64) <= div(a + b, 64)
     ;     (by induction over 128 experts with sum me_e = 8*M, sum nt_e <= max_tiles)
     (> (+ (div a 64) (div b 64)) (div (+ a b) 64))
-    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (640 for M <= 4096)
-    (> max_tiles 640)
+    ; (6) Grid cap exceeds PF_MOE_WORKLIST_CAP (1152 for M <= 8192)
+    (> max_tiles 1152)
 ))
 
 (check-sat)
@@ -1131,7 +1131,7 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (declare-const s Int)
 
 (assert (>= M 1))
-(assert (<= M 4096))
+(assert (<= M 8192))
 (assert (and (>= m1 0) (< m1 M) (>= k1 0) (< k1 8)))
 (assert (and (>= m2 0) (< m2 M) (>= k2 0) (< k2 8)))
 (assert (and (>= s 0) (< s (* 8 M))))
@@ -1162,7 +1162,7 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (check-sat)
 "#;
 
-const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224 Subtiled M<=4096 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
+const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Subtiled M<=8192 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
 ; Non-vacuous QF_LIA refutation proof (expected result: unsat).
 (set-logic QF_LIA)
 
@@ -1179,9 +1179,9 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224 Subtiled
 (declare-const tok Int)
 
 (assert (>= M 1))
-(assert (<= M 4096))
+(assert (<= M 8192))
 (assert (>= pos_base 0))
-(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072)))
+(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072) (= sub 4096) (= sub 5120) (= sub 6144) (= sub 7168)))
 (assert (< sub M))
 
 (define-fun sub_m_of ((s Int)) Int
@@ -1200,11 +1200,15 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224 Subtiled
 (assert (and (>= k (live_lo q)) (<= k q)))
 (assert (and (>= tok 0) (< tok M)))
 
-; Subtile membership derived directly from sub_m_of over {0, 1024, 2048, 3072}
+; Subtile membership derived directly from sub_m_of over {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168}
 (define-fun in_sub0 ((m Int)) Bool (and (>= m 0) (< m (sub_m_of 0))))
 (define-fun in_sub1 ((m Int)) Bool (and (> M 1024) (>= m 1024) (< m (+ 1024 (sub_m_of 1024)))))
 (define-fun in_sub2 ((m Int)) Bool (and (> M 2048) (>= m 2048) (< m (+ 2048 (sub_m_of 2048)))))
 (define-fun in_sub3 ((m Int)) Bool (and (> M 3072) (>= m 3072) (< m (+ 3072 (sub_m_of 3072)))))
+(define-fun in_sub4 ((m Int)) Bool (and (> M 4096) (>= m 4096) (< m (+ 4096 (sub_m_of 4096)))))
+(define-fun in_sub5 ((m Int)) Bool (and (> M 5120) (>= m 5120) (< m (+ 5120 (sub_m_of 5120)))))
+(define-fun in_sub6 ((m Int)) Bool (and (> M 6144) (>= m 6144) (< m (+ 6144 (sub_m_of 6144)))))
+(define-fun in_sub7 ((m Int)) Bool (and (> M 7168) (>= m 7168) (< m (+ 7168 (sub_m_of 7168)))))
 
 ; NEGATION: try to violate any SWA-2048 ring non-aliasing or subtile partition invariant
 (assert (or
@@ -1214,15 +1218,20 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224 Subtiled
     (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
     ; (3) A later write w > q in the same subtile overwrites a key k live for query q
     (and (> w q) (= (mod w 2048) (mod k 2048)))
-    ; (4) In later subtiles (sub >= 1024), any earlier p_old <= sub_pos - 1024 aliased by w is strictly dead (q - p_old >= 1024)
-    (and (>= sub 1024) (>= p_old 0) (<= p_old (- sub_pos 1024))
+    ; (4) In later subtiles (sub >= 1024), any earlier p_old < sub_pos aliased by w is strictly dead (q - p_old >= 1024)
+    (and (>= sub 1024) (>= p_old 0) (< p_old sub_pos)
          (= (mod w 2048) (mod p_old 2048))
          (< (- q p_old) 1024))
-    ; (5) Subtiles {0, 1024, 2048, 3072} fail to cover [0, M) exhaustively or overlap
-    (not (or (in_sub0 tok) (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)))
-    (and (in_sub0 tok) (or (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)))
-    (and (in_sub1 tok) (or (in_sub2 tok) (in_sub3 tok)))
-    (and (in_sub2 tok) (in_sub3 tok))
+    ; (5) Subtiles {0, 1024, ..., 7168} fail to cover [0, M) exhaustively or overlap
+    (not (or (in_sub0 tok) (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)
+             (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub0 tok) (or (in_sub1 tok) (in_sub2 tok) (in_sub3 tok) (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub1 tok) (or (in_sub2 tok) (in_sub3 tok) (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub2 tok) (or (in_sub3 tok) (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub3 tok) (or (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub4 tok) (or (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub5 tok) (or (in_sub6 tok) (in_sub7 tok)))
+    (and (in_sub6 tok) (in_sub7 tok))
 ))
 
 (check-sat)

@@ -206,14 +206,14 @@ fn should_force_no_think_text_prefix(req: &ChatCompletionRequest) -> bool {
 fn clamp_pf_chunk(raw: Option<&str>, default_val: usize) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default_val)
-        .clamp(256, 4096)
+        .clamp(256, 8192)
 }
 
 fn pf_active_chunk_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let env = std::env::var("INKLING_PF_ACTIVE_CHUNK").ok();
-        clamp_pf_chunk(env.as_deref(), 2048)
+        clamp_pf_chunk(env.as_deref(), 5248)
     })
 }
 
@@ -221,7 +221,7 @@ fn pf_idle_chunk_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let env = std::env::var("INKLING_PF_IDLE_CHUNK").ok();
-        clamp_pf_chunk(env.as_deref(), 4096)
+        clamp_pf_chunk(env.as_deref(), 8192)
     })
 }
 
@@ -256,7 +256,10 @@ fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
             None => (def, false),
         }
     };
-    let def_hi = if ms_spec_batch_draft_enabled() { 2 } else { 0 };
+    // R226e: Empirical win from Arm A (with short_pf_streak batch admission):
+    // C>=6 routes directly to CUDA-graphed forward_multi_seq (BATCH C=8 199.1 tok/s),
+    // lifting HTTP Conc C=8 from 136.6 -> 148.4 tok/s (+8.7%) with 0-ULP parity.
+    let def_hi = 0usize;
     if batch_size <= 2 {
         *K_C2.get_or_init(|| parse("INKLING_MS_SPEC_K_C2", 5))
     } else if batch_size <= 4 {
@@ -1309,6 +1312,8 @@ fn engine_worker(
     let mut prefilling: VecDeque<PrefillingSeq> = VecDeque::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut ran_multiseq = false;
+    let mut short_pf_streak: usize = 0;
+    let mut coalesce_deadline: Option<Instant> = None;
 
     let drain_incoming = |rx: &mpsc::Receiver<EngineMsg>,
                           pg: &mut VecDeque<GenJob>,
@@ -1362,10 +1367,12 @@ fn engine_worker(
                 sched.reset_if_empty();
                 ran_multiseq = false;
             }
-            if let Some((pids, slot, reply_tx)) = pending_lp.pop_front() {
-                let res = rt.score_prompt_logprobs(&pids, slot);
-                let _ = reply_tx.send(res);
-                continue;
+            if !coalesce_deadline.is_some_and(|d| !pending_gen.is_empty() && Instant::now() >= d) {
+                if let Some((pids, slot, reply_tx)) = pending_lp.pop_front() {
+                    let res = rt.score_prompt_logprobs(&pids, slot);
+                    let _ = reply_tx.send(res);
+                    continue;
+                }
             }
         }
 
@@ -1519,8 +1526,61 @@ fn engine_worker(
             continue;
         }
 
-        // Admit pending jobs into `prefilling` (stop admitting when ScoreLogprobs waits so it never starves).
+        if pending_gen.is_empty() {
+            coalesce_deadline = None;
+        }
+
+        // Bounded 4ms burst-coalesce for concurrent short base prompts (no effect on C=1 or long >513-tok prompts).
+        let mut force_admit_cohort = false;
+        if active.is_empty()
+            && prefilling.is_empty()
+            && pending_gen.len() >= 2
+            && pending_gen.len() < rt.max_concurrent_seqs
+            && pending_lp.is_empty()
+            && pending_gen
+                .iter()
+                .all(|j| j.adapter_slot == -1 && (18..=513).contains(&j.prompt_ids.len()))
+        {
+            let deadline = *coalesce_deadline
+                .get_or_insert_with(|| Instant::now() + std::time::Duration::from_millis(4));
+            while pending_gen.len() < rt.max_concurrent_seqs && pending_lp.is_empty() {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(EngineMsg::Generate(j)) => {
+                        if !j.client_closed.load(Ordering::Acquire) {
+                            pending_gen.push_back(j);
+                        }
+                    }
+                    Ok(EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx }) => {
+                        pending_lp.push_back((prompt_ids, adapter_slot, reply_tx));
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            drain_incoming(&rx, &mut pending_gen, &mut pending_lp);
+            pending_gen.retain(|j| !j.client_closed.load(Ordering::Acquire));
+            if pending_gen.is_empty() {
+                coalesce_deadline = None;
+            } else if !pending_lp.is_empty() {
+                if Instant::now() < deadline {
+                    continue;
+                }
+                force_admit_cohort = true;
+            }
+        } else if coalesce_deadline.is_some_and(|d| Instant::now() >= d) && !pending_gen.is_empty() {
+            force_admit_cohort = true;
+        }
+
+        // Admit pending jobs into `prefilling` (stop admitting when ScoreLogprobs waits unless cohort deadline expired).
         if active.is_empty() && prefilling.is_empty() && !pending_gen.is_empty() {
+            coalesce_deadline = None;
             if let Err(e) = rt.gpu.reset_kv() {
                 eprintln!("[WORKER] FATAL: reset_kv failed: {}", e);
                 return;
@@ -1531,7 +1591,7 @@ fn engine_worker(
         }
         while active.len() + prefilling.len() < rt.max_concurrent_seqs
             && !pending_gen.is_empty()
-            && pending_lp.is_empty()
+            && (pending_lp.is_empty() || force_admit_cohort)
         {
             let job = pending_gen.pop_front().unwrap();
             if job.client_closed.load(Ordering::Acquire) {
@@ -1608,6 +1668,23 @@ fn engine_worker(
             continue;
         }
 
+        // R226c: Drain queued short prompts (remaining <= 512 tokens) before stepping decode
+        // so barrier-released C4/C8 requests admit together without paying ~300ms decode-interleave
+        // per request. Long staggered prompts (> 512 remaining) interleave normally to preserve
+        // sub-second visible gaps.
+        let defer_decode_for_short_pf = !active.is_empty()
+            && active.len() < rt.max_concurrent_seqs
+            && short_pf_streak < 8
+            && prefilling
+                .front()
+                .map(|pf| pf.prompt_ids.len().saturating_sub(pf.prefill_pos) <= 512)
+                .unwrap_or(false);
+        if defer_decode_for_short_pf {
+            short_pf_streak += 1;
+        } else {
+            short_pf_streak = 0;
+        }
+
         // 1. Decode step across all currently ready sequences (keeps TTFT/ITL crisp during prefill!).
         // R222: Batched Linear Speculative Decoding (C >= 1) via ragged shared-KV verify + accepted-only commit!
         // Bypass to un-speculated forward_multi_seq when ms_spec_draft_k(B) == 0 (empirically faster at C >= 6
@@ -1619,7 +1696,7 @@ fn engine_worker(
         } else {
             (ms_spec_prefill_k(), true)
         };
-        if !active.is_empty() && use_ms_spec && eff_base_k > 0 {
+        if !defer_decode_for_short_pf && !active.is_empty() && use_ms_spec && eff_base_k > 0 {
             let mut step_items: Vec<ActiveSeq> = Vec::with_capacity(active.len());
             for item in active.drain(..) {
                 if item.client_closed.load(Ordering::Acquire) {
@@ -1961,7 +2038,7 @@ fn engine_worker(
                     }
                 }
             }
-        } else if !active.is_empty() {
+        } else if !defer_decode_for_short_pf && !active.is_empty() {
             let mut toks = Vec::with_capacity(active.len());
             let mut sslots = Vec::with_capacity(active.len());
             let mut positions = Vec::with_capacity(active.len());
@@ -2054,9 +2131,9 @@ fn engine_worker(
             }
         }
 
-        // 2. Bounded interleaved chunked prefill on the oldest waiting sequence!
-        // Runs at most one 512-token chunk (or 16 tail tokens) when active streams are decoding,
-        // keeping inter-token gaps well below 1s instead of stalling for full 15.5K prefills.
+        // 2. Bounded interleaved chunked prefill on waiting sequences!
+        // R226f: When idle, pack 2..=8 queued base short prompts (17..=512 toks, total<=8192)
+        // into ONE base-weight sweep via prefill_short_batch_ex (eliminates 7/8 redundant 18.2 GB reads!).
         while let Some(pf) = prefilling.front() {
             if pf.client_closed.load(Ordering::Acquire) {
                 let pf = prefilling.pop_front().unwrap();
@@ -2064,6 +2141,159 @@ fn engine_worker(
                 continue;
             }
             break;
+        }
+        // Safe even when `active` is non-empty: waiting sequences own disjoint seq_slots,
+        // `prefill_short_batch_ex` only touches `pf->d_*`, and `sl <= 512` keeps inter-token gaps ~0.25s.
+        if prefilling.len() >= 2 {
+            let mut batch_cnt = 0usize;
+            let mut total_toks = 0usize;
+            for pf in prefilling.iter() {
+                if batch_cnt >= 8 {
+                    break;
+                }
+                if pf.client_closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let n = pf.prompt_ids.len();
+                if pf.adapter_slot != -1 || pf.prefill_pos != 0 || pf.max_tokens == 0 || n < 18 || n > 513 {
+                    break;
+                }
+                let sl = n - 1;
+                if total_toks + sl > 8192 {
+                    break;
+                }
+                total_toks += sl;
+                batch_cnt += 1;
+            }
+            if batch_cnt >= 2 {
+                let mut batch_pfs: Vec<PrefillingSeq> = Vec::with_capacity(batch_cnt);
+                let mut toks: Vec<u32> = Vec::with_capacity(total_toks);
+                let mut sslots: Vec<i32> = Vec::with_capacity(batch_cnt);
+                let mut seg_starts: Vec<usize> = Vec::with_capacity(batch_cnt);
+                let mut seg_lens: Vec<usize> = Vec::with_capacity(batch_cnt);
+                for _ in 0..batch_cnt {
+                    let pf = prefilling.pop_front().unwrap();
+                    let sl = pf.prompt_ids.len() - 1;
+                    seg_starts.push(toks.len());
+                    seg_lens.push(sl);
+                    sslots.push(pf.seq_slot);
+                    toks.extend_from_slice(&pf.prompt_ids[..sl]);
+                    batch_pfs.push(pf);
+                }
+                let pf_res = rt.gpu.prefill_short_batch_ex(
+                    &toks,
+                    &sslots,
+                    &seg_starts,
+                    &seg_lens,
+                    use_ms_spec,
+                );
+                if let Err(e) = pf_res {
+                    let msg = e.to_string();
+                    for pf in batch_pfs {
+                        let _ = sched.finish_sequence(pf.seq_id);
+                        let _ = pf.event_tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after short-batch prefill error: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                    continue;
+                }
+                // Immediately evaluate final prompt token for all B sequences in ONE batched step!
+                let last_toks: Vec<u32> = batch_pfs.iter().map(|pf| pf.prompt_ids[pf.prompt_ids.len() - 1]).collect();
+                let last_pos: Vec<usize> = batch_pfs.iter().map(|pf| pf.prompt_ids.len() - 1).collect();
+                let last_aslots: Vec<i32> = vec![-1; batch_cnt];
+                let mut first_argmax = vec![0u32; batch_cnt];
+                let final_res = if use_ms_spec {
+                    let s0: Vec<usize> = (0..batch_cnt).collect();
+                    let l1: Vec<usize> = vec![1; batch_cnt];
+                    rt.gpu
+                        .forward_multi_seq_spec(&last_toks, &sslots, &s0, &l1, &last_pos, &last_aslots, true, Some(&mut first_argmax))
+                        .and_then(|_| rt.gpu.commit_multi_seq_spec(&l1, true))
+                } else {
+                    rt.gpu.forward_multi_seq(&last_toks, &sslots, &last_pos, &last_aslots, true, Some(&mut first_argmax))
+                };
+                if let Err(e) = final_res {
+                    let msg = e.to_string();
+                    for pf in batch_pfs {
+                        let _ = sched.finish_sequence(pf.seq_id);
+                        let _ = pf.event_tx.send(GenEvent::Error(msg.clone()));
+                    }
+                    abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                    if let Err(re) = rt.gpu.reset_kv() {
+                        eprintln!("[WORKER] FATAL: reset_kv failed after short-batch final token error: {}", re);
+                        return;
+                    }
+                    sched.reset_if_empty();
+                    continue;
+                }
+                for (i, pf) in batch_pfs.into_iter().enumerate() {
+                    if pf.client_closed.load(Ordering::Acquire) {
+                        let _ = sched.finish_sequence(pf.seq_id);
+                        continue;
+                    }
+                    let first = first_argmax[i];
+                    let n = pf.prompt_ids.len();
+                    let ttft_ms = pf.arrival_at.elapsed().as_secs_f64() * 1000.0;
+                    let hit_eos = !pf.ignore_eos && first == eos;
+                    let out = vec![first];
+                    let mut history = Vec::with_capacity(n + pf.max_tokens);
+                    history.extend_from_slice(&pf.prompt_ids);
+                    history.push(first);
+                    let mut sam = RollingSuffixMatcher::new();
+                    if use_ms_spec {
+                        sam.sync_before_query_with_digits(&history, &rt.digit_codec);
+                    }
+                    if pf.event_tx.send(GenEvent::Tokens(vec![first])).is_err() {
+                        let _ = sched.finish_sequence(pf.seq_id);
+                        continue;
+                    }
+                    if hit_eos || out.len() >= pf.max_tokens {
+                        let _ = sched.finish_sequence(pf.seq_id);
+                        let _ = pf.event_tx.send(GenEvent::Done(StreamGenResult {
+                            generated_tokens: out,
+                            ttft_ms,
+                            decode_tps: 0.0,
+                            mean_accept_len: None,
+                            mean_verify_m: None,
+                            sam_hits: 0,
+                            ext_hits: 0,
+                            mean_draft_ms: 0.0,
+                            mean_verify_ms: 0.0,
+                            cached_prompt_tokens: 0,
+                            hit_eos,
+                        }));
+                    } else {
+                        active.push(ActiveSeq {
+                            seq_id: pf.seq_id,
+                            seq_slot: pf.seq_slot,
+                            adapter_slot: pf.adapter_slot,
+                            adapter_id: pf.adapter_id,
+                            pos: n,
+                            next_tok: first,
+                            max_tokens: pf.max_tokens,
+                            ignore_eos: pf.ignore_eos,
+                            out,
+                            hit_eos: false,
+                            ttft_ms,
+                            t_dec: Instant::now(),
+                            first_emitted: 1,
+                            cached_prompt_tokens: 0,
+                            dflash_valid: use_ms_spec && n <= ms_global_cap,
+                            spec_ema_accept: 2.5,
+                            dflash_cooldown: 0,
+                            dflash_zero_alloc_streak: 0,
+                            history,
+                            sam,
+                            event_tx: pf.event_tx,
+                            client_closed: pf.client_closed,
+                        });
+                    }
+                }
+                continue;
+            }
         }
         if let Some(mut pf) = prefilling.pop_front() {
             let n = pf.prompt_ids.len();
@@ -2116,24 +2346,26 @@ fn engine_worker(
                         pf.prefill_pos += 1;
                         steps += 1;
                     }
-                    if pf_err.is_none() && !pf.client_closed.load(Ordering::Acquire) && pf.prefill_pos == n - 1 {
-                        let mut first = [0u32; 1];
-                        if let Err(e) = rt.gpu.forward_multi_seq_spec(
-                            &[pf.prompt_ids[n - 1]],
-                            &[pf.seq_slot],
-                            &[0],
-                            &[1],
-                            &[n - 1],
-                            &[pf.adapter_slot],
-                            true,
-                            Some(&mut first),
-                        ) {
-                            pf_err = Some(e.to_string());
-                        } else if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], true) {
-                            pf_err = Some(e.to_string());
-                        } else {
-                            ready_first = Some(first[0]);
-                        }
+                }
+                // R226: Finish final prompt token immediately when chunked/tail prefill reaches n - 1
+                // so short concurrent prompts (C4/C8 barriers) do not pay an extra decode-interleave round!
+                if pf_err.is_none() && !pf.client_closed.load(Ordering::Acquire) && pf.prefill_pos == n - 1 {
+                    let mut first = [0u32; 1];
+                    if let Err(e) = rt.gpu.forward_multi_seq_spec(
+                        &[pf.prompt_ids[n - 1]],
+                        &[pf.seq_slot],
+                        &[0],
+                        &[1],
+                        &[n - 1],
+                        &[pf.adapter_slot],
+                        true,
+                        Some(&mut first),
+                    ) {
+                        pf_err = Some(e.to_string());
+                    } else if let Err(e) = rt.gpu.commit_multi_seq_spec(&[1], true) {
+                        pf_err = Some(e.to_string());
+                    } else {
+                        ready_first = Some(first[0]);
                     }
                 }
             } else if n.saturating_sub(pf.prefill_pos) >= 17 {
@@ -2148,6 +2380,21 @@ fn engine_worker(
                     pf_err = Some(e.to_string());
                 } else {
                     pf.prefill_pos = end;
+                    if !pf.client_closed.load(Ordering::Acquire) && pf.prefill_pos == n - 1 {
+                        let mut first = [0u32; 1];
+                        if let Err(e) = rt.gpu.forward_multi_seq(
+                            &[pf.prompt_ids[n - 1]],
+                            &[pf.seq_slot],
+                            &[n - 1],
+                            &[pf.adapter_slot],
+                            true,
+                            Some(&mut first),
+                        ) {
+                            pf_err = Some(e.to_string());
+                        } else {
+                            ready_first = Some(first[0]);
+                        }
+                    }
                 }
             } else {
                 let mut steps = 0usize;
@@ -3478,10 +3725,10 @@ mod tests {
     #[test]
     fn clamps_prefill_chunk_caps_safely() {
         use super::{clamp_pf_chunk, parse_ms_spec_prefill_k};
-        assert_eq!(clamp_pf_chunk(None, 4096), 4096);
+        assert_eq!(clamp_pf_chunk(None, 8192), 8192);
         assert_eq!(clamp_pf_chunk(Some("1024"), 2048), 1024);
         assert_eq!(clamp_pf_chunk(Some("64"), 2048), 256);
-        assert_eq!(clamp_pf_chunk(Some("8192"), 2048), 4096);
+        assert_eq!(clamp_pf_chunk(Some("16384"), 2048), 8192);
         assert_eq!(clamp_pf_chunk(Some("bad"), 1536), 1536);
 
         // R225 empirical default: keep speculative drafting active during prefill overlap (K=2)

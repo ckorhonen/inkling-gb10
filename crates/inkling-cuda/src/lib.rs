@@ -263,6 +263,16 @@ extern "C" {
         adapter_slot: i32,
         inject_dflash_ctx: i32,
     ) -> i32;
+    fn inkling_runtime_prefill_short_batch(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        seq_slots_host: *const i32,
+        seg_starts_host: *const i32,
+        seg_lens_host: *const i32,
+        b: i32,
+        t: i32,
+        inject_dflash_ctx: i32,
+    ) -> i32;
     fn inkling_runtime_forward_multi_seq(
         handle: *mut c_void,
         tokens_host: *const i32,
@@ -568,28 +578,69 @@ impl GpuRuntime {
         pos_base: usize,
         adapter_slot: i32,
     ) -> Result<(), CudaError> {
+        self.prefill_seq_chunk_ex(seq_slot, tokens, pos_base, adapter_slot, false)
+    }
+
+    pub fn prefill_short_batch_ex(
+        &mut self,
+        tokens: &[u32],
+        seq_slots: &[i32],
+        seg_starts: &[usize],
+        seg_lens: &[usize],
+        inject_dflash_ctx: bool,
+    ) -> Result<(), CudaError> {
         #[cfg(has_cuda_sm121)]
         {
-            let count = tokens.len();
-            assert!((1..=4096).contains(&count));
-            let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
-            let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
-            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            const VOCAB: u32 = 200_058;
+            let b = seq_slots.len();
+            let t = tokens.len();
+            if b < 2 || b > 8 || seg_starts.len() != b || seg_lens.len() != b || t < b || t > 8192 {
+                return Err(CudaError::InvalidArgument);
+            }
+            if tokens.iter().any(|&x| x >= VOCAB) {
+                return Err(CudaError::InvalidArgument);
+            }
+            let mut exp = 0usize;
+            for i in 0..b {
+                if seg_starts[i] != exp || !(17..=512).contains(&seg_lens[i]) {
+                    return Err(CudaError::InvalidArgument);
+                }
+                exp = exp.checked_add(seg_lens[i]).ok_or(CudaError::InvalidArgument)?;
+            }
+            if exp != t {
+                return Err(CudaError::InvalidArgument);
+            }
+            let toks_i32: Vec<i32> = tokens
+                .iter()
+                .map(|&x| i32::try_from(x).map_err(|_| CudaError::InvalidArgument))
+                .collect::<Result<_, _>>()?;
+            let starts_i32: Vec<i32> = seg_starts
+                .iter()
+                .map(|&x| i32::try_from(x).map_err(|_| CudaError::InvalidArgument))
+                .collect::<Result<_, _>>()?;
+            let lens_i32: Vec<i32> = seg_lens
+                .iter()
+                .map(|&x| i32::try_from(x).map_err(|_| CudaError::InvalidArgument))
+                .collect::<Result<_, _>>()?;
+            let b_i32 = i32::try_from(b).map_err(|_| CudaError::InvalidArgument)?;
+            let t_i32 = i32::try_from(t).map_err(|_| CudaError::InvalidArgument)?;
             let rc = unsafe {
-                inkling_runtime_prefill_seq_chunk(
+                inkling_runtime_prefill_short_batch(
                     self.handle,
-                    seq_slot,
                     toks_i32.as_ptr(),
-                    count_i32,
-                    pos_i32,
-                    adapter_slot,
+                    seq_slots.as_ptr(),
+                    starts_i32.as_ptr(),
+                    lens_i32.as_ptr(),
+                    b_i32,
+                    t_i32,
+                    if inject_dflash_ctx { 1 } else { 0 },
                 )
             };
             map_cuda_rc(rc)
         }
         #[cfg(not(has_cuda_sm121))]
         {
-            let _ = (seq_slot, tokens, pos_base, adapter_slot);
+            let _ = (tokens, seq_slots, seg_starts, seg_lens, inject_dflash_ctx);
             Err(CudaError::NotAvailable)
         }
     }
@@ -605,7 +656,7 @@ impl GpuRuntime {
         #[cfg(has_cuda_sm121)]
         {
             let count = tokens.len();
-            if !(1..=4096).contains(&count) {
+            if !(1..=8192).contains(&count) {
                 return Err(CudaError::InvalidArgument);
             }
             const VOCAB: u32 = 200_058;
@@ -1253,7 +1304,7 @@ impl GpuRuntime {
         }
     }
 
-    /// R13-B/R15/R221/R224: Fast cuBLAS Tensor Core chunked prefill for `1..=4096` tokens (subtiled SWA-1024; keeps decode CUDA graphs untouched).
+    /// R13-B/R15/R221/R224/R226: Fast cuBLAS Tensor Core chunked prefill for `1..=8192` tokens (subtiled SWA-1024; keeps decode CUDA graphs untouched).
     pub fn prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -1263,8 +1314,11 @@ impl GpuRuntime {
     ) -> Result<(), CudaError> {
         #[cfg(has_cuda_sm121)]
         {
+            const VOCAB: u32 = 200_058;
             let count = tokens.len();
-            assert!((1..=4096).contains(&count));
+            if !(1..=8192).contains(&count) || tokens.iter().any(|&t| t >= VOCAB) {
+                return Err(CudaError::InvalidArgument);
+            }
             let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
             let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -1299,10 +1353,15 @@ impl GpuRuntime {
     ) -> Result<(), CudaError> {
         #[cfg(has_cuda_sm121)]
         {
+            const VOCAB: u32 = 200_058;
             let count = tokens.len();
-            assert!((1..=4096).contains(&count));
-            assert_eq!(next_tokens.len(), count);
-            assert_eq!(out_logprobs.len(), count);
+            if !(1..=8192).contains(&count)
+                || next_tokens.len() != count
+                || out_logprobs.len() != count
+                || tokens.iter().any(|&t| t >= VOCAB)
+            {
+                return Err(CudaError::InvalidArgument);
+            }
             let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
             let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
             let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();

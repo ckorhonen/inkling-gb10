@@ -864,23 +864,33 @@ __global__ void build_expert_groups_kernel(
     int warp = e >> 5;      // 0..3
     int lane = e & 31;      // 0..31
 
-    if (total_slots <= 128) {
-        __shared__ int32_t s_ids[128];
+    if (total_slots <= 256) {
+        // R226: Vectorized shared-memory 4x64-bit ballot mask fast path for T <= 32 (256 slots),
+        // eliminating the serial thread-0 loop & global-memory rescans during C4/C8 spec verify!
+        __shared__ int32_t s_ids[256];
         __shared__ int32_t s_wu[4], s_ws[4];
         __shared__ int32_t s_wu_base[4], s_ws_base[4];
         if (e < total_slots) s_ids[e] = expert_ids[e];
+        if (e + 128 < total_slots) s_ids[e + 128] = expert_ids[e + 128];
         __syncthreads();
 
-        uint64_t mask_lo = 0ULL;
-        uint64_t mask_hi = 0ULL;
-        int lo_end = (total_slots < 64) ? total_slots : 64;
-        for (int i = 0; i < lo_end; ++i) {
-            if (s_ids[i] == e) mask_lo |= (1ULL << i);
+        uint64_t m0 = 0ULL, m1 = 0ULL, m2 = 0ULL, m3 = 0ULL;
+        int e0 = (total_slots < 64) ? total_slots : 64;
+        int e1 = (total_slots < 128) ? total_slots : 128;
+        int e2 = (total_slots < 192) ? total_slots : 192;
+        for (int i = 0; i < e0; ++i) {
+            if (s_ids[i] == e) m0 |= (1ULL << i);
         }
-        for (int i = 64; i < total_slots; ++i) {
-            if (s_ids[i] == e) mask_hi |= (1ULL << (i - 64));
+        for (int i = 64; i < e1; ++i) {
+            if (s_ids[i] == e) m1 |= (1ULL << (i - 64));
         }
-        int cnt = __popcll(mask_lo) + __popcll(mask_hi);
+        for (int i = 128; i < e2; ++i) {
+            if (s_ids[i] == e) m2 |= (1ULL << (i - 128));
+        }
+        for (int i = 192; i < total_slots; ++i) {
+            if (s_ids[i] == e) m3 |= (1ULL << (i - 192));
+        }
+        int cnt = __popcll(m0) + __popcll(m1) + __popcll(m2) + __popcll(m3);
         bool active = (cnt > 0);
         unsigned ballot = __ballot_sync(0xFFFFFFFFu, active);
         int local_u = __popc(ballot & ((1u << lane) - 1));
@@ -918,16 +928,10 @@ __global__ void build_expert_groups_kernel(
             int off = s_ws_base[warp] + local_off;
             uniq_experts[u] = e;
             group_offsets[u] = off;
-            while (mask_lo) {
-                int bit = __ffsll(mask_lo) - 1;
-                group_slots[off++] = bit;
-                mask_lo &= (mask_lo - 1ULL);
-            }
-            while (mask_hi) {
-                int bit = __ffsll(mask_hi) - 1;
-                group_slots[off++] = 64 + bit;
-                mask_hi &= (mask_hi - 1ULL);
-            }
+            while (m0) { int bit = __ffsll(m0) - 1; group_slots[off++] = bit; m0 &= (m0 - 1ULL); }
+            while (m1) { int bit = __ffsll(m1) - 1; group_slots[off++] = 64 + bit; m1 &= (m1 - 1ULL); }
+            while (m2) { int bit = __ffsll(m2) - 1; group_slots[off++] = 128 + bit; m2 &= (m2 - 1ULL); }
+            while (m3) { int bit = __ffsll(m3) - 1; group_slots[off++] = 192 + bit; m3 &= (m3 - 1ULL); }
         }
         return;
     }
