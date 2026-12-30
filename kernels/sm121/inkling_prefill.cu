@@ -2804,7 +2804,7 @@ __device__ __noinline__ uint2 pf_scalepal4_fix_esc8(
     return make_uint2(lo, hi);
 }
 
-template <bool USE_PAL4>
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false>
 __device__ __forceinline__ uint2 pf_load_w_sc8_u2(
     const uint8_t* __restrict__ w_scale_exp,
     const uint8_t* __restrict__ s_pal,
@@ -2819,8 +2819,14 @@ __device__ __forceinline__ uint2 pf_load_w_sc8_u2(
 ) {
     int k_blk0 = k_base >> 4;
     if constexpr (USE_PAL4) {
-        uint32_t nb4 = __ldg(reinterpret_cast<const uint32_t*>(
-            nibbles_exp + (size_t)n_abs * (K_TOTAL >> 5) + (k_base >> 5)));
+        uint32_t nb4;
+        if constexpr (TRANSPOSED_NIB) {
+            nb4 = __ldg(reinterpret_cast<const uint32_t*>(
+                nibbles_exp + (size_t)(k_base >> 7) * (N_TOTAL * 4) + (size_t)n_abs * 4));
+        } else {
+            nb4 = __ldg(reinterpret_cast<const uint32_t*>(
+                nibbles_exp + (size_t)n_abs * (K_TOTAL >> 5) + (k_base >> 5)));
+        }
         uint32_t lo = static_cast<uint32_t>(s_pal[(nb4 >>  0) & 0x0Fu])
                     | (static_cast<uint32_t>(s_pal[(nb4 >>  4) & 0x0Fu]) << 8)
                     | (static_cast<uint32_t>(s_pal[(nb4 >>  8) & 0x0Fu]) << 16)
@@ -2860,7 +2866,7 @@ __device__ __forceinline__ int pf_swizzle_64b(int row) {
 
 // R228: Zero-spill BM=128, BN=128, BK=128, 2-stage, 512-thread (16 warps, 2 CTAs/SM) NVFP4 TC MoE
 // Proven 202.9 TFLOPS standalone (2.12x vs 64x128x64's 95.7 TFLOPS) at REG=64, STACK=0, 37 KiB SMEM.
-template <bool USE_PAL4, bool IS_W13>
+template <bool USE_PAL4, bool IS_W13, bool TRANSPOSED_NIB = false>
 __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     const uint8_t* __restrict__ x_fp4,
     const uint8_t* __restrict__ x_sc,
@@ -2939,7 +2945,11 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
 
     const uint8_t* w_exp = w_fp4 + (size_t)e * N_TOTAL * K_BYTES + (size_t)n_base * K_BYTES;
     const uint8_t* s_exp = USE_PAL4 ? nullptr : (w_scale + (size_t)e * N_TOTAL * K_SC);
-    const uint8_t* nib_exp = USE_PAL4 ? (w_nibbles + (size_t)e * N_TOTAL * (K_TOTAL >> 5)) : nullptr;
+    const uint8_t* nib_exp = USE_PAL4
+        ? (TRANSPOSED_NIB
+            ? (w_nibbles + (size_t)e * (K_TOTAL >> 7) * (N_TOTAL * 4))
+            : (w_nibbles + (size_t)e * N_TOTAL * (K_TOTAL >> 5)))
+        : nullptr;
 
     auto issue = [&](int buf, int k_base) {
         int r = tid >> 2;          // 0..127
@@ -2961,7 +2971,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
                 xsc = __ldg(reinterpret_cast<const uint2*>(x_sc + (size_t)xsr * K_SC + (k_base >> 4)));
             }
             *reinterpret_cast<uint2*>(&s_x_sc[buf][tid][0]) = xsc;
-            uint2 wsc = pf_load_w_sc8_u2<USE_PAL4>(
+            uint2 wsc = pf_load_w_sc8_u2<USE_PAL4, TRANSPOSED_NIB>(
                 s_exp, s_pal, nib_exp, w_row_esc_off, w_esc_pairs,
                 n_base + tid, k_base, N_TOTAL, K_TOTAL, e);
             *reinterpret_cast<uint2*>(&s_w_sc[buf][tid][0]) = wsc;
@@ -3100,7 +3110,7 @@ __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w13_wl_kernel(
         w13_amax, w13_outer_denom, inter_sorted);
 }
 
-template <bool USE_PAL4>
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false>
 __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w2_wl_kernel(
     const uint8_t* __restrict__ inter_fp4,
     const uint8_t* __restrict__ inter_sc,
@@ -3119,7 +3129,7 @@ __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w2_wl_kernel(
     float w2_outer_denom,
     __nv_bfloat16* __restrict__ y_slots
 ) {
-    pf_nvfp4_tc_128x128x128_wl_impl<USE_PAL4, false>(
+    pf_nvfp4_tc_128x128x128_wl_impl<USE_PAL4, false, TRANSPOSED_NIB>(
         inter_fp4, inter_sc, inter_rscale, exp_offsets, exp_slots, worklist, num_tiles,
         w2_fp4, w2_scale, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
         w2_amax, w2_outer_denom, y_slots);
@@ -3955,6 +3965,18 @@ int pf_run_moe_layer_pal4(
                                 pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
                                 pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
                                 w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                w2_amax, w2_outer_denom, pf->d_y_slots);
+                        } else if (bm128 && w2_pal4->d_nibbles_t && [](){
+                            static const bool pf_w2_t = []() {
+                                const char* ev = getenv("INKLING_PF_W2_T");
+                                return (ev && ev[0] == '1' && ev[1] == '\0');
+                            }();
+                            return pf_w2_t;
+                        }()) {
+                            pf_nvfp4_tc_128_w2_wl_kernel<true, true><<<g_w2, 512, 0, stream>>>(
+                                pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles_t, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
                                 w2_amax, w2_outer_denom, pf->d_y_slots);
                         } else if (bm128) {
                             pf_nvfp4_tc_128_w2_wl_kernel<true><<<g_w2, 512, 0, stream>>>(

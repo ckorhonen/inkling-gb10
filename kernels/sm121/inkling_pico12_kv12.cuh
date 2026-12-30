@@ -494,25 +494,27 @@ __device__ __forceinline__ uint4 kv12s_load8_stream(
     return kv12s_decode8_from_regs(codes, sm_words, base, esc_w, rank);
 }
 
-// 16-lane subwarp-cooperative streaming decode (ZERO re-loads of codes/esc, ZERO SMEM!).
-// All 16 lanes in the calling half-warp (lanes 0..15 or 16..31) must call together;
-// lane16 receives chunk `lane16` (8 BF16 elements = uint4) directly in registers.
-__device__ __forceinline__ uint4 kv12s_load8_subwarp16_stream(
+// Split fetch/decode for register-level software pipelining in KV12S attention.
+__device__ __forceinline__ uint4 kv12s_fetch_raw16(
     const Kv12sHead* head_cache,
-    const Kv12sSpill* spill_pool,
     size_t head_idx,
     uint64_t l2_pol
 ) {
-    const Kv12sHead& h = head_cache[head_idx];
-    const uint4* h4 = reinterpret_cast<const uint4*>(&h);
+    const uint4* h4 = reinterpret_cast<const uint4*>(&head_cache[head_idx]);
+    int lane16 = threadIdx.x & 15;
+    if (lane16 < 13) {
+        return ld_stream_evict_first_u4(h4 + lane16, l2_pol);
+    }
+    return make_uint4(0u, 0u, 0u, 0u);
+}
+
+__device__ __forceinline__ uint4 kv12s_decode_raw16(
+    uint4 raw,
+    const Kv12sSpill* spill_pool,
+    uint64_t l2_pol
+) {
     int lane16 = threadIdx.x & 15;
     unsigned mask16 = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
-
-    // Single coalesced wave: lanes 0..12 load ALL 13 x uint4 = 208 B of Kv12sHead ONCE.
-    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-    if (lane16 < 13) {
-        raw = ld_stream_evict_first_u4(h4 + lane16, l2_pol);
-    }
 
     uint4 esc_w;
     esc_w.x = __shfl_sync(mask16, raw.x, 12, 16);
@@ -563,6 +565,19 @@ __device__ __forceinline__ uint4 kv12s_load8_subwarp16_stream(
         rank = prefix - n_esc;
     }
     return kv12s_decode8_from_regs(codes, sm_words, base, esc_w, rank);
+}
+
+// 16-lane subwarp-cooperative streaming decode (ZERO re-loads of codes/esc, ZERO SMEM!).
+// All 16 lanes in the calling half-warp (lanes 0..15 or 16..31) must call together;
+// lane16 receives chunk `lane16` (8 BF16 elements = uint4) directly in registers.
+__device__ __forceinline__ uint4 kv12s_load8_subwarp16_stream(
+    const Kv12sHead* head_cache,
+    const Kv12sSpill* spill_pool,
+    size_t head_idx,
+    uint64_t l2_pol
+) {
+    uint4 raw = kv12s_fetch_raw16(head_cache, head_idx, l2_pol);
+    return kv12s_decode_raw16(raw, spill_pool, l2_pol);
 }
 
 // Warp-cooperative 208 B Kv12sHead decode into caller-provided `out_smem[16]` (256 B = 128 BF16).
