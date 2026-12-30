@@ -4349,10 +4349,17 @@ static void d5_emit_draft_batch_graph_body(
     int B,
     int g_splits,
     int s_splits,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool do_kprof = false
 ) {
     int M_tot = B * D_BLOCK;
     int MD_tot = B * D5_DRAFT_POS;
+    cudaEvent_t ev[6] = {};
+    float attn_ms = 0.0f;
+    if (do_kprof) {
+        for (int i = 0; i < 6; ++i) cudaEventCreate(&ev[i]);
+        cudaEventRecord(ev[0], stream);
+    }
 
     d5_build_block_input_batch_kernel<<<M_tot, 256, 0, stream>>>(
         target_embed, target_embed_norm, df->d_b_state, df->v5_mask_token_id, df->b_cur);
@@ -4381,10 +4388,18 @@ static void d5_emit_draft_batch_graph_body(
 
         int win = L.is_global ? 0 : D5_SWA_WIN;
         int splits = L.is_global ? g_splits : s_splits;
+        if (do_kprof) cudaEventRecord(ev[4], stream);
         d5_attn_split_stage1_batch_kernel<<<dim3(D5_KV_HEADS, splits, B), 256, 0, stream>>>(
             df->b_q, L.ctx_k, L.ctx_v, df->b_k, df->b_v,
             df->d_b_state, win, splits, L.kv_cap, df->ms_global_cap, L.is_global ? 1 : 0,
             df->b_part_out, df->b_part_m, df->b_part_l);
+        if (do_kprof) {
+            cudaEventRecord(ev[5], stream);
+            cudaEventSynchronize(ev[5]);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev[4], ev[5]);
+            attn_ms += ms;
+        }
         if (df->all_nvfp4) {
             d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, M_tot), D5_HEAD_DIM, 0, stream>>>(
                 df->b_part_out, df->b_part_m, df->b_part_l, splits, df->b_attn, df->b_x_h);
@@ -4432,6 +4447,7 @@ static void d5_emit_draft_batch_graph_body(
         df->b_cur, df->final_norm, df->b_norm, M_tot, D5_HIDDEN);
     d5_gather_draft_hidden_batch_kernel<<<dim3((D5_HIDDEN + 255) / 256, MD_tot), 256, 0, stream>>>(
         df->b_norm, df->b_h_draft, df->use_nvfp4 ? df->b_h_draft_h : nullptr, B);
+    if (do_kprof) cudaEventRecord(ev[1], stream);
 
     if (df->use_nvfp4) {
         static std::atomic<int> btile_a{-1};
@@ -4476,10 +4492,22 @@ static void d5_emit_draft_batch_graph_body(
     d5_topk16_stage2_kernel<<<MD_tot, 256, 0, stream>>>(
         df->b_topk_vals, df->b_topk_ids,
         df->b_topk_s1_vals, df->b_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+    if (do_kprof) cudaEventRecord(ev[2], stream);
     launch_dense_gemm_bf16(df->b_h_draft, df->v5_sel_hidden_proj, df->b_h_proj, MD_tot, D5_SEL_RANK, D5_HIDDEN, 1, stream);
     d5_select_step_f32_batch_kernel<<<B, 256, 0, stream>>>(
         df->d_b_out, df->b_topk_ids, df->b_topk_vals, df->b_h_proj,
         df->v5_sel_pred_cb, df->v5_sel_succ_cb, df->v5_softcap, df->d_b_state, D5_DRAFT_POS, D_FULL_VOCAB);
+    if (do_kprof) {
+        cudaEventRecord(ev[3], stream);
+        cudaEventSynchronize(ev[3]);
+        float body_ms = 0.0f, head_ms = 0.0f, sel_ms = 0.0f;
+        cudaEventElapsedTime(&body_ms, ev[0], ev[1]);
+        cudaEventElapsedTime(&head_ms, ev[1], ev[2]);
+        cudaEventElapsedTime(&sel_ms, ev[2], ev[3]);
+        fprintf(stderr, "[MSDKPROF] B=%d g_sp=%d s_sp=%d body=%.2fms (attn_s1=%.2fms) head=%.2fms sel=%.2fms total=%.2fms\n",
+                B, g_splits, s_splits, body_ms, attn_ms, head_ms, sel_ms, body_ms + head_ms + sel_ms);
+        for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
+    }
 }
 
 int dflash_draft_block8_batch_seq(
@@ -4531,7 +4559,15 @@ int dflash_draft_block8_batch_seq(
     int bucket = (max_pos <= 256) ? 0 : ((max_pos <= 1024) ? 1 : ((max_pos <= 8192) ? 2 : 3));
 
     cudaError_t run_err = cudaSuccess;
-    {
+    static const bool s_d5_kprof_en = []() {
+        const char* e = getenv("INKLING_MS_KERNEL_PROF");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    static std::atomic<bool> s_d5_kprof_done{false};
+    if (s_d5_kprof_en && B == 4 && max_pos >= 8192 && !s_d5_kprof_done.exchange(true)) {
+        d5_emit_draft_batch_graph_body(df, target_embed, target_embed_norm, B, g_splits, s_splits, stream, true);
+        run_err = cudaPeekAtLastError();
+    } else {
         D5GraphEntry& ge = df->b_graphs[B - 1][bucket];
         if (ge.valid && ge.target_embed == target_embed && ge.target_embed_norm == target_embed_norm &&
             ge.g_splits == g_splits && ge.s_splits == s_splits) {

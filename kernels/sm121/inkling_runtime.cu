@@ -5978,11 +5978,27 @@ static inline int ms_spec_splits_for_pos(int pos) {
     return (pos < 1024) ? 6 : ((pos < 16384) ? 24 : 48);
 }
 
+struct MsKernelProf {
+    bool active;
+    cudaEvent_t a, b;
+    double dm_ctrl, dense6, kv12s, swa, wo_sc, moe, lm_head;
+    void rec_start(cudaStream_t s) { if (active) cudaEventRecord(a, s); }
+    void rec_end(cudaStream_t s, double& acc) {
+        if (!active) return;
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, a, b);
+        acc += static_cast<double>(ms);
+    }
+};
+
 static int multiseq_spec_run_visit(
     InklingRuntimeHandle* rt,
     int T, int B, int max_l_gt4, int visit, int phys, int pass_idx,
     int max_global_splits, bool has_any_lora,
-    int& num_blocks
+    int& num_blocks,
+    MsKernelProf* kprof = nullptr
 ) {
     const auto& L = rt->layers[phys];
     bool is_global = L.is_global;
@@ -6002,6 +6018,7 @@ static int multiseq_spec_run_visit(
     }
 
     // 1. Attention Residuals DepthMix + Loop Control + RMSNorm
+    if (kprof) kprof->rec_start(rt->stream);
     const __nv_bfloat16* bx_k = rt->d_b_norm_q;
     const __nv_bfloat16* bx_v = rt->d_b_norm_q;
     if (phys > 0 && !is_global && pass_idx == 0) {
@@ -6073,6 +6090,8 @@ static int multiseq_spec_run_visit(
     }
 
     // 2. Shared base 6-proj dense GEMM — preserve exact M=1 lossless PICO12/BF16 arithmetic!
+    if (kprof) kprof->rec_end(rt->stream, kprof->dm_ctrl);
+    if (kprof) kprof->rec_start(rt->stream);
     //    (TC dense / MXFP8 TC MoE are opt-in via INKLING_MS_SPEC_TC_MOE=1 only.)
     bool use_p12 = (rt->use_pico12 != 0 && rt->inplace_merged_slot < 0);
     if (use_p12) {
@@ -6102,6 +6121,8 @@ static int multiseq_spec_run_visit(
     }
 
     // 3. Read-only SConv4 -> private staging KV + SoA history + Shared-KV Ragged Attention
+    if (kprof) kprof->rec_end(rt->stream, kprof->dense6);
+    if (kprof) kprof->rec_start(rt->stream);
     float* st_visit = rt->sconv_state[visit];
     float* hist_base = rt->d_sconv_hist[visit];
     float* hist_k = hist_base;
@@ -6207,6 +6228,8 @@ static int multiseq_spec_run_visit(
     }
 
     // 4. Shared Wo + Heterogeneous LoRA O + Read-Only Post-Attn SConv4 & Residual
+    if (kprof) kprof->rec_end(rt->stream, is_global ? kprof->kv12s : kprof->swa);
+    if (kprof) kprof->rec_start(rt->stream);
     if (use_p12) {
         launch_batch_dense_gemm_pico12(rt->d_b_attn_out, L.wo_p12, rt->d_b_wo_out, T, rt->stream);
     } else {
@@ -6229,6 +6252,8 @@ static int multiseq_spec_run_visit(
         hist_a, rt->d_b_cur, attn_add_a, B, RT_HIDDEN, 1, inv_s5);
 
     // 5. Shared MoE FFN across ALL T ragged tokens (1 weight read; TC MoE when T >= tc_moe_min_m!)
+    if (kprof) kprof->rec_end(rt->stream, kprof->wo_sc);
+    if (kprof) kprof->rec_start(rt->stream);
     if (pass_idx == 0) {
         batch_depth_mix_rmsnorm_bf16_kernel<<<T, 256, 0, rt->stream>>>(
             rt->d_b_blocks, rt->d_b_cur, rt->attn_res_mlp_q[phys], L.mlp_norm,
@@ -6297,6 +6322,7 @@ static int multiseq_spec_run_visit(
         rt->d_b_moe_out, L.mlp_sconv, nullptr, st_visit, st_seq_stride, (2 * RT_KV_DIM + RT_HIDDEN) * 3,
         rt->d_ms_b_seq_slots, rt->d_ms_b_seg_start, rt->d_ms_b_seg_len,
         hist_m, rt->d_b_cur, 1, B, RT_HIDDEN, 1, inv_s5);
+    if (kprof) kprof->rec_end(rt->stream, kprof->moe);
     cudaError_t v_err = cudaPeekAtLastError();
     return (v_err == cudaSuccess) ? 0 : static_cast<int>(v_err);
 }
@@ -6306,8 +6332,16 @@ static int emit_multiseq_spec_48visit_body(
     int T, int B, int max_l_gt4,
     int max_global_splits,
     bool has_any_lora,
-    bool do_logits
+    bool do_logits,
+    bool do_kprof = false
 ) {
+    MsKernelProf kp{};
+    if (do_kprof) {
+        kp.active = true;
+        cudaEventCreate(&kp.a);
+        cudaEventCreate(&kp.b);
+    }
+    MsKernelProf* kpp = do_kprof ? &kp : nullptr;
     size_t t_hid_bytes = (size_t)T * RT_HIDDEN * sizeof(float);
     batch_embed_rmsnorm_f32_kernel<<<T, 256, 0, rt->stream>>>(rt->embed, rt->embed_norm, rt->d_b_toks, rt->d_b_cur, T);
 
@@ -6315,7 +6349,7 @@ static int emit_multiseq_spec_48visit_body(
     int visit = 0;
     int rc = 0;
     for (int il = 0; il < 6; ++il) {
-        rc = multiseq_spec_run_visit(rt, T, B, max_l_gt4, visit++, il, 0, max_global_splits, has_any_lora, num_blocks);
+        rc = multiseq_spec_run_visit(rt, T, B, max_l_gt4, visit++, il, 0, max_global_splits, has_any_lora, num_blocks, kpp);
         if (rc != 0) return rc;
     }
 
@@ -6342,13 +6376,13 @@ static int emit_multiseq_spec_48visit_body(
                     rt->d_b_bank, rt->d_b_bank_out, rt->loop_msg_q[ip - 6], rt->d_b_msgs,
                     bank_n, 4, T, RT_HIDDEN);
             }
-            rc = multiseq_spec_run_visit(rt, T, B, max_l_gt4, visit++, ip, pass, max_global_splits, has_any_lora, num_blocks);
+            rc = multiseq_spec_run_visit(rt, T, B, max_l_gt4, visit++, ip, pass, max_global_splits, has_any_lora, num_blocks, kpp);
             if (rc != 0) return rc;
         }
     }
 
     for (int il = 18; il < 24; ++il) {
-        rc = multiseq_spec_run_visit(rt, T, B, max_l_gt4, visit++, il, 0, max_global_splits, has_any_lora, num_blocks);
+        rc = multiseq_spec_run_visit(rt, T, B, max_l_gt4, visit++, il, 0, max_global_splits, has_any_lora, num_blocks, kpp);
         if (rc != 0) return rc;
     }
 
@@ -6360,6 +6394,7 @@ static int emit_multiseq_spec_48visit_body(
         rt->d_b_norm_q, rt->d_t_feats + (size_t)3 * T * RT_HIDDEN, T * RT_HIDDEN);
 
     if (do_logits) {
+        if (kpp) kpp->rec_start(rt->stream);
         if (rt->use_cert_i4 && rt->unembed_i4_q) {
             launch_batch_certified_lm_head_argmax_i4(
                 rt->d_b_norm_q, rt->unembed,
@@ -6379,6 +6414,14 @@ static int emit_multiseq_spec_48visit_body(
                 rt->d_b_cert_done_cnt, rt->d_b_argmax_out,
                 T, rt->stream);
         }
+        if (kpp) kpp->rec_end(rt->stream, kpp->lm_head);
+    }
+    if (kpp) {
+        double tot = kp.dm_ctrl + kp.dense6 + kp.kv12s + kp.swa + kp.wo_sc + kp.moe + kp.lm_head;
+        fprintf(stderr, "[MSKPROF] B=%d T=%d gt4=%d gsp=%d dm_ctrl=%.2f dense6=%.2f kv12s=%.2f swa=%.2f wo_sc=%.2f moe=%.2f lm_head=%.2f sum=%.2fms\n",
+                B, T, max_l_gt4, max_global_splits, kp.dm_ctrl, kp.dense6, kp.kv12s, kp.swa, kp.wo_sc, kp.moe, kp.lm_head, tot);
+        cudaEventDestroy(kp.a);
+        cudaEventDestroy(kp.b);
     }
     cudaError_t err = cudaPeekAtLastError();
     return (err == cudaSuccess) ? 0 : static_cast<int>(err);
@@ -6485,7 +6528,13 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
     if (it == rt->multiseq_spec_graph_cache.end()) {
         if (rt->multiseq_spec_graph_cache.size() >= 512) s_ms_full++;
         else s_ms_eager++;
-        int emit_rc = inkling::emit_multiseq_spec_48visit_body(rt, T, B, max_l_gt4, max_global_splits, has_any_lora, do_logits);
+        static const bool s_kprof_en = []() {
+            const char* e = getenv("INKLING_MS_KERNEL_PROF");
+            return e && e[0] == '1' && e[1] == '\0';
+        }();
+        static std::atomic<int> s_kprof_cnt{0};
+        bool do_kp = s_kprof_en && B == 4 && max_global_splits >= 16 && s_kprof_cnt.fetch_add(1) < 3;
+        int emit_rc = inkling::emit_multiseq_spec_48visit_body(rt, T, B, max_l_gt4, max_global_splits, has_any_lora, do_logits, do_kp);
         if (emit_rc != 0) {
             cudaStreamSynchronize(rt->stream);
             return emit_rc;

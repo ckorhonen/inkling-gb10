@@ -6314,7 +6314,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     }
 }
 
-template <int MR_SUB>
+template <int MR_SUB, bool MAX_L_GT4 = true>
 __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
     const float* __restrict__ rel_bias,               // [T, 24, 1025] or nullptr (on-the-fly)
@@ -6348,7 +6348,8 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     int subwarp_id = threadIdx.x >> 4;
     int lane16 = threadIdx.x & 15;
     int g = warp_id % 3;
-    int m_base = (warp_id / 3) * MR_SUB;
+    int w_grp = warp_id / 3; // 0, 1, or 2 (warps 6,7 unused for compute)
+    int m_base = MAX_L_GT4 ? (w_grp * MR_SUB) : 0;
     int qh = kvh * 3 + g;
 
     int seq = d_b_seq_slots[b];
@@ -6357,7 +6358,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     int pos_base = d_b_pos_base[b];
     int seq_splits = multiseq_splits_for_pos(pos_base, 0);
     if (split >= seq_splits) {
-        if (m_base < seg_len && lane == 0) {
+        if ((MAX_L_GT4 ? (m_base < seg_len) : (w_grp == 0)) && lane == 0) {
             #pragma unroll
             for (int t = 0; t < MR_SUB; ++t) {
                 int l = m_base + t;
@@ -6378,7 +6379,10 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     float m_run[MR_SUB], l_run[MR_SUB];
     float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
     int cur_pos[MR_SUB];
-    const bool warp_active = (m_base < seg_len);
+    // R234b: When !MAX_L_GT4, warps 0..2 AND 3..5 both collaborate on Phase 1 (2x active compute warps!).
+    const bool warp_active = MAX_L_GT4 ? (m_base < seg_len) : (w_grp < 2);
+    const bool warp_owner = MAX_L_GT4 ? warp_active : (w_grp == 0);
+    const bool warp_helper = (!MAX_L_GT4) && (w_grp == 1);
     #pragma unroll
     for (int t = 0; t < MR_SUB; ++t) {
         int l = m_base + t;
@@ -6427,7 +6431,8 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
             __syncthreads();
 
             if (warp_active) {
-                const bool tile_all_far = (rel_bias == nullptr) && (pos_base - (t_base + tile_len - 1)) >= 1024;
+                // Bit-exact: multiseq_compute_rel_bias_kernel sets rel_bias[..., 1024] == -sinks[tok, qh].
+                const bool tile_all_far = (pos_base - (t_base + tile_len - 1)) >= 1024;
                 float neg_sink[MR_SUB];
                 if (tile_all_far) {
                     #pragma unroll
@@ -6438,7 +6443,9 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
                             : 0.0f;
                     }
                 }
-                for (int ti = 0; ti < tile_len; ++ti) {
+                const int ti_start = MAX_L_GT4 ? 0 : w_grp;
+                const int ti_step  = MAX_L_GT4 ? 1 : 2;
+                for (int ti = ti_start; ti < tile_len; ti += ti_step) {
                     int pos = t_base + ti;
                     uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
                     uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
@@ -6473,6 +6480,59 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
         }
     }
 
+    // R234b: Merge helper warps (3..5) into owner warps (0..2) once after Phase 1 via dead s_k/s_v SMEM (0 extra SMEM!).
+    if constexpr (!MAX_L_GT4) {
+        static_assert(MR_SUB == 4, "warp-collab KV12S merge assumes MR_SUB==4");
+        float* sm_k = reinterpret_cast<float*>(s_k); // 1024 floats (holds t=0,1: 2*3*32*4 = 768 floats)
+        float* sm_v = reinterpret_cast<float*>(s_v); // 1024 floats (holds t=2,3: 768 floats + m,l: 24 floats)
+        if (warp_helper) {
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                int base = ((t * 3 + g) * 32 + lane) * 4;
+                sm_k[base + 0] = o0[t]; sm_k[base + 1] = o1[t];
+                sm_k[base + 2] = o2[t]; sm_k[base + 3] = o3[t];
+            }
+            #pragma unroll
+            for (int t = 2; t < 4; ++t) {
+                int base = (((t - 2) * 3 + g) * 32 + lane) * 4;
+                sm_v[base + 0] = o0[t]; sm_v[base + 1] = o1[t];
+                sm_v[base + 2] = o2[t]; sm_v[base + 3] = o3[t];
+            }
+            if (lane == 0) {
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    sm_v[768 + t * 6 + g * 2 + 0] = m_run[t];
+                    sm_v[768 + t * 6 + g * 2 + 1] = l_run[t];
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_owner) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < seg_len) {
+                    float m2 = sm_v[768 + t * 6 + g * 2 + 0];
+                    float l2 = sm_v[768 + t * 6 + g * 2 + 1];
+                    if (l2 > 0.0f) {
+                        const float* sp = (t < 2) ? sm_k : sm_v;
+                        int tt = (t < 2) ? t : (t - 2);
+                        int base = ((tt * 3 + g) * 32 + lane) * 4;
+                        float nm = fmaxf(m_run[t], m2);
+                        float eo = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - nm);
+                        float eh = __expf(m2 - nm);
+                        o0[t] = fmaf(o0[t], eo, eh * sp[base + 0]);
+                        o1[t] = fmaf(o1[t], eo, eh * sp[base + 1]);
+                        o2[t] = fmaf(o2[t], eo, eh * sp[base + 2]);
+                        o3[t] = fmaf(o3[t], eo, eh * sp[base + 3]);
+                        l_run[t] = fmaf(l_run[t], eo, eh * l2);
+                        m_run[t] = nm;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
     // Phase 2: Own-sequence private staged BF16 tokens inside their true page split
     int s0 = (pos_base >> 7) % seq_splits;
     int s1 = ((pos_base + seg_len - 1) >> 7) % seq_splits;
@@ -6490,7 +6550,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
         }
         __syncthreads();
 
-        if (warp_active) {
+        if (warp_owner) {
             for (int j = 0; j < seg_len; ++j) {
                 int pos_j = pos_base + j;
                 if (((pos_j >> 7) % seq_splits) != split) continue;
@@ -6524,7 +6584,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
         }
     }
 
-    if (warp_active) {
+    if (warp_owner) {
         #pragma unroll
         for (int t = 0; t < MR_SUB; ++t) {
             int l = m_base + t;
@@ -6575,12 +6635,19 @@ void launch_multiseq_spec_attn_kv12s_stage1(
     cudaStream_t stream
 ) {
     dim3 grid(B_KV_HEADS, max_splits, B);
-    (void)max_l_gt4;
-    multiseq_spec_attn_kv12s_stage1_kernel<4><<<grid, 256, 0, stream>>>(
-        q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
-        d_seq_block_tables, max_global_pages,
-        d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
-        max_splits, B, partial_out, partial_m, partial_l);
+    if (max_l_gt4) {
+        multiseq_spec_attn_kv12s_stage1_kernel<4, true><<<grid, 256, 0, stream>>>(
+            q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+            d_seq_block_tables, max_global_pages,
+            d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+            max_splits, B, partial_out, partial_m, partial_l);
+    } else {
+        multiseq_spec_attn_kv12s_stage1_kernel<4, false><<<grid, 256, 0, stream>>>(
+            q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+            d_seq_block_tables, max_global_pages,
+            d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+            max_splits, B, partial_out, partial_m, partial_l);
+    }
 }
 
 // Accepted-only global KV12S commit: ZERO rejected tokens ever touch KV12S or spill counters!
