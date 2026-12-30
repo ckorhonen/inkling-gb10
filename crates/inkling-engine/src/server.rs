@@ -3048,11 +3048,67 @@ fn write_sse_done(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
+fn byte_level_inverse_map() -> &'static std::collections::HashMap<char, u8> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<char, u8>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        // Standard GPT-2 ByteLevel bijection (matches Inkling-2-Mini tokenizer.json decoder).
+        let mut bs: Vec<u8> = (b'!'..=b'~')
+            .chain(0xA1u8..=0xACu8)
+            .chain(0xAEu8..=0xFFu8)
+            .collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut n = 0u32;
+        for b in 0u8..=255u8 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let mut m = std::collections::HashMap::with_capacity(256);
+        for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+            if let Some(ch) = char::from_u32(c) {
+                m.insert(ch, b);
+            }
+        }
+        m
+    })
+}
+
+fn byte_level_token_raw_bytes(tok_str: &str) -> Vec<u8> {
+    let inv = byte_level_inverse_map();
+    let mut out = Vec::with_capacity(tok_str.len());
+    for ch in tok_str.chars() {
+        if let Some(&b) = inv.get(&ch) {
+            out.push(b);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}
+
+fn top_token_entry_bytes(tokenizer: &Tokenizer, tid: u32) -> (String, Vec<u8>) {
+    if let Some(raw_tok) = tokenizer.id_to_token(tid) {
+        if raw_tok.starts_with("<|") && raw_tok.ends_with("|>") {
+            let b = raw_tok.as_bytes().to_vec();
+            return (raw_tok, b);
+        }
+        let raw_bytes = byte_level_token_raw_bytes(&raw_tok);
+        let disp = String::from_utf8_lossy(&raw_bytes).into_owned();
+        return (disp, raw_bytes);
+    }
+    let s = tokenizer.decode(&[tid], false).unwrap_or_default();
+    let b = s.as_bytes().to_vec();
+    (s, b)
+}
+
 fn assemble_chat_logprobs_with<F>(
     traces: &[crate::runtime::TokenLogprobTrace],
     mut decode_step: F,
     mut parser: InklingStreamParser,
-    mut top_tok_str: impl FnMut(u32) -> String,
+    mut top_tok_bytes: impl FnMut(u32) -> (String, Vec<u8>),
 ) -> (String, String, Vec<Value>, bool)
 where
     F: FnMut(Option<u32>) -> String,
@@ -3086,11 +3142,11 @@ where
                 .top_logprobs
                 .iter()
                 .map(|&(tid, lp)| {
-                    let ts = top_tok_str(tid);
+                    let (ts, tb) = top_tok_bytes(tid);
                     json!({
                         "token": ts,
                         "logprob": lp,
-                        "bytes": ts.as_bytes()
+                        "bytes": tb
                     })
                 })
                 .collect();
@@ -3658,7 +3714,7 @@ fn handle_client(
                                     None => dec.finish(&tokenizer),
                                 },
                                 parser,
-                                |tid| tokenizer.decode(&[tid], false).unwrap_or_default(),
+                                |tid| top_token_entry_bytes(&tokenizer, tid),
                             );
                             let stopped = !req.ignore_eos && (res.hit_eos || hit_marker);
                             let finish_reason = if stopped { "stop" } else { "length" };
@@ -4446,7 +4502,11 @@ mod tests {
                 None => "é".to_string(),
             },
             super::InklingStreamParser::new(false),
-            |tid| format!("t{tid}"),
+            |tid| {
+                let s = format!("t{tid}");
+                let b = s.as_bytes().to_vec();
+                (s, b)
+            },
         );
         assert_eq!(rc1, "hmm");
         assert_eq!(vis1, "hi é");
@@ -4462,13 +4522,18 @@ mod tests {
                 None => String::new(),
             },
             super::InklingStreamParser::new_in_text(false),
-            |_| "<|".to_string(),
+            |_| ("<|".to_string(), b"<|".to_vec()),
         );
         assert!(rc2.is_empty());
         assert_eq!(vis2, "<|");
         assert_eq!(lp2.len(), 1);
         assert_eq!(bytes_from_entries(&lp2), vis2.as_bytes());
         assert!((lp2[0]["logprob"].as_f64().unwrap() - (-0.4)).abs() < 1e-12);
+
+        // Case 3: GPT-2 ByteLevel inverse recovers raw partial UTF-8 bytes without U+FFFD
+        assert_eq!(super::byte_level_token_raw_bytes("Ã"), vec![0xC3u8]);
+        assert_eq!(super::byte_level_token_raw_bytes("©"), vec![0xA9u8]);
+        assert_eq!(super::byte_level_token_raw_bytes("Ġhi"), b" hi".to_vec());
     }
 
     #[test]

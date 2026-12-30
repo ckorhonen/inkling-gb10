@@ -4612,11 +4612,15 @@ __global__ void tc_reduce_f32_slots_to_bf16_kernel(
 
 TcMoeSmallScratch* tc_moe_small_scratch_create() {
     auto* sc = new TcMoeSmallScratch{};
-    cudaMalloc(&sc->d_exp_offsets, (PF_NUM_EXPERTS + 1) * sizeof(int32_t));
-    cudaMalloc(&sc->d_exp_tokens, (size_t)PF_TC_SMALL_MAX_PAIRS * sizeof(int32_t));
-    cudaMalloc(&sc->d_exp_slots, (size_t)PF_TC_SMALL_MAX_PAIRS * sizeof(int32_t));
-    cudaMalloc(&sc->d_inter_sorted_h, (size_t)PF_TC_SMALL_MAX_PAIRS * PF_INTER * sizeof(__half));
-    cudaMalloc(&sc->d_y_slots_f32, (size_t)PF_TC_SMALL_MAX_PAIRS * PF_HIDDEN * sizeof(float));
+    if (cudaMalloc(&sc->d_exp_offsets, (PF_NUM_EXPERTS + 1) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&sc->d_exp_tokens, (size_t)PF_TC_SMALL_MAX_PAIRS * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&sc->d_exp_slots, (size_t)PF_TC_SMALL_MAX_PAIRS * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&sc->d_inter_sorted_h, (size_t)PF_TC_SMALL_MAX_PAIRS * PF_INTER * sizeof(__half)) != cudaSuccess ||
+        cudaMalloc(&sc->d_y_slots_f32, (size_t)PF_TC_SMALL_MAX_PAIRS * PF_HIDDEN * sizeof(float)) != cudaSuccess) {
+        tc_moe_small_scratch_destroy(sc);
+        cudaGetLastError();
+        return nullptr;
+    }
     return sc;
 }
 

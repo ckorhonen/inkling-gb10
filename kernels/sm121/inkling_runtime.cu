@@ -1073,10 +1073,10 @@ __global__ void argmax_stage1_kernel(
     int gid = blockIdx.x * blockDim.x + tid;
     int stride = gridDim.x * blockDim.x;
     float best_v = -INFINITY;
-    int32_t best_i = 0;
+    int32_t best_i = INT32_MAX;
     for (int i = gid; i < n; i += stride) {
         float v = logits[i];
-        if (v > best_v) { best_v = v; best_i = i; }
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
     }
     __shared__ float s_v[256];
     __shared__ int32_t s_i[256];
@@ -1084,9 +1084,13 @@ __global__ void argmax_stage1_kernel(
     s_i[tid] = best_i;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && s_v[tid + s] > s_v[tid]) {
-            s_v[tid] = s_v[tid + s];
-            s_i[tid] = s_i[tid + s];
+        if (tid < s) {
+            float cv = s_v[tid + s];
+            int32_t ci = s_i[tid + s];
+            if (cv > s_v[tid] || (cv == s_v[tid] && ci < s_i[tid])) {
+                s_v[tid] = cv;
+                s_i[tid] = ci;
+            }
         }
         __syncthreads();
     }
@@ -1103,14 +1107,16 @@ __global__ void argmax_stage2_kernel(
     int32_t* __restrict__ out_argmax
 ) {
     float best_v = -INFINITY;
-    int32_t best_i = 0;
+    int32_t best_i = INT32_MAX;
     for (int i = 0; i < num_blocks; ++i) {
-        if (block_vals[i] > best_v) {
-            best_v = block_vals[i];
-            best_i = block_ids[i];
+        float v = block_vals[i];
+        int32_t id = block_ids[i];
+        if (v > best_v || (v == best_v && id < best_i)) {
+            best_v = v;
+            best_i = id;
         }
     }
-    *out_argmax = best_i;
+    *out_argmax = (best_i == INT32_MAX) ? 0 : best_i;
 }
 
 // Hill-Climb R6: Zero-Host-Copy Direct Single-Token Multi-LoRA SGMV (Shrink + Expand in 2 tiny launches, 0 H2D copies!)
@@ -3571,9 +3577,15 @@ extern "C" int inkling_runtime_forward_batch(
     int inject_dflash_ctx,
     int32_t* out_argmax_host
 ) {
+    if (!handle || !tokens_host) return -1;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (M < 1 || M > InklingRuntimeHandle::MAX_BM) return -1;
-    if (pos_base + M > rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (pos_base < 0 || (int64_t)pos_base + (int64_t)M > (int64_t)rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (adapter_slot < -1 || adapter_slot >= rt->max_lora_slots) return -1;
+    if (adapter_slot >= 0 && !rt->lora_slots[adapter_slot].loaded) return -1;
+    for (int i = 0; i < M; ++i) {
+        if (tokens_host[i] < 0 || tokens_host[i] >= RT_VOCAB_UNPADDED) return -1;
+    }
     rt->pending_spec_kind = InklingRuntimeHandle::PENDING_SPEC_NONE;
     rt->last_ms_spec_valid = false;
     rt->last_tree_M = 0;
@@ -4162,6 +4174,11 @@ extern "C" int inkling_runtime_forward_tree(
         if (d > max_depth) max_depth = d;
     }
     if (pos_base < 0 || (int64_t)pos_base + (int64_t)max_depth + 1 > (int64_t)rt->max_global_pages * RT_PAGE_SIZE) return -2;
+    if (adapter_slot < -1 || adapter_slot >= rt->max_lora_slots) return -1;
+    if (adapter_slot >= 0 && !rt->lora_slots[adapter_slot].loaded) return -1;
+    for (int m = 0; m < M; ++m) {
+        if (tokens_host[m] < 0 || tokens_host[m] >= RT_VOCAB_UNPADDED) return -1;
+    }
     rt->pending_spec_kind = InklingRuntimeHandle::PENDING_SPEC_NONE;
     rt->last_ms_spec_valid = false;
     rt->last_tree_M = 0;
@@ -4623,11 +4640,11 @@ struct RtScopedEv {
 static int pf_ctrl_window_rows() {
     static const int w = []() {
         const char* env = getenv("INKLING_PF_CTRL_WINDOW");
-        if (!env || !env[0]) return 0;
+        if (!env || !env[0]) return 192;
         char* end = nullptr;
         long v = strtol(env, &end, 10);
         if (end == env || *end != '\0' || v <= 0) return 0;
-        return (v >= 32 && v <= 1024) ? static_cast<int>(v) : 96;
+        return (v >= 32 && v <= 1024) ? static_cast<int>(v) : 192;
     }();
     return w;
 }
@@ -5518,6 +5535,7 @@ extern "C" int inkling_runtime_prefill_short_batch(
     int32_t seen_pages[32];
     int num_seen_pages = 0;
     for (int b = 0; b < B; ++b) {
+        if (tokens_host[b] < 0 || tokens_host[b] >= RT_VOCAB_UNPADDED) return -1;
         int s = seq_slots_host[b];
         int ss = seg_starts_host[b];
         int sl = seg_lens_host[b];
@@ -6127,6 +6145,7 @@ extern "C" int inkling_runtime_forward_multi_seq(
     int max_global_splits = 6;
     uint32_t seen_seq_slots = 0u;
     for (int b = 0; b < B; ++b) {
+        if (tokens_host[b] < 0 || tokens_host[b] >= RT_VOCAB_UNPADDED) return -1;
         int s = seq_slots_host[b];
         if (s < 0 || s >= rt->max_seqs) return -1;
         if ((seen_seq_slots & (1u << s)) != 0u) return -1;
@@ -6710,6 +6729,7 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
 
     int expected_start = 0;
     for (int b = 0; b < B; ++b) {
+        if (tokens_host[b] < 0 || tokens_host[b] >= RT_VOCAB_UNPADDED) return -1;
         int s = seq_slots_host[b];
         if (s < 0 || s >= rt->max_seqs) return -1;
         if ((seen_seq_slots & (1u << s)) != 0u) return -1;

@@ -3042,18 +3042,22 @@ __global__ void batch_argmax_stage1_kernel(
     const float* row = logits + (size_t)m * n;
 
     float best_v = -INFINITY;
-    int32_t best_i = 0;
+    int32_t best_i = INT32_MAX;
     for (int i = gid; i < n; i += stride) {
         float v = row[i];
-        if (v > best_v) { best_v = v; best_i = i; }
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
     }
     __shared__ float s_v[256];
     __shared__ int32_t s_i[256];
     s_v[tid] = best_v; s_i[tid] = best_i;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && s_v[tid + s] > s_v[tid]) {
-            s_v[tid] = s_v[tid + s]; s_i[tid] = s_i[tid + s];
+        if (tid < s) {
+            float cv = s_v[tid + s];
+            int32_t ci = s_i[tid + s];
+            if (cv > s_v[tid] || (cv == s_v[tid] && ci < s_i[tid])) {
+                s_v[tid] = cv; s_i[tid] = ci;
+            }
         }
         __syncthreads();
     }
@@ -3072,12 +3076,13 @@ __global__ void batch_argmax_stage2_kernel(
     int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= M) return;
     float best_v = -INFINITY;
-    int32_t best_i = 0;
+    int32_t best_i = INT32_MAX;
     for (int i = 0; i < 128; ++i) {
         float v = block_vals[m * 128 + i];
-        if (v > best_v) { best_v = v; best_i = block_ids[m * 128 + i]; }
+        int32_t id = block_ids[m * 128 + i];
+        if (v > best_v || (v == best_v && id < best_i)) { best_v = v; best_i = id; }
     }
-    out_argmax[m] = best_i;
+    out_argmax[m] = (best_i == INT32_MAX) ? 0 : best_i;
 }
 
 // Hill-Climb R10-D: Single-Read Multi-LoRA SGMV (streams A and B ONCE across ALL M tokens in registers!)
