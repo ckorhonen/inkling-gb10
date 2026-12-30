@@ -94,6 +94,10 @@ struct ChatCompletionRequest {
     reasoning_effort: Option<String>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    logprobs: Option<bool>,
+    #[serde(default)]
+    top_logprobs: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -1233,6 +1237,14 @@ enum EngineMsg {
         adapter_slot: i32,
         reply_tx: mpsc::Sender<Result<Vec<Option<f32>>>>,
     },
+    GenerateChatLogprobs {
+        prompt_ids: Vec<u32>,
+        max_tokens: usize,
+        adapter_slot: i32,
+        ignore_eos: bool,
+        top_k: usize,
+        reply_tx: mpsc::Sender<Result<crate::runtime::GreedyLogprobsResult>>,
+    },
 }
 
 fn make_adapter_desc(slot: i32) -> Option<AdapterDescriptor> {
@@ -1345,11 +1357,21 @@ fn engine_worker(
     let use_ms_spec = ms_spec_enabled() && rt.dflash_loaded && ms_global_cap > 0;
     let mut pending_gen: VecDeque<GenJob> = VecDeque::new();
     let mut pending_lp: VecDeque<(Vec<u32>, i32, mpsc::Sender<Result<Vec<Option<f32>>>>)> = VecDeque::new();
+    let mut pending_chat_lp: VecDeque<(Vec<u32>, usize, i32, bool, usize, mpsc::Sender<Result<crate::runtime::GreedyLogprobsResult>>)> = VecDeque::new();
     let mut prefilling: VecDeque<PrefillingSeq> = VecDeque::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut ran_multiseq = false;
     let mut short_pf_streak: usize = 0;
     let mut coalesce_deadline: Option<Instant> = None;
+    let first_arrival_probe_us: u64 = std::env::var("INKLING_FIRST_ARRIVAL_PROBE_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1200)
+        .min(10_000);
+    let long_dp_fix: bool = std::env::var("INKLING_MS_LONG_DP_FIX")
+        .ok()
+        .as_deref()
+        != Some("0");
     let use_online_budget = crate::online_budget::online_budget_enabled();
     let mut ms_lat_tracker = if use_online_budget {
         Some(crate::online_budget::MultiSeqLatencyTracker::new())
@@ -1359,12 +1381,16 @@ fn engine_worker(
 
     let drain_incoming = |rx: &mpsc::Receiver<EngineMsg>,
                           pg: &mut VecDeque<GenJob>,
-                          pl: &mut VecDeque<(Vec<u32>, i32, mpsc::Sender<Result<Vec<Option<f32>>>>)>| {
+                          pl: &mut VecDeque<(Vec<u32>, i32, mpsc::Sender<Result<Vec<Option<f32>>>>)>,
+                          pcl: &mut VecDeque<(Vec<u32>, usize, i32, bool, usize, mpsc::Sender<Result<crate::runtime::GreedyLogprobsResult>>)>| {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 EngineMsg::Generate(j) => pg.push_back(j),
                 EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx } => {
                     pl.push_back((prompt_ids, adapter_slot, reply_tx));
+                }
+                EngineMsg::GenerateChatLogprobs { prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx } => {
+                    pcl.push_back((prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx));
                 }
             }
         }
@@ -1385,16 +1411,19 @@ fn engine_worker(
     };
 
     loop {
-        if active.is_empty() && prefilling.is_empty() && pending_gen.is_empty() && pending_lp.is_empty() {
+        if active.is_empty() && prefilling.is_empty() && pending_gen.is_empty() && pending_lp.is_empty() && pending_chat_lp.is_empty() {
             match rx.recv() {
                 Ok(EngineMsg::Generate(j)) => pending_gen.push_back(j),
                 Ok(EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx }) => {
                     pending_lp.push_back((prompt_ids, adapter_slot, reply_tx));
                 }
+                Ok(EngineMsg::GenerateChatLogprobs { prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx }) => {
+                    pending_chat_lp.push_back((prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx));
+                }
                 Err(_) => break,
             }
         }
-        drain_incoming(&rx, &mut pending_gen, &mut pending_lp);
+        drain_incoming(&rx, &mut pending_gen, &mut pending_lp, &mut pending_chat_lp);
 
         // Drop already-disconnected jobs before admission or solo execution.
         pending_gen.retain(|j| !j.client_closed.load(Ordering::Acquire));
@@ -1415,7 +1444,45 @@ fn engine_worker(
                     let _ = reply_tx.send(res);
                     continue;
                 }
+                if let Some((pids, max_toks, slot, ignore_eos, top_k, reply_tx)) = pending_chat_lp.pop_front() {
+                    let res = rt.generate_chat_greedy_with_logprobs(&pids, max_toks, slot, ignore_eos, top_k);
+                    let _ = reply_tx.send(res);
+                    continue;
+                }
             }
+        }
+
+        // R239 (spark.cu #4): optional short first-arrival burst probe before solo fast path.
+        if first_arrival_probe_us > 0
+            && active.is_empty()
+            && prefilling.is_empty()
+            && pending_gen.len() == 1
+            && pending_lp.is_empty()
+            && pending_chat_lp.is_empty()
+            && rt.max_concurrent_seqs >= 2
+            && pending_gen.front().is_some_and(|j| {
+                j.vision.is_none()
+                    && j.adapter_slot < 0
+                    && (18..=513).contains(&j.prompt_ids.len())
+            })
+        {
+            match rx.recv_timeout(std::time::Duration::from_micros(first_arrival_probe_us)) {
+                Ok(EngineMsg::Generate(j)) => {
+                    if !j.client_closed.load(Ordering::Acquire) {
+                        pending_gen.push_back(j);
+                    }
+                }
+                Ok(EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx }) => {
+                    pending_lp.push_back((prompt_ids, adapter_slot, reply_tx));
+                }
+                Ok(EngineMsg::GenerateChatLogprobs { prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx }) => {
+                    pending_chat_lp.push_back((prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout)
+                | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+            drain_incoming(&rx, &mut pending_gen, &mut pending_lp, &mut pending_chat_lp);
+            pending_gen.retain(|j| !j.client_closed.load(Ordering::Acquire));
         }
 
         // Zero-regression C=1 fast path: when only ONE request is active/queued, run
@@ -1425,6 +1492,7 @@ fn engine_worker(
             && prefilling.is_empty()
             && pending_gen.len() == 1
             && pending_lp.is_empty()
+            && pending_chat_lp.is_empty()
             && pending_gen.front().is_some_and(|j| j.vision.is_none())
         {
             let job = pending_gen.pop_front().unwrap();
@@ -1449,7 +1517,7 @@ fn engine_worker(
                 }
                 new_msgs.iter().any(|m| match m {
                     EngineMsg::Generate(j) => !j.client_closed.load(Ordering::Acquire),
-                    EngineMsg::ScoreLogprobs { .. } => false,
+                    EngineMsg::ScoreLogprobs { .. } | EngineMsg::GenerateChatLogprobs { .. } => false,
                 })
             };
             let gen_res = if rt.dflash_loaded {
@@ -1482,6 +1550,9 @@ fn engine_worker(
                     }
                     EngineMsg::ScoreLogprobs { prompt_ids, adapter_slot, reply_tx } => {
                         pending_lp.push_back((prompt_ids, adapter_slot, reply_tx));
+                    }
+                    EngineMsg::GenerateChatLogprobs { prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx } => {
+                        pending_chat_lp.push_back((prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx));
                     }
                 }
             }
@@ -1608,11 +1679,15 @@ fn engine_worker(
                         pending_lp.push_back((prompt_ids, adapter_slot, reply_tx));
                         break;
                     }
+                    Ok(EngineMsg::GenerateChatLogprobs { prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx }) => {
+                        pending_chat_lp.push_back((prompt_ids, max_tokens, adapter_slot, ignore_eos, top_k, reply_tx));
+                        break;
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout)
                     | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            drain_incoming(&rx, &mut pending_gen, &mut pending_lp);
+            drain_incoming(&rx, &mut pending_gen, &mut pending_lp, &mut pending_chat_lp);
             pending_gen.retain(|j| !j.client_closed.load(Ordering::Acquire));
             if pending_gen.is_empty() {
                 coalesce_deadline = None;
@@ -1891,7 +1966,7 @@ fn engine_worker(
                         }
                     }
                 }
-                let _ = neural_calls;
+                let ms_prof_draft_ms = t_ms_draft.elapsed().as_secs_f64() * 1000.0;
 
                 if let Some(msg) = draft_err {
                     for item in step_items {
@@ -1914,7 +1989,12 @@ fn engine_worker(
                     if long_dp && step_items.iter().map(|it| it.pos).sum::<usize>() / b >= 4096 {
                         // R235a: Empirical 2-state (t, gt4) B=4 ~15.5K curve from r234b [MSKPROF]:
                         // verify(T, gt4) ≈ 35.5 + 4.25 * T + 8.5 * gt4 ms; draft ≈ 12.75 ms.
-                        let d_eff = 12.75f64.max(draft_cost_ms);
+                        // R239 (INKLING_MS_LONG_DP_FIX=1): do not charge 12.75 ms when no neural draft ran.
+                        let d_eff = if long_dp_fix && neural_calls == 0 {
+                            0.0
+                        } else {
+                            12.75f64.max(draft_cost_ms)
+                        };
                         let max_t = max_ls.iter().sum::<usize>().min(32);
                         let mut dp = vec![[f64::NEG_INFINITY; 2]; max_t + 1];
                         let mut back = vec![vec![[0u8; 2]; max_t + 1]; b];
@@ -2025,10 +2105,10 @@ fn engine_worker(
                     sched.reset_if_empty();
                     continue;
                 }
+                let ms_prof_verify_ms = t_ms_verify.elapsed().as_secs_f64() * 1000.0;
                 if let Some(lt) = ms_lat_tracker.as_mut() {
-                    let obs_ms = t_ms_verify.elapsed().as_secs_f64() * 1000.0;
                     let prior_ms = ms_spec_est_verify_ms(t_total, max_l_gt4);
-                    lt.observe(t_total, max_l_gt4, obs_ms, prior_ms);
+                    lt.observe(t_total, max_l_gt4, ms_prof_verify_ms, prior_ms);
                 }
 
                 let mut commit_lens = vec![0usize; b];
@@ -2106,8 +2186,6 @@ fn engine_worker(
                     post_items.push((item, emitted, accepted, next_tok, finished));
                 }
 
-                let ms_prof_draft_ms = t_ms_draft.elapsed().as_secs_f64() * 1000.0;
-                let ms_prof_verify_ms = t_ms_verify.elapsed().as_secs_f64() * 1000.0;
                 let t_ms_commit = Instant::now();
                 if let Err(e) = rt.gpu.commit_multi_seq_spec(&commit_lens, true) {
                     let msg = e.to_string();
@@ -3304,6 +3382,133 @@ fn handle_client(
                         let _ = write_sse_done(&mut stream);
                     }
                 }
+            } else if req.logprobs == Some(true) && vision_payload.is_none() {
+                let top_k = req.top_logprobs.unwrap_or(0).min(20);
+                let (reply_tx, reply_rx) = mpsc::channel();
+                match tx.try_send(EngineMsg::GenerateChatLogprobs {
+                    prompt_ids: prompt_ids.clone(),
+                    max_tokens,
+                    adapter_slot: slot,
+                    ignore_eos: req.ignore_eos,
+                    top_k,
+                    reply_tx,
+                }) {
+                    Ok(()) => match reply_rx.recv() {
+                        Ok(Ok(res)) => {
+                            let mut dec = IncrementalUtf8Decoder::new(max_tokens);
+                            let mut parser = if force_text_prefix {
+                                InklingStreamParser::new_in_text(req.ignore_eos)
+                            } else {
+                                InklingStreamParser::new(req.ignore_eos)
+                            };
+                            let mut rc_acc = String::new();
+                            let mut vis_acc = String::new();
+                            let mut lp_entries: Vec<Value> = Vec::with_capacity(res.traces.len());
+                            for (idx, tr) in res.traces.iter().enumerate() {
+                                let td = dec.push(&tokenizer, &[tr.token_id]);
+                                let out = if !td.is_empty() {
+                                    parser.push(&td)
+                                } else if idx + 1 == res.traces.len() {
+                                    let tail = dec.finish(&tokenizer);
+                                    if !tail.is_empty() { parser.push(&tail) } else { StreamChunkOut::default() }
+                                } else {
+                                    StreamChunkOut::default()
+                                };
+                                if let Some(rs) = out.reasoning {
+                                    rc_acc.push_str(&rs);
+                                }
+                                if let Some(cs) = out.content {
+                                    if !cs.is_empty() {
+                                        vis_acc.push_str(&cs);
+                                        let top_arr: Vec<Value> = tr
+                                            .top_logprobs
+                                            .iter()
+                                            .map(|&(tid, lp)| {
+                                                let ts = tokenizer.decode(&[tid], false).unwrap_or_default();
+                                                json!({
+                                                    "token": ts,
+                                                    "logprob": lp,
+                                                    "bytes": ts.as_bytes()
+                                                })
+                                            })
+                                            .collect();
+                                        lp_entries.push(json!({
+                                            "token": cs,
+                                            "logprob": tr.logprob,
+                                            "bytes": cs.as_bytes(),
+                                            "top_logprobs": top_arr
+                                        }));
+                                    }
+                                }
+                            }
+                            let tail = dec.finish(&tokenizer);
+                            if !tail.is_empty() {
+                                let out = parser.push(&tail);
+                                if let Some(rs) = out.reasoning { rc_acc.push_str(&rs); }
+                                if let Some(cs) = out.content {
+                                    if !cs.is_empty() {
+                                        vis_acc.push_str(&cs);
+                                        if let Some(last) = lp_entries.last_mut().and_then(|v| v.as_object_mut()) {
+                                            let merged = format!("{}{}", last.get("token").and_then(|v| v.as_str()).unwrap_or(""), cs);
+                                            last.insert("bytes".to_string(), json!(merged.as_bytes()));
+                                            last.insert("token".to_string(), Value::String(merged));
+                                        }
+                                    }
+                                }
+                            }
+                            let fout = parser.finish();
+                            if let Some(rs) = fout.reasoning { rc_acc.push_str(&rs); }
+                            if let Some(cs) = fout.content {
+                                if !cs.is_empty() {
+                                    vis_acc.push_str(&cs);
+                                    if let Some(last) = lp_entries.last_mut().and_then(|v| v.as_object_mut()) {
+                                        let merged = format!("{}{}", last.get("token").and_then(|v| v.as_str()).unwrap_or(""), cs);
+                                        last.insert("bytes".to_string(), json!(merged.as_bytes()));
+                                        last.insert("token".to_string(), Value::String(merged));
+                                    }
+                                }
+                            }
+                            let stopped = !req.ignore_eos && (res.hit_eos || parser.hit_stop_marker());
+                            let finish_reason = if stopped { "stop" } else { "length" };
+                            let mut message = Map::new();
+                            message.insert("role".to_string(), Value::String("assistant".to_string()));
+                            message.insert("content".to_string(), Value::String(vis_acc));
+                            if !rc_acc.is_empty() {
+                                message.insert("reasoning_content".to_string(), Value::String(rc_acc));
+                            }
+                            let resp = json!({
+                                "id": "chatcmpl-inkling-gb10",
+                                "object": "chat.completion",
+                                "model": req.model,
+                                "choices": [{
+                                    "index": 0,
+                                    "message": message,
+                                    "logprobs": {"content": lp_entries},
+                                    "finish_reason": finish_reason
+                                }],
+                                "usage": usage_json(prompt_ids.len(), res.generated_tokens.len(), 0),
+                                "inkling_metrics": {
+                                    "ttft_ms": res.ttft_ms,
+                                    "decode_tps": res.decode_tps,
+                                    "adapter_slot": slot
+                                }
+                            });
+                            let _ = send_json(&mut stream, "200 OK", &resp);
+                        }
+                        Ok(Err(e)) => {
+                            let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                        }
+                        Err(_) => {
+                            let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                        }
+                    },
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                    }
+                }
             } else {
                 let mut noop = |_ids: &[u32]| true;
                 match dispatch_generation(
@@ -3993,5 +4198,26 @@ mod tests {
         assert_eq!(ms_spec_max_l_for_pos(1022, 8, 262144), 2);
         assert_eq!(ms_spec_max_l_for_pos(16381, 8, 262144), 3);
         assert_eq!(ms_spec_max_l_for_pos(1024, 8, 1026), 2);
+    }
+
+    #[test]
+    fn chat_logprobs_request_and_f64_log_softmax_invariants() {
+        let req: super::ChatCompletionRequest = serde_json::from_str(
+            r#"{"model":"Inkling-2-Mini","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"logprobs":true,"top_logprobs":5}"#,
+        )
+        .unwrap();
+        assert_eq!(req.logprobs, Some(true));
+        assert_eq!(req.top_logprobs, Some(5));
+
+        let logits = [1.0f32, 3.0, 2.0, -1.0, 0.5, 2.5];
+        let tr = crate::runtime::compute_f64_log_softmax_topk(&logits, 1, 5);
+        assert_eq!(tr.token_id, 1);
+        assert_eq!(tr.top_logprobs.len(), 5);
+        assert_eq!(tr.top_logprobs[0].0, 1);
+        let psum: f64 = tr.top_logprobs.iter().map(|&(_, lp)| lp.exp()).sum();
+        assert!(psum <= 1.0001 && psum > 0.95, "bad psum={}", psum);
+        for w in tr.top_logprobs.windows(2) {
+            assert!(w[0].1 >= w[1].1);
+        }
     }
 }

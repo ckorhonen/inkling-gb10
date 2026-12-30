@@ -4325,6 +4325,86 @@ impl InklingEngineRuntime {
     }
 
     /// Compute exact teacher-forced prompt token logprobs (`out[0] = None`, `out[i] = ln P(tok[i] | tok[..i])`).
+    /// Protocol 6 exact greedy M=1 chat generation with full-vocab f64 log-softmax token traces.
+    pub fn generate_chat_greedy_with_logprobs(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        ignore_eos: bool,
+        top_k: usize,
+    ) -> Result<GreedyLogprobsResult> {
+        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.prefix_cache.invalidate_all();
+        self.gpu.reset_kv()?;
+
+        let t0 = Instant::now();
+        let n = prompt_tokens.len();
+        let mut pos = 0usize;
+        while n - pos >= 64 {
+            let chunk = (n - pos - 1).min(pf_max_chunk());
+            self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, false)?;
+            pos += chunk;
+        }
+        while pos < n - 1 {
+            let chunk = (n - 1 - pos).min(8);
+            self.gpu.forward_batch(
+                &prompt_tokens[pos..pos + chunk],
+                pos,
+                adapter_slot,
+                false,
+                false,
+                false,
+                None,
+            )?;
+            pos += chunk;
+        }
+
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+        let k = top_k.min(20);
+        let mut logits = vec![0.0f32; 200_058];
+        let mut generated_tokens = Vec::with_capacity(max_new_tokens.min(4096));
+        let mut traces = Vec::with_capacity(max_new_tokens.min(4096));
+        let mut cur_tok = prompt_tokens[n - 1];
+        let mut ttft_ms = 0.0f64;
+        let mut t_dec = Instant::now();
+        let mut hit_eos = false;
+
+        for step in 0..max_new_tokens {
+            let next_tok = self.gpu.forward_token(
+                cur_tok,
+                pos,
+                adapter_slot,
+                true,
+                Some(&mut logits),
+            )?;
+            if step == 0 {
+                ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                t_dec = Instant::now();
+            }
+            traces.push(compute_f64_log_softmax_topk(&logits, next_tok, k));
+            generated_tokens.push(next_tok);
+            pos += 1;
+            cur_tok = next_tok;
+            if next_tok == eos && !ignore_eos {
+                hit_eos = true;
+                break;
+            }
+        }
+        let decode_tps = if generated_tokens.len() > 1 {
+            (generated_tokens.len() - 1) as f64 / t_dec.elapsed().as_secs_f64().max(1e-6)
+        } else {
+            1000.0 / ttft_ms.max(1e-3)
+        };
+        Ok(GreedyLogprobsResult {
+            generated_tokens,
+            traces,
+            hit_eos,
+            ttft_ms,
+            decode_tps,
+        })
+    }
+
     /// Invalidates prefix cache and runs chunked prefill with exact BF16 unembed + FP32 softcap log-softmax.
     pub fn score_prompt_logprobs(
         &mut self,
@@ -4369,6 +4449,62 @@ impl InklingEngineRuntime {
             pos += chunk;
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenLogprobTrace {
+    pub token_id: u32,
+    pub logprob: f64,
+    pub top_logprobs: Vec<(u32, f64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GreedyLogprobsResult {
+    pub generated_tokens: Vec<u32>,
+    pub traces: Vec<TokenLogprobTrace>,
+    pub hit_eos: bool,
+    pub ttft_ms: f64,
+    pub decode_tps: f64,
+}
+
+pub fn compute_f64_log_softmax_topk(logits: &[f32], chosen: u32, k: usize) -> TokenLogprobTrace {
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in logits {
+        let fv = v as f64;
+        if fv > max_v {
+            max_v = fv;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        sum_exp += ((v as f64) - max_v).exp();
+    }
+    let log_z = max_v + sum_exp.ln();
+    let chosen_lp = ((logits[chosen as usize] as f64) - log_z).min(0.0);
+
+    let mut top: Vec<(u32, f64)> = Vec::with_capacity(k);
+    if k > 0 {
+        for (idx, &v) in logits.iter().enumerate() {
+            let fv = v as f64;
+            if top.len() < k || fv > top[top.len() - 1].1 {
+                let pos = top.iter().position(|&(_, s)| fv > s).unwrap_or(top.len());
+                if pos < k {
+                    top.insert(pos, (idx as u32, fv));
+                    if top.len() > k {
+                        top.pop();
+                    }
+                }
+            }
+        }
+        for entry in &mut top {
+            entry.1 = (entry.1 - log_z).min(0.0);
+        }
+    }
+    TokenLogprobTrace {
+        token_id: chosen,
+        logprob: chosen_lp,
+        top_logprobs: top,
     }
 }
 

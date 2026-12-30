@@ -902,6 +902,48 @@ __global__ void sum_top8_slots_to_bf16_kernel(
     out[idx] = __float2bfloat16(acc);
 }
 
+// R239 (TensorFold #5): 36 single-warp blocks per row, 2 adjacent cols/lane, ordered FP32 slot sum 0..7.
+__global__ void sum_top8_slots_to_bf16_warp_kernel(
+    const float* __restrict__ w2_slots, // [M * 8, 2304]
+    __nv_bfloat16* __restrict__ out,    // [M, 2304]
+    int M
+) {
+    const int blk_per_row = HIDDEN / 64; // 36
+    const int m = blockIdx.x / blk_per_row;
+    if (m >= M) return;
+    const int d2 = (blockIdx.x % blk_per_row) * 32 + threadIdx.x; // 0..1151
+    float a0 = 0.0f, a1 = 0.0f;
+    const size_t row_base = (size_t)m * TOP_K * (HIDDEN / 2) + d2;
+    const float2* slots2 = reinterpret_cast<const float2*>(w2_slots);
+    #pragma unroll
+    for (int e = 0; e < TOP_K; ++e) {
+        float2 v = slots2[row_base + (size_t)e * (HIDDEN / 2)];
+        a0 += v.x;
+        a1 += v.y;
+    }
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(out);
+    out2[(size_t)m * (HIDDEN / 2) + d2] = __floats2bfloat162_rn(a0, a1);
+}
+
+static bool moe_combine_warp_enabled() {
+    static const bool en = []() {
+        const char* ev = getenv("INKLING_MOE_COMBINE_WARP");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    return en;
+}
+
+static inline void launch_sum_top8_slots_to_bf16(
+    const float* w2_slots, __nv_bfloat16* out, int M, cudaStream_t stream
+) {
+    if (moe_combine_warp_enabled()) {
+        sum_top8_slots_to_bf16_warp_kernel<<<M * (HIDDEN / 64), 32, 0, stream>>>(w2_slots, out, M);
+    } else {
+        int n_x = M * HIDDEN;
+        sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(w2_slots, out, M);
+    }
+}
+
 // Hill-Climb R15A: Warp-parallel 128-bit (dual uint64_t) bitmask/ballot expert grouping for M<=16!
 __global__ void build_expert_groups_kernel(
     const int32_t* __restrict__ expert_ids,
@@ -1174,7 +1216,7 @@ inline void launch_nvfp4_moe_r4_h2(
         // R213: Zero-spill MAX_G=8 fallback (M >= 24 routes to Grouped Tensor-Core MoE).
         launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     }
-    sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(s.d_w2_slots, out, M);
+    launch_sum_top8_slots_to_bf16(s.d_w2_slots, out, M, stream);
 }
 
 } // namespace inkling
@@ -1954,8 +1996,7 @@ inline int launch_mxfp8_moe_impl(
     else if (M <= 8) launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     else launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
 
-    sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(
-        d_w2_slots, static_cast<__nv_bfloat16*>(out_bf16), M);
+    launch_sum_top8_slots_to_bf16(d_w2_slots, static_cast<__nv_bfloat16*>(out_bf16), M, stream);
     return static_cast<int>(cudaGetLastError());
 }
 

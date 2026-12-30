@@ -5801,7 +5801,7 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     }
 }
 
-template <bool IS_SWA, bool TILED, bool SKIP_ONE = false>
+template <bool IS_SWA, bool TILED, bool SKIP_ONE = false, bool ONE_BAR = false>
 __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ r_cur,
@@ -5930,34 +5930,63 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
         pf_fa2_load_kv_async<IS_SWA>(s_k[buf], s_v[buf], k_cache, v_cache, TILED ? nullptr : block_table, kvh, cur_pg, cur_tb, cur_tl);
         pf_fa2_cp_async_commit();
 
-        while (true) {
-            int nxt_pg = cur_pg, nxt_tb = cur_tb, nxt_tl = 0;
-            bool has_nxt = pf_fa2_advance_tile(nxt_pg, nxt_tb, nxt_tl, loop_start, local_end_max, p_last);
-            if (has_nxt) {
-                pf_fa2_load_kv_async<IS_SWA>(s_k[buf ^ 1], s_v[buf ^ 1], k_cache, v_cache, TILED ? nullptr : block_table, kvh, nxt_pg, nxt_tb, nxt_tl);
-                pf_fa2_cp_async_commit();
-                pf_fa2_cp_async_wait<1>();
-            } else {
+        if constexpr (ONE_BAR) {
+            while (true) {
                 pf_fa2_cp_async_wait<0>();
-            }
-            __syncthreads();
-            if (warp_active) {
-                int t_base = TILED ? (k_start + cur_tb) : cur_tb;
-                if (t_base <= (pos_base + min(M - 1, m_base + 15)) &&
-                    (!IS_SWA || (t_base + cur_tl - 1) > (pos_base + m_base - 1024))) {
-                    pf_fa2_compute_tile_tc<IS_SWA, SKIP_ONE>(
-                        q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
-                        m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
-                        cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
-                        m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                __syncthreads();
+                int nxt_pg = cur_pg, nxt_tb = cur_tb, nxt_tl = 0;
+                bool has_nxt = pf_fa2_advance_tile(nxt_pg, nxt_tb, nxt_tl, loop_start, local_end_max, p_last);
+                if (has_nxt) {
+                    pf_fa2_load_kv_async<IS_SWA>(s_k[buf ^ 1], s_v[buf ^ 1], k_cache, v_cache, TILED ? nullptr : block_table, kvh, nxt_pg, nxt_tb, nxt_tl);
+                    pf_fa2_cp_async_commit();
                 }
+                if (warp_active) {
+                    int t_base = TILED ? (k_start + cur_tb) : cur_tb;
+                    if (t_base <= (pos_base + min(M - 1, m_base + 15)) &&
+                        (!IS_SWA || (t_base + cur_tl - 1) > (pos_base + m_base - 1024))) {
+                        pf_fa2_compute_tile_tc<IS_SWA, SKIP_ONE>(
+                            q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                            m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                            cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                            m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                    }
+                }
+                if (!has_nxt) break;
+                cur_pg = nxt_pg;
+                cur_tb = nxt_tb;
+                cur_tl = nxt_tl;
+                buf ^= 1;
             }
-            __syncthreads();
-            if (!has_nxt) break;
-            cur_pg = nxt_pg;
-            cur_tb = nxt_tb;
-            cur_tl = nxt_tl;
-            buf ^= 1;
+        } else {
+            while (true) {
+                int nxt_pg = cur_pg, nxt_tb = cur_tb, nxt_tl = 0;
+                bool has_nxt = pf_fa2_advance_tile(nxt_pg, nxt_tb, nxt_tl, loop_start, local_end_max, p_last);
+                if (has_nxt) {
+                    pf_fa2_load_kv_async<IS_SWA>(s_k[buf ^ 1], s_v[buf ^ 1], k_cache, v_cache, TILED ? nullptr : block_table, kvh, nxt_pg, nxt_tb, nxt_tl);
+                    pf_fa2_cp_async_commit();
+                    pf_fa2_cp_async_wait<1>();
+                } else {
+                    pf_fa2_cp_async_wait<0>();
+                }
+                __syncthreads();
+                if (warp_active) {
+                    int t_base = TILED ? (k_start + cur_tb) : cur_tb;
+                    if (t_base <= (pos_base + min(M - 1, m_base + 15)) &&
+                        (!IS_SWA || (t_base + cur_tl - 1) > (pos_base + m_base - 1024))) {
+                        pf_fa2_compute_tile_tc<IS_SWA, SKIP_ONE>(
+                            q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                            m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                            cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                            m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                    }
+                }
+                __syncthreads();
+                if (!has_nxt) break;
+                cur_pg = nxt_pg;
+                cur_tb = nxt_tb;
+                cur_tl = nxt_tl;
+                buf ^= 1;
+            }
         }
     }
 
@@ -5994,25 +6023,36 @@ static bool pf_fa2_skip_one_enabled() {
     return enabled;
 }
 
+static bool pf_fa2_1bar_enabled() {
+    static const bool enabled = []() {
+        const char* ev = getenv("INKLING_PF_FA2_1BAR");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    return enabled;
+}
+
 static void pf_fa2_ensure_smem() {
     static std::atomic<int> state{0};
     if (state.load(std::memory_order_acquire) == 1) return;
-    cudaError_t e1 = cudaFuncSetAttribute(pf_causal_attn_bf16_tc_fast_kernel<true, false, false>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, PF_FA2_SMEM_BYTES);
-    cudaError_t e2 = cudaFuncSetAttribute(pf_causal_attn_bf16_tc_fast_kernel<false, false, false>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, PF_FA2_SMEM_BYTES);
-    cudaError_t e3 = cudaFuncSetAttribute(pf_causal_attn_bf16_tc_fast_kernel<false, true, false>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, PF_FA2_SMEM_BYTES);
-    cudaError_t e4 = cudaFuncSetAttribute(pf_causal_attn_bf16_tc_fast_kernel<false, false, true>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, PF_FA2_SMEM_BYTES);
-    cudaError_t e5 = cudaFuncSetAttribute(pf_causal_attn_bf16_tc_fast_kernel<false, true, true>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, PF_FA2_SMEM_BYTES);
-    if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess && e4 == cudaSuccess && e5 == cudaSuccess) {
+    auto reg = [](auto fn) {
+        return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, PF_FA2_SMEM_BYTES);
+    };
+    cudaError_t errs[] = {
+        reg(pf_causal_attn_bf16_tc_fast_kernel<true, false, false, false>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<true, false, false, true>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, false, false, false>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, true, false, false>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, false, true, false>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, true, true, false>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, false, true, true>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, true, true, true>),
+    };
+    bool ok = true;
+    for (cudaError_t e : errs) if (e != cudaSuccess) ok = false;
+    if (ok) {
         state.store(1, std::memory_order_release);
     } else {
-        fprintf(stderr, "[WARN] pf_fa2_ensure_smem failed: %s / %s / %s / %s / %s\n",
-                cudaGetErrorString(e1), cudaGetErrorString(e2), cudaGetErrorString(e3),
-                cudaGetErrorString(e4), cudaGetErrorString(e5));
+        fprintf(stderr, "[WARN] pf_fa2_ensure_smem failed\n");
         cudaGetLastError();
     }
 }
@@ -6029,16 +6069,29 @@ void launch_pf_attn_bf16(
     dim3 grid((M + PF_FA_Q_BLK - 1) / PF_FA_Q_BLK, PF_KV_HEADS);
     if (!pf_fa_legacy_enabled()) {
         pf_fa2_ensure_smem();
+        const bool one_bar = pf_fa2_1bar_enabled();
         if (is_swa) {
-            pf_causal_attn_bf16_tc_fast_kernel<true, false, false><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
-                q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
-                pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            if (one_bar) {
+                pf_causal_attn_bf16_tc_fast_kernel<true, false, false, true><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                    q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
+                    pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            } else {
+                pf_causal_attn_bf16_tc_fast_kernel<true, false, false, false><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                    q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
+                    pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            }
         } else if (pf_fa2_skip_one_enabled()) {
-            pf_causal_attn_bf16_tc_fast_kernel<false, false, true><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
-                q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
-                pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            if (one_bar) {
+                pf_causal_attn_bf16_tc_fast_kernel<false, false, true, true><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                    q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
+                    pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            } else {
+                pf_causal_attn_bf16_tc_fast_kernel<false, false, true, false><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                    q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
+                    pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            }
         } else {
-            pf_causal_attn_bf16_tc_fast_kernel<false, false, false><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+            pf_causal_attn_bf16_tc_fast_kernel<false, false, false, false><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
                 q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
                 pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
         }
@@ -6319,13 +6372,21 @@ void launch_pf_attn_kv12s_gathered(
                     if (!pf_fa_legacy_enabled()) {
                         pf_fa2_ensure_smem();
                         if (pf_fa2_skip_one_enabled()) {
-                            pf_causal_attn_bf16_tc_fast_kernel<false, true, true><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
-                                q, r_cur, rel_proj_t, sinks,
-                                pf->d_g_kv_k, pf->d_g_kv_v, nullptr,
-                                pos_base, M, k_start, k_len, is_first, is_last,
-                                pf->d_g_fa_o, pf->d_g_fa_m, pf->d_g_fa_l, out, gate);
+                            if (pf_fa2_1bar_enabled()) {
+                                pf_causal_attn_bf16_tc_fast_kernel<false, true, true, true><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                                    q, r_cur, rel_proj_t, sinks,
+                                    pf->d_g_kv_k, pf->d_g_kv_v, nullptr,
+                                    pos_base, M, k_start, k_len, is_first, is_last,
+                                    pf->d_g_fa_o, pf->d_g_fa_m, pf->d_g_fa_l, out, gate);
+                            } else {
+                                pf_causal_attn_bf16_tc_fast_kernel<false, true, true, false><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                                    q, r_cur, rel_proj_t, sinks,
+                                    pf->d_g_kv_k, pf->d_g_kv_v, nullptr,
+                                    pos_base, M, k_start, k_len, is_first, is_last,
+                                    pf->d_g_fa_o, pf->d_g_fa_m, pf->d_g_fa_l, out, gate);
+                            }
                         } else {
-                            pf_causal_attn_bf16_tc_fast_kernel<false, true, false><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                            pf_causal_attn_bf16_tc_fast_kernel<false, true, false, false><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
                                 q, r_cur, rel_proj_t, sinks,
                                 pf->d_g_kv_k, pf->d_g_kv_v, nullptr,
                                 pos_base, M, k_start, k_len, is_first, is_last,
