@@ -1,0 +1,11 @@
+; Theorem 33 Premise Satisfiability Check (expected result: sat)
+(set-logic QF_LIA)
+
+(declare-const bank_n Int)
+(declare-const shared16 Int)
+(declare-const adaptive_spec Bool)
+(declare-const B Int)
+(assert (and (>= bank_n 0) (<= bank_n 4)))
+(assert (and (>= shared16 0) (<= shared16 2)))
+(assert (and (>= B 2) (<= B 8)))
+(check-sat)

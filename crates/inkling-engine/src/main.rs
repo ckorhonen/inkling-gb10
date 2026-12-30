@@ -1,8 +1,11 @@
 //! CLI entrypoint for `inkling-gb10` (NVIDIA DGX Spark GB10 `sm_121a` Inkling-2-Mini Engine).
 
+mod online_budget;
 mod runtime;
 mod scheduler;
 mod server;
+mod suffix_automaton;
+mod vision;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -126,7 +129,7 @@ enum Commands {
         no_pico12: bool,
     },
     /// Phase B: Verify exact token-for-token parity and benchmark true parallel heterogeneous Multi-LoRA
-    /// batches (base + adapter-a + adapter-b simultaneously) at C=1,2,3,4,8 on GB10.
+    /// batches (base + tyche + code-review simultaneously) at C=1,2,3,4,8 on GB10.
     BenchParallelLora {
         #[arg(long)]
         model_dir: PathBuf,
@@ -149,7 +152,7 @@ enum Commands {
         drafter_dir: Option<PathBuf>,
     },
     /// Apples-to-apples R10+R11+R12 benchmark vs cfkydev SGLang (Code/Math/JSON/Prose, M=1 CUDA Graph vs
-    /// adaptive DFlash2+SAM, strict greedy parity check, Base + adapter-a + adapter-b Multi-LoRA & swap).
+    /// adaptive DFlash2+SAM, strict greedy parity check, Base + tyche + code-review Multi-LoRA & swap).
     BenchSglangParity {
         #[arg(long)]
         model_dir: PathBuf,
@@ -286,10 +289,23 @@ fn main() -> anyhow::Result<()> {
                     .output()
                     .context("failed to run z3 — is z3 installed in PATH?")?;
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !out.status.success() || stdout != "unsat" {
-                    anyhow::bail!("SMT proof FAILED for {}: stdout={}", th.name, stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                if !out.status.success()
+                    || !stderr.is_empty()
+                    || lines.len() != th.expected_queries
+                    || !lines.iter().all(|&l| l == "unsat")
+                {
+                    anyhow::bail!(
+                        "SMT proof FAILED for {}: expected {}x unsat, got {} (stdout={}, stderr={})",
+                        th.name,
+                        th.expected_queries,
+                        lines.len(),
+                        stdout,
+                        stderr
+                    );
                 }
-                println!("  [PROVED QED / unsat] {} ({})", th.name, path.display());
+                println!("  [PROVED QED / {}x unsat] {} ({})", th.expected_queries, th.name, path.display());
             }
             println!("All {} formal invariants mathematically proved by Z3.", theorems.len());
         }
@@ -553,8 +569,9 @@ fn main() -> anyhow::Result<()> {
             };
             let mut rt = InklingEngineRuntime::load_multi_ex(&model_dir, &req, !no_pico12)?;
             if spec {
+                let ddir = drafter_dir.unwrap_or_else(|| PathBuf::from(runtime::DEFAULT_DFLASH2_V5_DIR));
                 let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
-                rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), None, drafter_ctx_cap)?;
+                rt.load_dflash_auto(&model_dir, Some(ddir.as_path()), None, drafter_ctx_cap)?;
             }
             for spec in &adapters {
                 let (alias, path) = spec
@@ -567,7 +584,7 @@ fn main() -> anyhow::Result<()> {
                 "Write a concise Rust function that checks whether a string is a palindrome.",
                 "Explain why binary search runs in O(log n) time in two sentences.",
                 "Review this diff for bugs: if (ptr != NULL) { free(ptr); } use(ptr);",
-                "Summarize the difference between a mutex and a read-write lock in two sentences.",
+                "Given a KBO parallax fit with RMS 0.12 arcsec, summarize the next check.",
             ];
             let encode = |rt: &InklingEngineRuntime, user_text: &str| -> anyhow::Result<Vec<u32>> {
                 let rendered = render_chat_template(
@@ -930,7 +947,7 @@ fn main() -> anyhow::Result<()> {
             let _ = rt.generate_greedy_graph(&warm_ids, 16, -1)?;
             let _ = rt.generate_speculative_dflash2(&warm_ids, 24, -1, true)?;
 
-            // 4 representative workloads (code, math, JSON, prose).
+            // Exact 4 workloads from ~/Repos/inkling-posttrain/scripts/bench_inference.py!
             let workloads = [
                 ("code", "Write a clean, well-typed Python implementation of an LRU cache with TTL expiration using collections.OrderedDict and include 3 unit tests."),
                 ("math", "Prove step by step that the sum of the first n odd positive integers equals n^2, then compute the sum for n=47."),

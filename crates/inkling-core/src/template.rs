@@ -1,6 +1,6 @@
 //! Exact `Inkling-2-Mini` chat template renderer and marker validator.
 //!
-//! Exact Inkling-2-Mini chat template and control-marker renderer.
+//! Byte-for-byte parity with `~/Repos/inkling-posttrain/core/validate_markers.py`
 //! and `inkling_engine`'s C++ `tokenizer.hpp`.
 
 use serde::{Deserialize, Serialize};
@@ -284,6 +284,7 @@ pub fn render_chat_template(
                                     || ptype == "input_image"
                                     || ptype == "image_url"
                                 {
+                                    parts.push_str(&rtok);
                                     parts.push_str(
                                         "<|content_image|><|unused_200054|><|end_message|>",
                                     );

@@ -37,7 +37,7 @@ typedef struct {
     double dense_m1_effective_bw_gbps;
     double dense_m8_verify_us;
 
-    // Multi-LoRA SGMV (heterogeneous batch: base + adapter-a + adapter-b, 264 modules full 48-visit pass)
+    // Multi-LoRA SGMV (heterogeneous batch: base + tyche + code-review, 264 modules full 48-visit pass)
     double multi_lora_sgmv_m1_total_us;
     double multi_lora_sgmv_m8_total_us;
     // Fast In-Place BF16 Delta Swap across all 264 ToggleLoRALinear modules (milliseconds)
@@ -115,6 +115,56 @@ int inkling_cuda_nvfp4_moe_layer_pal4(
     int M,
     void* cuda_stream
 );
+
+int inkling_cuda_nvfp4_moe_layer_pal4_w2t(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles_t,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    void* cuda_stream
+);
+
+int inkling_cuda_nvfp4_moe_layer_pal4_wt(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    int w13_transposed,
+    int w2_transposed,
+    void* cuda_stream
+);
+
+void inkling_cuda_moe_route_prof_dump(void* cuda_stream);
 
 int inkling_cuda_mxfp8_moe_layer(
     const void* x_bf16,            // [M, 2304]
@@ -476,6 +526,11 @@ int inkling_runtime_dflash_last_draft_margins(
     float* out_margins,         // [max_n], 7 for v5
     int max_n
 );
+int inkling_runtime_dflash_set_recent_vocab(
+    void* handle,
+    const int32_t* tokens_host,
+    int count
+);
 int inkling_runtime_dflash_draft_tree(
     void* handle,
     int32_t anchor_tok,
@@ -515,6 +570,60 @@ int inkling_runtime_prefill_chunk_logprobs(
     int pos_base,
     int adapter_slot,
     float* out_logprobs_host
+);
+
+// Native BF16 Inkling-2-Mini vision tower (422 tensors, ~636.5 MB)
+typedef struct {
+    const void* ln1_w;
+    const void* ln1_b;
+    const void* q_w;
+    const void* q_b;
+    const void* k_w;
+    const void* k_b;
+    const void* v_w;
+    const void* v_b;
+    const void* o_w;
+    const void* o_b;
+    const void* ls1;
+    const void* ln2_w;
+    const void* ln2_b;
+    const void* fc1_w;
+    const void* fc1_b;
+    const void* fc2_w;
+    const void* fc2_b;
+    const void* ls2;
+} InklingVisionLayerUpload;
+
+typedef struct {
+    const void* patch_embed_w;
+    const void* pos_embed;
+    const void* class_embed;
+    const void* cls_pos_embed;
+    const void* ln_pre_w;
+    const void* ln_pre_b;
+    InklingVisionLayerUpload layers[23];
+    const void* proj_in_w;
+    const void* proj_out_w;
+} InklingVisionUpload;
+
+int inkling_runtime_upload_vision(void* handle, const InklingVisionUpload* up);
+int inkling_runtime_has_vision(void* handle);
+int inkling_runtime_set_vision_overrides_from_images(
+    void* handle,
+    int seq_slot,
+    int num_images,
+    const float* const* patches_host,
+    const int32_t* grid_h_tok_host,
+    const int32_t* grid_w_tok_host,
+    const int32_t* prompt_start_pos_host
+);
+void inkling_runtime_clear_vision_overrides(void* handle);
+int inkling_runtime_encode_vision_debug(
+    void* handle,
+    const float* patches_host,
+    int grid_h_tok,
+    int grid_w_tok,
+    uint16_t* out_bf16_host
 );
 void inkling_runtime_destroy(void* handle);
 

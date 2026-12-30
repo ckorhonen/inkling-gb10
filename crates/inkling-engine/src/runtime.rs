@@ -15,6 +15,9 @@ use std::path::Path;
 use std::time::Instant;
 use tokenizers::Tokenizer;
 
+pub const DEFAULT_DFLASH2_V5_DIR: &str =
+    "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/drafter";
+
 /// Maximum speculative verify width supported by the CUDA runtime (`inkling_runtime.cu` `MAX_BM`).
 /// Runtime gate for maximum speculative verify width (capped at 8 in R18 so SAM-16 does not
 /// pay M=12/16 MoE DRAM reads on GB10; flip back to 16 only if a faster MoE kernel justifies it).
@@ -58,8 +61,8 @@ pub const GB10_VERIFY_WIDTHS_MS: [(usize, f64); 17] = [
     (192, 110.0),
     (256, 120.0),
 ];
-/// Calibrated Wave 9 (R212) 5-layer `dflash2-v5` draft latency (ms).
-pub const GB10_DRAFT_MS: f64 = 2.9;
+/// Calibrated R228 5-layer all-NVFP4 `dflash2-v5` draft latency (ms, measured avg=2.441 ms).
+pub const GB10_DRAFT_MS: f64 = 2.44;
 /// Expected per-token continuation acceptance probability for verbatim 12-gram SAM hits.
 #[allow(dead_code)]
 pub const SAM_CONTINUE_PROB: f64 = 0.94;
@@ -80,7 +83,7 @@ fn ddtree_max_nodes() -> usize {
         std::env::var("INKLING_DDTREE_MAX_NODES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(12)
+            .unwrap_or(8)
             .clamp(1, 16)
     })
 }
@@ -145,6 +148,18 @@ fn vcap_calibrated_enabled() -> bool {
                 .as_str(),
             "legacy" | "raw" | "0" | "off" | "false"
         )
+    })
+}
+
+#[inline]
+fn spec_min_p1_env() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("INKLING_SPEC_MIN_P1")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.30)
+            .clamp(0.0, 0.95)
     })
 }
 
@@ -366,6 +381,118 @@ fn sam_record_enabled() -> bool {
             "0" | "off" | "false" | "no"
         )
     })
+}
+
+fn sam_match_depth_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_SAM_MATCH_DEPTH")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+fn sam_relax_cont_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_SAM_RELAX_CONT")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Read-once env toggle for `A1` short-span (`span >= 3-4`) ContextSuffixAutomaton boost + prompt-copy rescue.
+#[inline]
+fn sam_short_boost_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_SAM_SHORT_BOOST")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
+}
+
+/// A1: Lossless short-span (`span >= 4`, or `>= 3` when margin `< 2.0`) suffix boost
+/// and low-confidence prompt-copy rescue using read-only `ContextSuffixAutomaton`.
+/// Exact greedy target verification guarantees identical output (`diff=None`).
+fn apply_sam_short_boost(
+    csam: &crate::suffix_automaton::ContextSuffixAutomaton,
+    anchor_tok: u32,
+    draft_block: &mut [u32; MAX_SAM_VERIFY_M],
+    raw_probs: &[f32; 7],
+    raw_margins: &[f32; 7],
+    eff_probs: &mut [f32; 7],
+) -> usize {
+    let mut prefix = [0u32; 8];
+    prefix[0] = anchor_tok;
+    let mut copy_buf = [0u32; 4];
+    let mut touched = 0usize;
+
+    for k in 1..8usize {
+        let slot = k - 1;
+        let (n_prop, mlen) = csam.propose_after(&prefix[..k], 3, &mut copy_buf);
+        if n_prop == 0 {
+            prefix[k] = draft_block[k];
+            continue;
+        }
+        let copy_tok = copy_buf[0];
+        let raw_p = if raw_probs[slot].is_finite() {
+            raw_probs[slot].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let marg = if raw_margins[slot].is_finite() {
+            raw_margins[slot]
+        } else {
+            0.0
+        };
+
+        if draft_block[k] == copy_tok && (mlen >= 4 || (mlen == 3 && marg < 2.0)) {
+            let floor = (0.70 + 0.05 * (mlen.saturating_sub(3).min(5) as f32)).min(0.94);
+            if eff_probs[slot] < floor {
+                eff_probs[slot] = floor;
+                touched += 1;
+            }
+            prefix[k] = copy_tok;
+        } else if mlen >= 4 && raw_p < 0.45 && marg < 1.8 {
+            draft_block[k] = copy_tok;
+            let rescue_p = if mlen >= 6 {
+                0.55
+            } else if mlen >= 5 {
+                0.45
+            } else {
+                0.35
+            };
+            eff_probs[slot] = rescue_p;
+            touched += 1;
+            for j in 1..n_prop {
+                let kk = k + j;
+                if kk >= 8 {
+                    break;
+                }
+                let s2 = kk - 1;
+                let rp2 = if raw_probs[s2].is_finite() {
+                    raw_probs[s2].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mg2 = if raw_margins[s2].is_finite() {
+                    raw_margins[s2]
+                } else {
+                    0.0
+                };
+                if draft_block[kk] != copy_buf[j] && rp2 < 0.50 && mg2 < 2.0 {
+                    draft_block[kk] = copy_buf[j];
+                    eff_probs[s2] = eff_probs[s2].max(rescue_p);
+                }
+            }
+            break;
+        } else {
+            prefix[k] = draft_block[k];
+        }
+    }
+    touched
 }
 
 /// Fast O(1) hash-indexed 12-gram rolling suffix matcher (SAM-64) plus a strictly-verified
@@ -1171,19 +1298,61 @@ impl RollingSuffixMatcher {
         }
         let max_cont = cap_m - 1;
         let order = 12usize;
+        let use_depth = sam_match_depth_enabled();
+        let use_relax = sam_relax_cont_enabled();
+        self.match_draft_16_inner(history, anchor_tok, max_cont, order, use_depth, use_relax)
+    }
+
+    fn match_draft_16_inner(
+        &self,
+        history: &[u32],
+        anchor_tok: u32,
+        max_cont: usize,
+        order: usize,
+        use_depth: bool,
+        use_relax: bool,
+    ) -> Option<([u32; MAX_SAM_VERIFY_M], usize)> {
+        if max_cont == 0 {
+            return None;
+        }
+        let hlen = history.len();
+        let min_cont = if use_relax && max_cont < 7 {
+            2.min(max_cont)
+        } else {
+            7
+        };
+        if hlen < order + min_cont {
+            return None;
+        }
         let pat = &history[hlen - order..hlen];
         let h = Self::hash_slice(pat);
         if let Some(&ring) = self.gram12.get(&h) {
             let mut best_end: Option<usize> = None;
             let mut best_cont = 0usize;
+            let mut best_depth = 0usize;
             for &cand_end in ring.iter().rev() {
                 if cand_end >= order
                     && cand_end < hlen
-                    && cand_end + 7 <= hlen
+                    && cand_end + min_cont <= hlen
                     && &history[cand_end - order..cand_end] == pat
                 {
                     let cont = (hlen - cand_end).min(max_cont);
-                    if cont > best_cont {
+                    if use_depth {
+                        let max_extra = (cand_end - order).min(hlen - order).min(64);
+                        let mut extra = 0usize;
+                        while extra < max_extra
+                            && history[cand_end - order - 1 - extra]
+                                == history[hlen - order - 1 - extra]
+                        {
+                            extra += 1;
+                        }
+                        let depth = order + extra;
+                        if depth > best_depth || (depth == best_depth && cont > best_cont) {
+                            best_depth = depth;
+                            best_cont = cont;
+                            best_end = Some(cand_end);
+                        }
+                    } else if cont > best_cont {
                         best_cont = cont;
                         best_end = Some(cand_end);
                         if cont == max_cont {
@@ -1420,7 +1589,7 @@ fn expected_accept_from_probs(probs: &[f32], m: usize) -> f64 {
     expected
 }
 
-/// SpecDec++ (`arXiv:2502.14862`) cost-calibrated adaptive verify-width controller.
+/// SpecDec++ (`arXiv:2405.19715`) cost-calibrated adaptive verify-width controller.
 ///
 /// Maximizes expected throughput `E[accepted(M)] / (draft_ms + v(M))` over the cached CUDA-Graph
 /// width set `{1, 2, 3, 4, 5, 6, 8, 12, 16}` using the measured GB10 verify curve.
@@ -1481,6 +1650,10 @@ pub fn select_adaptive_verify_width_specdec_cal(
         } else {
             probs
         };
+        let min_p1 = spec_min_p1_env();
+        if min_p1 > 0.0 && (eff_probs[0] as f64) < min_p1 {
+            return 1;
+        }
         let mut best_m = 1usize;
         let mut best_tps = -1.0f64;
         for &m in &GRAPH_VERIFY_WIDTHS {
@@ -1556,23 +1729,11 @@ pub fn select_adaptive_verify_width(
     select_adaptive_verify_width_specdec(accepted_ema, used_sam, mean_margin, None, remaining_tokens)
 }
 
-fn load_hot_vocab_ids(
-    hot_vocab_path: Option<&Path>,
-    drafter_dir: Option<&Path>,
-    max_take: usize,
-) -> Result<Vec<i32>> {
-    let mut default_candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(env_path) = std::env::var("INKLING_HOT_VOCAB_PATH") {
-        let p = env_path.trim();
-        if !p.is_empty() {
-            default_candidates.push(std::path::PathBuf::from(p));
-        }
-    }
-    if let Some(dir) = drafter_dir {
-        default_candidates.push(dir.join("inkling2-mini-hot-r2.json"));
-        default_candidates.push(dir.join("../recipe/stack/cands/n419j3-2416d17a/recipe/overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json"));
-        default_candidates.push(dir.join("../recipe/stack/cands/n419j3-2416d17a/recipe/serve/sl.json"));
-    }
+fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<Vec<i32>> {
+    let default_candidates = [
+        "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json",
+        "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/serve/sl.json",
+    ];
     let try_parse = |hp: &Path| -> Result<Vec<i32>> {
         let raw = std::fs::read_to_string(hp)
             .with_context(|| format!("failed reading hot-vocab JSON {}", hp.display()))?;
@@ -1604,8 +1765,8 @@ fn load_hot_vocab_ids(
         return Ok(hot_ids);
     }
 
-    for cand in &default_candidates {
-        let hp = cand.as_path();
+    for cand in default_candidates {
+        let hp = Path::new(cand);
         if !hp.exists() {
             continue;
         }
@@ -2057,7 +2218,20 @@ impl InklingEngineRuntime {
             t0.elapsed().as_secs_f64()
         );
 
-        let max_pages = (budget.allocated_global_kv_pages as i32).min(8192);
+        let mut budget = budget;
+        if budget.allocated_global_kv_pages > 8192 {
+            let max_loader_tokens = 8192u64 * (budget.page_size as u64);
+            if budget_req.min_global_kv_tokens > max_loader_tokens {
+                anyhow::bail!(
+                    "requested min_global_kv_tokens={} exceeds CUDA loader 8192-page cap ({} tokens)",
+                    budget_req.min_global_kv_tokens,
+                    max_loader_tokens
+                );
+            }
+            budget.allocated_global_kv_pages = 8192;
+            budget.allocated_global_kv_tokens = max_loader_tokens;
+        }
+        let max_pages = budget.allocated_global_kv_pages as i32;
         let max_loras = budget.max_resident_loras.max(2) as i32;
         let max_seqs = budget.max_concurrent_seqs.clamp(1, 16) as i32;
         let use_kv12s = budget.kv_dtype == KvDtype::Kv12S;
@@ -2189,6 +2363,73 @@ impl InklingEngineRuntime {
             t0.elapsed().as_secs_f64()
         );
 
+        // R227: Auto-load native BF16 Inkling2Vision tower (422 tensors, 636.5 MB) when present.
+        if st.tensor_bytes("model.visual.proj_out.weight").is_ok() {
+            let tv0 = Instant::now();
+            let mut vis_layers = [inkling_cuda::VisionLayerUploadRaw {
+                ln1_w: std::ptr::null(),
+                ln1_b: std::ptr::null(),
+                q_w: std::ptr::null(),
+                q_b: std::ptr::null(),
+                k_w: std::ptr::null(),
+                k_b: std::ptr::null(),
+                v_w: std::ptr::null(),
+                v_b: std::ptr::null(),
+                o_w: std::ptr::null(),
+                o_b: std::ptr::null(),
+                ls1: std::ptr::null(),
+                ln2_w: std::ptr::null(),
+                ln2_b: std::ptr::null(),
+                fc1_w: std::ptr::null(),
+                fc1_b: std::ptr::null(),
+                fc2_w: std::ptr::null(),
+                fc2_b: std::ptr::null(),
+                ls2: std::ptr::null(),
+            }; 23];
+            let ptr = |name: &str| -> Result<*const std::ffi::c_void> {
+                Ok(st.tensor_bytes(name)?.as_ptr() as *const std::ffi::c_void)
+            };
+            for l in 0..23 {
+                let p = format!("model.visual.backbone.layers.{}", l);
+                vis_layers[l] = inkling_cuda::VisionLayerUploadRaw {
+                    ln1_w: ptr(&format!("{}.ln_1.weight", p))?,
+                    ln1_b: ptr(&format!("{}.ln_1.bias", p))?,
+                    q_w: ptr(&format!("{}.self_attn.q_proj.weight", p))?,
+                    q_b: ptr(&format!("{}.self_attn.q_proj.bias", p))?,
+                    k_w: ptr(&format!("{}.self_attn.k_proj.weight", p))?,
+                    k_b: ptr(&format!("{}.self_attn.k_proj.bias", p))?,
+                    v_w: ptr(&format!("{}.self_attn.v_proj.weight", p))?,
+                    v_b: ptr(&format!("{}.self_attn.v_proj.bias", p))?,
+                    o_w: ptr(&format!("{}.self_attn.out_proj.weight", p))?,
+                    o_b: ptr(&format!("{}.self_attn.out_proj.bias", p))?,
+                    ls1: ptr(&format!("{}.ls_1.gamma", p))?,
+                    ln2_w: ptr(&format!("{}.ln_2.weight", p))?,
+                    ln2_b: ptr(&format!("{}.ln_2.bias", p))?,
+                    fc1_w: ptr(&format!("{}.mlp.c_fc.weight", p))?,
+                    fc1_b: ptr(&format!("{}.mlp.c_fc.bias", p))?,
+                    fc2_w: ptr(&format!("{}.mlp.c_proj.weight", p))?,
+                    fc2_b: ptr(&format!("{}.mlp.c_proj.bias", p))?,
+                    ls2: ptr(&format!("{}.ls_2.gamma", p))?,
+                };
+            }
+            let up = inkling_cuda::VisionUploadRaw {
+                patch_embed_w: ptr("model.visual.backbone.embeddings.patch_embedding.weight")?,
+                pos_embed: ptr("model.visual.backbone.embeddings.position_embedding")?,
+                class_embed: ptr("model.visual.backbone.embeddings.class_embedding")?,
+                cls_pos_embed: ptr("model.visual.backbone.embeddings.cls_position_embedding")?,
+                ln_pre_w: ptr("model.visual.backbone.ln_pre.weight")?,
+                ln_pre_b: ptr("model.visual.backbone.ln_pre.bias")?,
+                layers: vis_layers,
+                proj_in_w: ptr("model.visual.proj_in.weight")?,
+                proj_out_w: ptr("model.visual.proj_out.weight")?,
+            };
+            gpu.upload_vision(&up)?;
+            eprintln!(
+                "[VISION] Loaded 422 native BF16 Inkling2Vision tensors (636.5 MB) in {:.2}s",
+                tv0.elapsed().as_secs_f64()
+            );
+        }
+
         let digit_codec = DigitCodec::from_tokenizer(&tokenizer);
         eprintln!(
             "[LOAD] Built DigitCodec with {} pure-ASCII 1..3-digit tokens",
@@ -2213,7 +2454,7 @@ impl InklingEngineRuntime {
         })
     }
 
-    /// Auto-select drafter: explicit `--drafter-dir` > `INKLING_DRAFTER_DIR` > bundled 3-layer `mtp.safetensors`.
+    /// Auto-select drafter: explicit `--drafter-dir` > Spark 5-layer `DFlash2DraftModel` > bundled 3-layer `mtp.safetensors`.
     pub fn load_dflash_auto(
         &mut self,
         model_dir: &Path,
@@ -2230,11 +2471,9 @@ impl InklingEngineRuntime {
             }
             anyhow::bail!("--drafter-dir {} contains neither model.safetensors nor mtp.safetensors", dir.display());
         }
-        if let Ok(env_dir) = std::env::var("INKLING_DRAFTER_DIR") {
-            let dir = Path::new(env_dir.trim());
-            if dir.join("model.safetensors").exists() && dir.join("config.json").exists() {
-                return self.load_dflash2_v5(dir, hot_vocab_path, ctx_cap);
-            }
+        let default_v5 = Path::new(DEFAULT_DFLASH2_V5_DIR);
+        if default_v5.join("model.safetensors").exists() && default_v5.join("config.json").exists() {
+            return self.load_dflash2_v5(default_v5, hot_vocab_path, ctx_cap);
         }
         self.load_dflash(model_dir, hot_vocab_path, ctx_cap)
     }
@@ -2275,7 +2514,7 @@ impl InklingEngineRuntime {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| (1024..=200_058).contains(&n))
             .unwrap_or(65_536);
-        let hot_ids = load_hot_vocab_ids(hot_vocab_path, Some(drafter_dir), hot_limit)?;
+        let hot_ids = load_hot_vocab_ids(hot_vocab_path, hot_limit)?;
 
         let layer_up = |l: usize| -> Result<InklingDFlash2V5LayerUpload> {
             let p = format!("layers.{}", l);
@@ -2340,7 +2579,7 @@ impl InklingEngineRuntime {
         let st = SafeTensorsFile::open(&mtp_path)
             .with_context(|| format!("failed opening {}", mtp_path.display()))?;
 
-        let hot_ids = load_hot_vocab_ids(hot_vocab_path, Some(model_dir), 32_768)?;
+        let hot_ids = load_hot_vocab_ids(hot_vocab_path, 32_768)?;
 
         let layer_up = |l: usize| -> Result<InklingDFlashLayerUpload> {
             let p = format!("layers.{}", l);
@@ -2666,11 +2905,12 @@ impl InklingEngineRuntime {
         let mut pos = start_pos;
         while end_pos.saturating_sub(pos) >= 64 {
             let chunk = (end_pos - pos).min(pf_max_chunk());
+            let inj = inject_dflash_ctx && (pos + chunk <= self.drafter_ctx_cap);
             if let Err(e) = self.gpu.prefill_chunk(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
                 adapter_slot,
-                inject_dflash_ctx,
+                inj,
             ) {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
@@ -2679,13 +2919,14 @@ impl InklingEngineRuntime {
         }
         while pos < end_pos {
             let chunk = (end_pos - pos).min(8);
+            let inj = inject_dflash_ctx && (pos + chunk <= self.drafter_ctx_cap);
             if let Err(e) = self.gpu.forward_batch(
                 &prompt_tokens[pos..pos + chunk],
                 pos,
                 adapter_slot,
                 false,
                 false,
-                inject_dflash_ctx,
+                inj,
                 None,
             ) {
                 self.prefix_cache.invalidate_all();
@@ -2756,13 +2997,14 @@ impl InklingEngineRuntime {
         }
 
         let mut argmax = [0u32; 1];
+        let inj_last = inject_dflash_ctx && (n <= self.drafter_ctx_cap);
         if let Err(e) = self.gpu.forward_batch(
             &prompt_tokens[n - 1..n],
             n - 1,
             adapter_slot,
             true,
             false,
-            inject_dflash_ctx,
+            inj_last,
             Some(&mut argmax),
         ) {
             self.prefix_cache.invalidate_all();
@@ -2969,6 +3211,21 @@ impl InklingEngineRuntime {
         let mut history: Vec<u32> = Vec::with_capacity(n.saturating_add(cap_new));
         history.extend_from_slice(prompt_tokens);
         history.push(anchor_tok);
+        let use_short_boost = enable_sam && sam_short_boost_enabled();
+        let mut csam = if use_short_boost {
+            let mut c = crate::suffix_automaton::ContextSuffixAutomaton::new();
+            let safe_len = history.len().saturating_sub(1);
+            c.sync_to(&history[..safe_len]);
+            Some(c)
+        } else {
+            None
+        };
+        let use_online_budget = crate::online_budget::online_budget_enabled();
+        let mut online_budget = if use_online_budget {
+            Some(crate::online_budget::OnlineBudget::new())
+        } else {
+            None
+        };
         let mut sam = RollingSuffixMatcher::new();
         if enable_sam {
             sam.sync_before_query_with_digits(&history, &self.digit_codec);
@@ -2994,7 +3251,23 @@ impl InklingEngineRuntime {
         let is_v5 = self.drafter_kind == "dflash2-v5-fp8";
         let sam_cap_m = if is_v5 { sam_max_m_env() } else { MAX_VERIFY_M };
         let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
-        let ddtree_active = enable_ddtree && is_v5;
+        let ddtree_auto_margin: Option<f32> = match std::env::var("INKLING_DDTREE_AUTO_MARGIN") {
+            Ok(v) => v
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|&x| x.is_finite() && x > 0.0),
+            Err(_) => {
+                if enable_ddtree {
+                    None
+                } else {
+                    Some(2.0)
+                }
+            }
+        };
+        let ddtree_active = (enable_ddtree || ddtree_auto_margin.is_some()) && is_v5;
+        let mut margin_ema = 3.0f32;
+        let mut auto_tree_on = false;
         let mut yielded_state: Option<(usize, u32)> = None;
 
         let t_dec = Instant::now();
@@ -3010,6 +3283,10 @@ impl InklingEngineRuntime {
 
             if enable_sam {
                 sam.sync_before_query_with_digits(&history, &self.digit_codec);
+                if let Some(cs) = csam.as_mut() {
+                    let safe_len = history.len().saturating_sub(1);
+                    cs.sync_to(&history[..safe_len]);
+                }
                 if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
                     draft_block = sam_draft;
                     sam_len = len;
@@ -3031,15 +3308,40 @@ impl InklingEngineRuntime {
                 }
             }
 
-            // Fail-safe guard: legacy 3-layer drafter cannot safely attend past its allocated ctx_cap.
-            let legacy_drafter_oob =
-                !is_v5 && (self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap);
-            if !used_sam && !legacy_drafter_oob {
+            // Fail-safe guard: never attend drafter past its allocated ctx_cap (v3 or v5).
+            let drafter_oob = self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap;
+            if !used_sam && !drafter_oob {
                 used_draft = true;
-                if ddtree_active {
+                {
+                    static RECENT_VOCAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *RECENT_VOCAB.get_or_init(|| {
+                        std::env::var("INKLING_DFLASH2_RECENT_VOCAB").ok().as_deref() != Some("0")
+                    }) {
+                        let tail_start = history.len().saturating_sub(2048);
+                        self.gpu.dflash_set_recent_vocab(&history[tail_start..]);
+                    }
+                }
+                let use_tree_step = ddtree_active && match ddtree_auto_margin {
+                    Some(_thr) => auto_tree_on,
+                    None => true,
+                };
+                if use_tree_step {
                     match self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes()) {
                         Ok(tree) => {
                             mean_margin = tree.mean_margin;
+                            if mean_margin.is_finite() {
+                                margin_ema = 0.7 * margin_ema + 0.3 * mean_margin;
+                                if let Some(thr) = ddtree_auto_margin {
+                                    auto_tree_on = if auto_tree_on {
+                                        margin_ema <= thr + 0.15
+                                    } else {
+                                        margin_ema < thr - 0.15
+                                    };
+                                }
+                            } else {
+                                margin_ema = 3.0;
+                                auto_tree_on = false;
+                            }
                             tree_opt = Some(tree);
                         }
                         Err(e) => {
@@ -3052,6 +3354,19 @@ impl InklingEngineRuntime {
                         Ok((toks, margin)) => {
                             draft_block[..8].copy_from_slice(&toks);
                             mean_margin = margin;
+                            if mean_margin.is_finite() {
+                                margin_ema = 0.7 * margin_ema + 0.3 * mean_margin;
+                                if let Some(thr) = ddtree_auto_margin {
+                                    auto_tree_on = if auto_tree_on {
+                                        margin_ema <= thr + 0.15
+                                    } else {
+                                        margin_ema < thr - 0.15
+                                    };
+                                }
+                            } else {
+                                margin_ema = 3.0;
+                                auto_tree_on = false;
+                            }
                         }
                         Err(e) => {
                             self.prefix_cache.invalidate_all();
@@ -3060,7 +3375,9 @@ impl InklingEngineRuntime {
                     }
                 }
             }
-            total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
+            let step_draft_ms = td.elapsed().as_secs_f64() * 1000.0;
+            total_draft_ms += step_draft_ms;
+            let mut remember_tail_info: Option<([u32; 8], [f32; 7])> = None;
 
             let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
             let tokens_left = max_new_tokens.saturating_sub(out.len());
@@ -3240,6 +3557,8 @@ impl InklingEngineRuntime {
                 } else {
                     cap_verify_m_for_pos(pos, remaining.min(tn), max_kv_toks)
                 }
+            } else if !used_sam && drafter_oob {
+                1
             } else {
                 let (pos_probs, pos_margins) = if !used_sam {
                     (
@@ -3279,15 +3598,99 @@ impl InklingEngineRuntime {
                         }
                         best_m
                     } else {
-                        let desired = select_adaptive_verify_width_specdec_cal(
-                            accepted_ema,
-                            false,
-                            mean_margin,
-                            pos_probs.as_ref().map(|p| p.as_slice()),
-                            pos_margins.as_ref().map(|m| m.as_slice()),
-                            vcap_calibrated_enabled(),
-                            remaining.min(MAX_VERIFY_M),
-                        );
+                        let desired = if use_short_boost || use_online_budget {
+                            if let Some(probs_arr) = pos_probs.as_ref() {
+                                if probs_arr.iter().any(|p| !p.is_finite())
+                                    || pos_margins
+                                        .as_ref()
+                                        .is_some_and(|ms| ms.iter().any(|m| !m.is_finite()))
+                                    || probs_arr.iter().all(|&p| p <= 0.0)
+                                {
+                                    1
+                                } else {
+                                    let margins_arr = pos_margins.unwrap_or([mean_margin; 7]);
+                                    let mut eff_probs = [0.0f32; 7];
+                                    let cal_on = vcap_calibrated_enabled();
+                                    for k in 0..7 {
+                                        let base_p = if cal_on {
+                                            calibrate_draft_slot_prob(k, probs_arr[k], margins_arr[k]) as f32
+                                        } else {
+                                            probs_arr[k].clamp(0.0, 1.0)
+                                        };
+                                        let scaled = if let Some(ob) = online_budget.as_ref() {
+                                            (base_p as f64 * ob.tail_scale(k)).clamp(0.0, 1.0) as f32
+                                        } else {
+                                            base_p
+                                        };
+                                        eff_probs[k] = scaled;
+                                    }
+                                    if let Some(cs) = csam.as_ref() {
+                                        let _ = apply_sam_short_boost(
+                                            cs,
+                                            anchor_tok,
+                                            &mut draft_block,
+                                            probs_arr,
+                                            &margins_arr,
+                                            &mut eff_probs,
+                                        );
+                                    }
+                                    let min_p1 = spec_min_p1_env();
+                                    if min_p1 > 0.0 && (eff_probs[0] as f64) < min_p1 {
+                                        1
+                                    } else {
+                                        let draft_ms = online_budget
+                                            .as_ref()
+                                            .map(|ob| ob.draft_ms(GB10_DRAFT_MS))
+                                            .unwrap_or(GB10_DRAFT_MS);
+                                        let cap = remaining.min(MAX_VERIFY_M);
+                                        let mut best_m = 1usize;
+                                        let mut best_tps = -1.0f64;
+                                        for &m in &GRAPH_VERIFY_WIDTHS {
+                                            if m > cap {
+                                                break;
+                                            }
+                                            let v_prior = gb10_verify_latency_ms(m);
+                                            let v_ms = online_budget
+                                                .as_ref()
+                                                .map(|ob| ob.verify_ms(m, v_prior))
+                                                .unwrap_or(v_prior);
+                                            let exp_acc = expected_accept_from_probs(&eff_probs, m);
+                                            let tps = exp_acc / (draft_ms + v_ms);
+                                            if tps > best_tps {
+                                                best_tps = tps;
+                                                best_m = m;
+                                            }
+                                        }
+                                        if online_budget.is_some() {
+                                            let mut d8 = [anchor_tok; 8];
+                                            d8.copy_from_slice(&draft_block[..8]);
+                                            remember_tail_info = Some((d8, eff_probs));
+                                        }
+                                        best_m
+                                    }
+                                }
+                            } else {
+                                select_adaptive_verify_width_specdec_cal(
+                                    accepted_ema,
+                                    false,
+                                    mean_margin,
+                                    None,
+                                    pos_margins.as_ref().map(|m| m.as_slice()),
+                                    vcap_calibrated_enabled(),
+                                    remaining.min(MAX_VERIFY_M),
+                                )
+                            }
+                        } else {
+                            select_adaptive_verify_width_specdec_cal(
+                                accepted_ema,
+                                false,
+                                mean_margin,
+                                pos_probs.as_ref().map(|p| p.as_slice()),
+                                pos_margins.as_ref().map(|m| m.as_slice()),
+                                vcap_calibrated_enabled(),
+                                remaining.min(MAX_VERIFY_M),
+                            )
+                        };
                         cap_verify_m_for_pos(pos, desired, max_kv_toks)
                     }
                 } else {
@@ -3332,7 +3735,12 @@ impl InklingEngineRuntime {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
             }
-            total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+            let step_verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            total_verify_ms += step_verify_ms;
+            if let Some(ob) = online_budget.as_mut() {
+                let d_opt = if used_draft { Some(step_draft_ms) } else { None };
+                ob.observe_step(verify_m, step_verify_ms, d_opt, gb10_verify_latency_ms(verify_m), GB10_DRAFT_MS);
+            }
             verify_steps += 1;
             total_verify_m += verify_m;
 
@@ -3360,6 +3768,7 @@ impl InklingEngineRuntime {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
             }
+            let step_pos_base = pos;
             pos += accepted;
             last_f_rnn_idx = accepted - 1;
             total_accepted += accepted;
@@ -3368,6 +3777,9 @@ impl InklingEngineRuntime {
             let mut step_n = 0usize;
             for &tok in &draft_block[1..accepted] {
                 if out.len() >= max_new_tokens { break; }
+                if let Some(ob) = online_budget.as_mut() {
+                    ob.observe_emitted(step_pos_base + 1 + step_n, tok);
+                }
                 out.push(tok);
                 history.push(tok);
                 step_toks[step_n] = tok;
@@ -3378,6 +3790,18 @@ impl InklingEngineRuntime {
                 }
             }
             if (ignore_eos || !hit_eos) && out.len() < max_new_tokens {
+                if let Some(ob) = online_budget.as_mut() {
+                    if let Some((d8, ep)) = remember_tail_info.take() {
+                        if accepted == verify_m && verify_m < 8 {
+                            // Remember tail starting at `step_pos_base + verify_m`, then immediately
+                            // score `bonus_tok` (which IS the exact target token at that position!).
+                            ob.remember_truncated_tail(step_pos_base, verify_m, &d8, &ep);
+                        } else {
+                            ob.reset_tail();
+                        }
+                    }
+                    ob.observe_emitted(step_pos_base + 1 + step_n, bonus_tok);
+                }
                 out.push(bonus_tok);
                 history.push(bonus_tok);
                 step_toks[step_n] = bonus_tok;
@@ -3385,6 +3809,8 @@ impl InklingEngineRuntime {
                 if !ignore_eos && bonus_tok == eos {
                     hit_eos = true;
                 }
+            } else if let Some(ob) = online_budget.as_mut() {
+                ob.reset_tail();
             }
             if step_n > 0 {
                 client_ok = on_tokens(&step_toks[..step_n]);
@@ -4014,6 +4440,90 @@ impl InklingEngineRuntime {
     }
 
     /// Compute exact teacher-forced prompt token logprobs (`out[0] = None`, `out[i] = ln P(tok[i] | tok[..i])`).
+    /// Protocol 6 exact greedy M=1 chat generation with full-vocab f64 log-softmax token traces.
+    pub fn generate_chat_greedy_with_logprobs(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        adapter_slot: i32,
+        ignore_eos: bool,
+        top_k: usize,
+    ) -> Result<GreedyLogprobsResult> {
+        anyhow::ensure!(!prompt_tokens.is_empty(), "prompt_tokens must be non-empty");
+        self.prefix_cache.invalidate_all();
+        self.gpu.reset_kv()?;
+
+        let t0 = Instant::now();
+        let n = prompt_tokens.len();
+        let mut pos = 0usize;
+        while n - pos >= 64 {
+            let chunk = (n - pos - 1).min(pf_max_chunk());
+            self.gpu.prefill_chunk(&prompt_tokens[pos..pos + chunk], pos, adapter_slot, false)?;
+            pos += chunk;
+        }
+        while pos < n - 1 {
+            let chunk = (n - 1 - pos).min(8);
+            self.gpu.forward_batch(
+                &prompt_tokens[pos..pos + chunk],
+                pos,
+                adapter_slot,
+                false,
+                false,
+                false,
+                None,
+            )?;
+            pos += chunk;
+        }
+
+        let eos = Inkling2Config::INKLING_2_MINI.eos_token_id;
+        let k = top_k.min(20);
+        let mut logits = vec![0.0f32; 200_058];
+        let mut generated_tokens = Vec::with_capacity(max_new_tokens.min(4096));
+        let mut traces = Vec::with_capacity(max_new_tokens.min(4096));
+        let mut cur_tok = prompt_tokens[n - 1];
+        let mut ttft_ms = 0.0f64;
+        let mut t_dec = Instant::now();
+        let mut hit_eos = false;
+
+        for step in 0..max_new_tokens {
+            let next_tok = self.gpu.forward_token(
+                cur_tok,
+                pos,
+                adapter_slot,
+                true,
+                Some(&mut logits),
+            )?;
+            if step == 0 {
+                ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                t_dec = Instant::now();
+            }
+            traces.push(compute_f64_log_softmax_topk(&logits, next_tok, k));
+            generated_tokens.push(next_tok);
+            pos += 1;
+            cur_tok = next_tok;
+            if next_tok == eos && !ignore_eos {
+                hit_eos = true;
+                break;
+            }
+        }
+        let decode_tps = if generated_tokens.len() > 1 {
+            (generated_tokens.len() - 1) as f64 / t_dec.elapsed().as_secs_f64().max(1e-6)
+        } else {
+            1000.0 / ttft_ms.max(1e-3)
+        };
+        if let Err(e) = self.gpu.check_kv12s_overflow() {
+            self.prefix_cache.invalidate_all();
+            return Err(e.into());
+        }
+        Ok(GreedyLogprobsResult {
+            generated_tokens,
+            traces,
+            hit_eos,
+            ttft_ms,
+            decode_tps,
+        })
+    }
+
     /// Invalidates prefix cache and runs chunked prefill with exact BF16 unembed + FP32 softcap log-softmax.
     pub fn score_prompt_logprobs(
         &mut self,
@@ -4058,6 +4568,62 @@ impl InklingEngineRuntime {
             pos += chunk;
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenLogprobTrace {
+    pub token_id: u32,
+    pub logprob: f64,
+    pub top_logprobs: Vec<(u32, f64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GreedyLogprobsResult {
+    pub generated_tokens: Vec<u32>,
+    pub traces: Vec<TokenLogprobTrace>,
+    pub hit_eos: bool,
+    pub ttft_ms: f64,
+    pub decode_tps: f64,
+}
+
+pub fn compute_f64_log_softmax_topk(logits: &[f32], chosen: u32, k: usize) -> TokenLogprobTrace {
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in logits {
+        let fv = v as f64;
+        if fv > max_v {
+            max_v = fv;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        sum_exp += ((v as f64) - max_v).exp();
+    }
+    let log_z = max_v + sum_exp.ln();
+    let chosen_lp = ((logits[chosen as usize] as f64) - log_z).min(0.0);
+
+    let mut top: Vec<(u32, f64)> = Vec::with_capacity(k);
+    if k > 0 {
+        for (idx, &v) in logits.iter().enumerate() {
+            let fv = v as f64;
+            if top.len() < k || fv > top[top.len() - 1].1 {
+                let pos = top.iter().position(|&(_, s)| fv > s).unwrap_or(top.len());
+                if pos < k {
+                    top.insert(pos, (idx as u32, fv));
+                    if top.len() > k {
+                        top.pop();
+                    }
+                }
+            }
+        }
+        for entry in &mut top {
+            entry.1 = (entry.1 - log_z).min(0.0);
+        }
+    }
+    TokenLogprobTrace {
+        token_id: chosen,
+        logprob: chosen_lp,
+        top_logprobs: top,
     }
 }
 
@@ -4324,22 +4890,22 @@ mod tests {
         use super::{resolve_adapter_slot_strict, validate_new_adapter_alias};
         use std::collections::BTreeMap;
         let mut map = BTreeMap::new();
-        assert_eq!(validate_new_adapter_alias("adapter-a", &map, 2).unwrap(), 0);
-        map.insert("adapter-a".to_string(), 0);
+        assert_eq!(validate_new_adapter_alias("tyche", &map, 2).unwrap(), 0);
+        map.insert("tyche".to_string(), 0);
         // Reject duplicate, reserved, empty, and over-capacity aliases
-        assert!(validate_new_adapter_alias("adapter-a", &map, 2).is_err());
+        assert!(validate_new_adapter_alias("tyche", &map, 2).is_err());
         assert!(validate_new_adapter_alias("base", &map, 2).is_err());
         assert!(validate_new_adapter_alias("Inkling-2-Mini", &map, 2).is_err());
         assert!(validate_new_adapter_alias("  ", &map, 2).is_err());
-        assert_eq!(validate_new_adapter_alias("adapter-b", &map, 2).unwrap(), 1);
-        map.insert("adapter-b".to_string(), 1);
+        assert_eq!(validate_new_adapter_alias("code-review", &map, 2).unwrap(), 1);
+        map.insert("code-review".to_string(), 1);
         assert!(validate_new_adapter_alias("third", &map, 2).is_err());
 
         // Strict resolution accepts base, canonical name, and loaded adapters; rejects unknown names.
         assert_eq!(resolve_adapter_slot_strict("base", &map).unwrap(), -1);
         assert_eq!(resolve_adapter_slot_strict("Inkling-2-Mini", &map).unwrap(), -1);
-        assert_eq!(resolve_adapter_slot_strict("adapter-a", &map).unwrap(), 0);
-        assert_eq!(resolve_adapter_slot_strict("adapter-b", &map).unwrap(), 1);
+        assert_eq!(resolve_adapter_slot_strict("tyche", &map).unwrap(), 0);
+        assert_eq!(resolve_adapter_slot_strict("code-review", &map).unwrap(), 1);
         assert!(resolve_adapter_slot_strict("typo-model", &map).is_err());
     }
 
@@ -4961,5 +5527,51 @@ mod tests {
             "unk", "model.llm.layers.0.controllers.attn.down_weight",
             16, 4608, 64, 2.0, 16 * 4608 * 2, 64 * 16 * 2, &mut af2, &mut cf2,
         ).is_err());
+    }
+
+    #[test]
+    fn sam_match_depth_and_relaxed_continuation() {
+        let mut sam = RollingSuffixMatcher::new();
+        // Two earlier matches for 12-gram [10..22]:
+        //   - older match at end=20 has 20 tokens of common suffix (depth=20, extra=8: [2..10] == [2..10])
+        //     and 7+ tokens of continuation ([22, 23, 24, 25, 26, 27, 28, ...])
+        //   - newer match at end=44 has only 12 tokens of common suffix (depth=12)
+        //     and also 7+ tokens of continuation ([99, 98, 97, 96, 95, 94, 93, ...])
+        let mut hist = Vec::new();
+        hist.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // idx 0..8
+        hist.extend(10u32..22u32);                          // idx 8..20 (cand_end=20, deep prefix [1..8])
+        hist.extend_from_slice(&[22, 23, 24, 25, 26, 27, 28, 29, 30]); // idx 20..29
+        hist.extend_from_slice(&[70, 71, 72, 73, 74, 75, 76, 77]);     // idx 29..37 (different prefix)
+        hist.extend(10u32..22u32);                          // idx 37..49 (cand_end=49, shallow depth=12)
+        hist.extend_from_slice(&[99, 98, 97, 96, 95, 94, 93, 92, 91]); // idx 49..58
+        // Current tail matches [1..8] + [10..22] (deep match!)
+        hist.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        hist.extend(10u32..22u32);
+        sam.sync_before_query(&hist);
+
+        // With use_depth=false, most-recent max-cont match (99, 98, ...) wins.
+        let (d_nodepth, n_nd) = sam.match_draft_16_inner(&hist, 500, 7, 12, false, false).unwrap();
+        assert_eq!(n_nd, 8);
+        assert_eq!(d_nodepth[1], 99);
+
+        // With use_depth=true, deeper suffix match (22, 23, ...) wins!
+        let (d_depth, n_d) = sam.match_draft_16_inner(&hist, 500, 7, 12, true, false).unwrap();
+        assert_eq!(n_d, 8);
+        assert_eq!(&d_depth[1..8], &[22, 23, 24, 25, 26, 27, 28]);
+
+        // Test relaxed <7 continuation when max_cont < 7 (e.g. max_cont=4, only 3 tokens follow match).
+        // Periodic sequence [1,2,3]*5 (len=15): only match is cand_end=12 matching tail [3..15], cont=3 (<7).
+        let mut periodic = Vec::new();
+        for _ in 0..5 {
+            periodic.extend_from_slice(&[1, 2, 3]);
+        }
+        let mut psam = RollingSuffixMatcher::new();
+        psam.sync_before_query(&periodic);
+        assert!(psam.match_draft_16_inner(&periodic, 999, 4, 12, false, false).is_none());
+        let (dr, nr) = psam.match_draft_16_inner(&periodic, 999, 4, 12, false, true).unwrap();
+        assert_eq!(nr, 4); // anchor + 3 continuation tokens
+        assert_eq!(&dr[1..4], &[1, 2, 3]);
+        // When max_cont >= 7, min_cont remains 7 even with use_relax=true.
+        assert!(psam.match_draft_16_inner(&periodic, 999, 7, 12, false, true).is_none());
     }
 }

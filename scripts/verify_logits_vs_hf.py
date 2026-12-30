@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Cross-verify `inkling-gb10 verify-logits` outputs against HuggingFace PyTorch reference."""
+"""Cross-verify `inkling-gb10 verify-logits` outputs against HuggingFace PyTorch reference
+on Spark for Base + tyche-v4.9 + code-review-v1."""
 from __future__ import annotations
 
 import argparse
@@ -7,13 +8,10 @@ import json
 import sys
 from pathlib import Path
 
-import os
+sys.path.insert(0, str(Path.home() / "inkling-posttrain" / "core"))
+import patch_dequant  # noqa: E402
 
-ref_core = os.environ.get("INKLING_HF_DEQUANT_DIR")
-if ref_core:
-    sys.path.insert(0, ref_core)
-    import patch_dequant  # noqa: E402
-    patch_dequant.apply()
+patch_dequant.apply()
 
 import torch  # noqa: E402
 from transformers import AutoModelForImageTextToText  # noqa: E402

@@ -1,7 +1,7 @@
 //! Formally verified Multi-LoRA Slot Allocator, Ref-Counting, LRU Eviction, and Tenant Isolation.
 //!
 //! Supports two complementary execution modes on GB10:
-//! 1. **Concurrent Multi-LoRA SGMV (Punica / S-LoRA)**: Multiple fine-tunes (`adapter-a`, `adapter-b`,
+//! 1. **Concurrent Multi-LoRA SGMV (Punica / S-LoRA)**: Multiple fine-tunes (`tyche`, `code-review`,
 //!    `base`, etc.) execute simultaneously inside a single batched forward pass across all 264
 //!    `ToggleLoRALinear` modules with strict per-token adapter routing and zero cross-adapter leakage.
 //! 2. **Fast In-Place BF16 Delta Swap**: When a single fine-tune dominates traffic, fuses
@@ -325,18 +325,18 @@ mod tests {
     #[test]
     fn multi_lora_lru_eviction_and_strict_isolation() {
         let mut pool = MultiLoraPool::new(2);
-        let (s_a, ev) = pool.ensure_resident(desc(1, "adapter-a-v1"), false).unwrap();
-        assert_eq!(s_a, 0);
+        let (s_tyche, ev) = pool.ensure_resident(desc(1, "tyche-v4.9"), false).unwrap();
+        assert_eq!(s_tyche, 0);
         assert!(ev.is_none());
 
-        let (s_b, ev) = pool.ensure_resident(desc(2, "adapter-b-v1"), false).unwrap();
-        assert_eq!(s_b, 1);
+        let (s_cr, ev) = pool.ensure_resident(desc(2, "code-review-v1"), false).unwrap();
+        assert_eq!(s_cr, 1);
         assert!(ev.is_none());
 
-        // Lease adapter-a; adapter-b stays idle
+        // Lease tyche; code-review stays idle
         pool.acquire_lease(1).unwrap();
 
-        // Loading a 3rd adapter MUST evict idle adapter-b (2), NEVER leased adapter-a (1)
+        // Loading a 3rd adapter MUST evict idle code-review (2), NEVER leased tyche (1)
         let (s3, ev) = pool.ensure_resident(desc(3, "math-v1"), false).unwrap();
         assert_eq!(ev, Some(2));
         assert_eq!(s3, 1);
@@ -348,7 +348,7 @@ mod tests {
         let err = pool.ensure_resident(desc(4, "sql-v1"), false).unwrap_err();
         assert_eq!(err, LoraPoolError::AllSlotsBusy { capacity: 2 });
 
-        // Heterogeneous batch [base, adapter-a, math, base, adapter-a] routes with exact isolation
+        // Heterogeneous batch [base, tyche, math, base, tyche] routes with exact isolation
         let routing = pool
             .build_batch_routing(&[None, Some(1), Some(3), None, Some(1)])
             .unwrap();

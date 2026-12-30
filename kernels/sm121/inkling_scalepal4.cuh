@@ -61,6 +61,7 @@ struct ScalePal4Host {
 struct ScalePal4Gpu {
     uint8_t* d_pal = nullptr;
     uint8_t* d_nibbles = nullptr;
+    uint8_t* d_nibbles_t = nullptr; // Optional transposed [E][K_sc/8][N][4] for coalesced loads
     uint32_t* d_row_esc_off = nullptr;
     uint16_t* d_esc_pairs = nullptr;
     int num_experts = 0;
@@ -295,12 +296,15 @@ inline void scalepal4_destroy(ScalePal4Gpu* p) {
     if (!p) return;
     if (p->d_pal) cudaFree(p->d_pal);
     if (p->d_nibbles) cudaFree(p->d_nibbles);
+    if (p->d_nibbles_t) cudaFree(p->d_nibbles_t);
     if (p->d_row_esc_off) cudaFree(p->d_row_esc_off);
     if (p->d_esc_pairs) cudaFree(p->d_esc_pairs);
     *p = ScalePal4Gpu{};
 }
 
 // Pack raw host ue4m3 scales [num_experts, N, K_sc] and upload synchronously (zero UAF).
+// When build_nibbles_t=true and (K_sc/2)%4==0, also builds & uploads transposed nibbles
+// [num_experts][K_sc/8][N][4] (leaving d_nibbles untouched for legacy consumers).
 // Returns 0 on success; non-zero error code on failure (cleaning up any partial allocations).
 inline int scalepal4_pack_and_upload(
     const uint8_t* raw_scales_host,
@@ -308,7 +312,8 @@ inline int scalepal4_pack_and_upload(
     int N,
     int K_sc,
     ScalePal4Gpu* out,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool build_nibbles_t = false
 ) {
     if (!out) return static_cast<int>(cudaErrorInvalidValue);
     *out = ScalePal4Gpu{};
@@ -339,6 +344,32 @@ inline int scalepal4_pack_and_upload(
     err = cudaMemcpyAsync(
         out->d_nibbles, host.nibbles.data(), host.nibbles.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
     if (err != cudaSuccess) { scalepal4_destroy(out); return static_cast<int>(err); }
+    if (build_nibbles_t) {
+        const size_t k_half = static_cast<size_t>(K_sc) >> 1;
+        if ((k_half & 3u) == 0u) {
+            const size_t k_groups = k_half >> 2;
+            const size_t n_exp = static_cast<size_t>(num_experts);
+            const size_t n_rows = static_cast<size_t>(N);
+            std::vector<uint8_t> nib_t(host.nibbles.size());
+            for (size_t e = 0; e < n_exp; ++e) {
+                for (size_t r = 0; r < n_rows; ++r) {
+                    const size_t src_row = (e * n_rows + r) * k_half;
+                    for (size_t c = 0; c < k_half; ++c) {
+                        const size_t dst = ((e * k_groups + (c >> 2)) * n_rows + r) * 4u + (c & 3u);
+                        nib_t[dst] = host.nibbles[src_row + c];
+                    }
+                }
+            }
+            err = cudaMalloc(&out->d_nibbles_t, nib_t.size() * sizeof(uint8_t));
+            if (err != cudaSuccess) { scalepal4_destroy(out); return static_cast<int>(err); }
+            err = cudaMemcpyAsync(
+                out->d_nibbles_t, nib_t.data(), nib_t.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+            if (err != cudaSuccess) { scalepal4_destroy(out); return static_cast<int>(err); }
+            // Ensure host nib_t remains alive until copy finishes before returning (sync below).
+            cudaError_t se = cudaStreamSynchronize(stream);
+            if (se != cudaSuccess) { scalepal4_destroy(out); return static_cast<int>(se); }
+        }
+    }
     err = cudaMemcpyAsync(
         out->d_row_esc_off, host.row_esc_off.data(), host.row_esc_off.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
     if (err != cudaSuccess) { scalepal4_destroy(out); return static_cast<int>(err); }

@@ -1,5 +1,5 @@
 //! Multi-LoRA `.ilora` (zero-copy safetensors) loader and `.pt` checkpoint inspector
-//! for `Inkling-2-Mini` 264-module `ToggleLoRALinear` fine-tunes (`adapter-a`, `adapter-b`, etc.).
+//! for `Inkling-2-Mini` 264-module `ToggleLoRALinear` fine-tunes (`tyche`, `code-review`, etc.).
 
 use crate::safetensors::{DType, SafeTensorsFile, WeightError};
 use inkling_core::lora_pool::AdapterDescriptor;
@@ -239,8 +239,8 @@ mod tests {
 
     #[test]
     fn roundtrip_264_module_ilora_matches_exact_bf16_footprint() {
-        let tmp = std::env::temp_dir().join("test_adapter_264.ilora");
-        let payload_bytes = write_synthetic_ilora(&tmp, "adapter-synthetic", 64, 16).unwrap();
+        let tmp = std::env::temp_dir().join("test_tyche_264.ilora");
+        let payload_bytes = write_synthetic_ilora(&tmp, "tyche-synthetic", 64, 16).unwrap();
         // Exact pure-BF16 footprint across 264 modules (120 attn r=64 + 144 loop gates r=16):
         // 69,992,448 (attn) + 14,450,688 (ctrl) = 84,443,136 B (80.53 MiB).
         // (Raw PyTorch .pt is 91,717,632 B because the 96 forget/gain controllers are stored in FP32.)

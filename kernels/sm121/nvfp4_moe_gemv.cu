@@ -18,6 +18,8 @@
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
+#include <cstdio>
+#include <cstdlib>
 #include <math.h>
 
 namespace inkling {
@@ -281,7 +283,7 @@ __device__ __forceinline__ void nvfp4_accum_half16(
     }
 }
 
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4, bool PERSISTENT = false, bool TRANSPOSED_NIB = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     const __half* __restrict__ x_h,            // [M, 2304] in FP16 (100% L1/L2 resident!)
     const int32_t* __restrict__ uniq_experts,  // [num_unique]
@@ -304,20 +306,26 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     // ALLOW_CHUNKING=true handles M=9..16 (up to 128 slots) with zero dropped slots and zero spills.
     static_assert(INTER % 32 == 0, "INTER must be a multiple of 32");
     constexpr int ROWS_PER_BLK = 32;
-    int u = blockIdx.y;
-    if (u >= *num_unique_ptr) return;
+    constexpr int N_ROW_BLKS = INTER / ROWS_PER_BLK; // 36
+    const int n_uniq = *num_unique_ptr;
+    const int total_tasks = PERSISTENT ? (n_uniq * N_ROW_BLKS) : 1;
 
     int sub_id = threadIdx.x >> 3;   // 0..31
     int lane = threadIdx.x & 7;      // 0..7
-    int out_idx = blockIdx.x * ROWS_PER_BLK + sub_id;
-
-    int exp_id = uniq_experts[u];
     __shared__ int s_slots[MAX_G];
     __shared__ int s_m[MAX_G];
     __shared__ int s_g_start;
     __shared__ int s_g_total;
     __shared__ float s_global_scale;
     __shared__ __align__(16) float s_pal_f[USE_PAL4 ? 16 : 1];
+
+    for (int task = PERSISTENT ? (int)blockIdx.x : 0; task < total_tasks; task += (PERSISTENT ? (int)gridDim.x : 1)) {
+    int u = PERSISTENT ? (task / N_ROW_BLKS) : (int)blockIdx.y;
+    int bx = PERSISTENT ? (task % N_ROW_BLKS) : (int)blockIdx.x;
+    if (!PERSISTENT && u >= n_uniq) return;
+    int out_idx = bx * ROWS_PER_BLK + sub_id;
+
+    int exp_id = uniq_experts[u];
     if (threadIdx.x == 0) {
         int gs = group_offsets[u];
         s_g_start = gs;
@@ -341,9 +349,27 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     // 32-element pair of block-16 chunks = 16 bytes (uint4) FP4 + 2 bytes (uchar2) FP8 scales
     // (or 1 byte ScalePal4 nibble pair).
     constexpr int W4_STRIDE = HIDDEN / 32; // 72 uint4s = 1152 bytes (also 72 nibble bytes!)
+    static_assert(!TRANSPOSED_NIB || (HIDDEN % 128 == 0), "HIDDEN must be a multiple of 128 for transposed nibbles");
     const uint4* g_w4 = reinterpret_cast<const uint4*>(w13_fp4 + gate_row * (HIDDEN / 2));
     const uchar2* g_s2 = USE_PAL4 ? nullptr : reinterpret_cast<const uchar2*>(w13_scale + gate_row * (HIDDEN / 16));
-    const uint8_t* g_nib = USE_PAL4 ? (w13_nibbles + gate_row * W4_STRIDE) : nullptr;
+    const uint8_t* g_nib = (USE_PAL4 && !TRANSPOSED_NIB) ? (w13_nibbles + gate_row * W4_STRIDE) : nullptr;
+    const uint8_t* nib_t_gate = (USE_PAL4 && TRANSPOSED_NIB)
+        ? (w13_nibbles + (size_t)exp_id * (HIDDEN / 128) * (2 * INTER * 4) + (size_t)(2 * out_idx) * 4 + (lane & 3))
+        : nullptr;
+    auto load_w13_nib_g = [&](int c) -> uint8_t {
+        if constexpr (TRANSPOSED_NIB) {
+            return __ldg(nib_t_gate + (size_t)(c >> 2) * (2 * INTER * 4));
+        } else {
+            return __ldg(g_nib + c);
+        }
+    };
+    auto load_w13_nib_u = [&](int c) -> uint8_t {
+        if constexpr (TRANSPOSED_NIB) {
+            return __ldg(nib_t_gate + (size_t)(c >> 2) * (2 * INTER * 4) + 4);
+        } else {
+            return __ldg(g_nib + W4_STRIDE + c);
+        }
+    };
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_pair_h2 = [](uint2 gw, uint2 uw, const uint4* xv) -> float2 {
@@ -395,8 +421,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                 float2 gs, us;
                 if constexpr (USE_PAL4) {
                     uint8_t col_even = static_cast<uint8_t>(c << 1);
-                    gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                    us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                    gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                    us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                 } else {
                     uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                     gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -425,8 +451,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                     float2 gs, us;
                     if constexpr (USE_PAL4) {
                         uint8_t col_even = static_cast<uint8_t>(c << 1);
-                        gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                        us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                        gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                        us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                     } else {
                         uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                         gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -465,8 +491,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                         float2 gs, us;
                         if constexpr (USE_PAL4) {
                             uint8_t col_even = static_cast<uint8_t>(c << 1);
-                            gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                            us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                            gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                            us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                         } else {
                             uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                             gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -513,8 +539,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                         float2 gs, us;
                         if constexpr (USE_PAL4) {
                             uint8_t col_even = static_cast<uint8_t>(c << 1);
-                            gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                            us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                            gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                            us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                         } else {
                             uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                             gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -543,6 +569,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
         if constexpr (ALLOW_CHUNKING) {
             if (g_base + MAX_G < step_limit) __syncthreads();
         }
+    }
+    if constexpr (PERSISTENT) {
+        if (task + (int)gridDim.x < total_tasks) __syncthreads();
+    }
     }
 }
 
@@ -617,7 +647,7 @@ __global__ void moe_w2_reduce_v01_kernel(
 //   - 32 output rows per 256-thread block + HALF register footprint!
 //   - Deterministic per-slot write (ZERO atomicAdd + BITWISE M=1==M=8!)
 // ---------------------------------------------------------------------------
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4, bool PERSISTENT = false, bool TRANSPOSED_NIB = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
     const __half* __restrict__ hidden_act_h,   // [M * 8, 1152] FP16 (only 147 KB for M=8 -> 100% L2!)
     const float* __restrict__ expert_weights,  // [M * 8]
@@ -640,20 +670,26 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
     // Hill-Climb R16: optional ScalePal4 (16 B SMEM palette + lazy escape branch) -> -44.82% scale DRAM, 0 B spill!
     static_assert(HIDDEN % 64 == 0, "HIDDEN must be a multiple of 64");
     constexpr int ROWS_PER_BLK = 64;
-    int u = blockIdx.y;
-    if (u >= *num_unique_ptr) return;
+    constexpr int N_ROW_BLKS = HIDDEN / ROWS_PER_BLK; // 36
+    const int n_uniq = *num_unique_ptr;
+    const int total_tasks = PERSISTENT ? (n_uniq * N_ROW_BLKS) : 1;
 
     int sub_id = threadIdx.x >> 2;   // 0..63
     int lane = threadIdx.x & 3;      // 0..3
-    int out_idx = blockIdx.x * ROWS_PER_BLK + sub_id;
-
-    int exp_id = uniq_experts[u];
     __shared__ int s_slots[MAX_G];
     __shared__ float s_scale[MAX_G];
     __shared__ int s_g_start;
     __shared__ int s_g_total;
     __shared__ float s_exp_gscale;
     __shared__ __align__(16) float s_pal_f[USE_PAL4 ? 16 : 1];
+
+    for (int task = PERSISTENT ? (int)blockIdx.x : 0; task < total_tasks; task += (PERSISTENT ? (int)gridDim.x : 1)) {
+    int u = PERSISTENT ? (task / N_ROW_BLKS) : (int)blockIdx.y;
+    int bx = PERSISTENT ? (task % N_ROW_BLKS) : (int)blockIdx.x;
+    if (!PERSISTENT && u >= n_uniq) return;
+    int out_idx = bx * ROWS_PER_BLK + sub_id;
+
+    int exp_id = uniq_experts[u];
     if (threadIdx.x == 0) {
         int gs = group_offsets[u];
         s_g_start = gs;
@@ -672,12 +708,23 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
     int step_limit = ALLOW_CHUNKING ? s_g_total : min(s_g_total, MAX_G);
     float exp_gscale = s_exp_gscale;
     constexpr int NIB_STRIDE = INTER / 32; // 36 nibble bytes/row
+    static_assert(!TRANSPOSED_NIB || (INTER % 128 == 0), "INTER must be a multiple of 128 for transposed nibbles");
     size_t row = (size_t)exp_id * HIDDEN + out_idx;
     uint32_t row_u32 = static_cast<uint32_t>(row);
     const uint4* w4 = reinterpret_cast<const uint4*>(w2_fp4 + row * (INTER / 2));
     const uchar2* sc2 = USE_PAL4 ? nullptr : reinterpret_cast<const uchar2*>(w2_scale + row * (INTER / 16));
-    const uint8_t* nib_row = USE_PAL4 ? (w2_nibbles + row * NIB_STRIDE) : nullptr;
+    const uint8_t* nib_row = (USE_PAL4 && !TRANSPOSED_NIB) ? (w2_nibbles + row * NIB_STRIDE) : nullptr;
+    const uint8_t* nib_t_row = (USE_PAL4 && TRANSPOSED_NIB)
+        ? (w2_nibbles + (size_t)exp_id * (INTER / 128) * (HIDDEN * 4) + (size_t)out_idx * 4 + lane)
+        : nullptr;
     const uint64_t l2_pol = l2_policy_evict_first();
+    auto load_w2_nib = [&](int c) -> uint8_t {
+        if constexpr (TRANSPOSED_NIB) {
+            return __ldg(nib_t_row + (size_t)(c >> 2) * (HIDDEN * 4));
+        } else {
+            return __ldg(nib_row + c);
+        }
+    };
 
     auto dot16_h2 = [](uint2 w_bytes, const uint4* xv) -> float {
         float hacc = 0.0f;
@@ -721,7 +768,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
                 uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
                 float2 ps;
                 if constexpr (USE_PAL4) {
-                    ps = scalepal4_decode_pair_f32(__ldg(nib_row + c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+                    ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
                 } else {
                     uchar2 psb = __ldg(sc2 + c);
                     ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
@@ -742,7 +789,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
                     uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
                     float2 ps;
                     if constexpr (USE_PAL4) {
-                        ps = scalepal4_decode_pair_f32(__ldg(nib_row + c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+                        ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
                     } else {
                         uchar2 psb = __ldg(sc2 + c);
                         ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
@@ -772,7 +819,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
                         uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
                         float2 ps;
                         if constexpr (USE_PAL4) {
-                            ps = scalepal4_decode_pair_f32(__ldg(nib_row + c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+                            ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
                         } else {
                             uchar2 psb = __ldg(sc2 + c);
                             ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
@@ -806,7 +853,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
                         uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
                         float2 ps;
                         if constexpr (USE_PAL4) {
-                            ps = scalepal4_decode_pair_f32(__ldg(nib_row + c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+                            ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
                         } else {
                             uchar2 psb = __ldg(sc2 + c);
                             ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
@@ -832,6 +879,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
             if (g_base + MAX_G < step_limit) __syncthreads();
         }
     }
+    if constexpr (PERSISTENT) {
+        if (task + (int)gridDim.x < total_tasks) __syncthreads();
+    }
+    }
 }
 
 __global__ void sum_top8_slots_to_bf16_kernel(
@@ -851,6 +902,48 @@ __global__ void sum_top8_slots_to_bf16_kernel(
     out[idx] = __float2bfloat16(acc);
 }
 
+// R239 (TensorFold #5): 36 single-warp blocks per row, 2 adjacent cols/lane, ordered FP32 slot sum 0..7.
+__global__ void sum_top8_slots_to_bf16_warp_kernel(
+    const float* __restrict__ w2_slots, // [M * 8, 2304]
+    __nv_bfloat16* __restrict__ out,    // [M, 2304]
+    int M
+) {
+    const int blk_per_row = HIDDEN / 64; // 36
+    const int m = blockIdx.x / blk_per_row;
+    if (m >= M) return;
+    const int d2 = (blockIdx.x % blk_per_row) * 32 + threadIdx.x; // 0..1151
+    float a0 = 0.0f, a1 = 0.0f;
+    const size_t row_base = (size_t)m * TOP_K * (HIDDEN / 2) + d2;
+    const float2* slots2 = reinterpret_cast<const float2*>(w2_slots);
+    #pragma unroll
+    for (int e = 0; e < TOP_K; ++e) {
+        float2 v = slots2[row_base + (size_t)e * (HIDDEN / 2)];
+        a0 += v.x;
+        a1 += v.y;
+    }
+    __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(out);
+    out2[(size_t)m * (HIDDEN / 2) + d2] = __floats2bfloat162_rn(a0, a1);
+}
+
+static bool moe_combine_warp_enabled() {
+    static const bool en = []() {
+        const char* ev = getenv("INKLING_MOE_COMBINE_WARP");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    return en;
+}
+
+static inline void launch_sum_top8_slots_to_bf16(
+    const float* w2_slots, __nv_bfloat16* out, int M, cudaStream_t stream
+) {
+    if (moe_combine_warp_enabled()) {
+        sum_top8_slots_to_bf16_warp_kernel<<<M * (HIDDEN / 64), 32, 0, stream>>>(w2_slots, out, M);
+    } else {
+        int n_x = M * HIDDEN;
+        sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(w2_slots, out, M);
+    }
+}
+
 // Hill-Climb R15A: Warp-parallel 128-bit (dual uint64_t) bitmask/ballot expert grouping for M<=16!
 __global__ void build_expert_groups_kernel(
     const int32_t* __restrict__ expert_ids,
@@ -858,39 +951,35 @@ __global__ void build_expert_groups_kernel(
     int32_t* __restrict__ uniq_experts,
     int32_t* __restrict__ group_offsets,
     int32_t* __restrict__ group_slots,
-    int32_t* __restrict__ num_unique_out
+    int32_t* __restrict__ num_unique_out,
+    unsigned long long* __restrict__ route_stats = nullptr
 ) {
     int e = threadIdx.x;    // 0..127 (4 warps)
     int warp = e >> 5;      // 0..3
     int lane = e & 31;      // 0..31
 
-    if (total_slots <= 256) {
-        // R226: Vectorized shared-memory 4x64-bit ballot mask fast path for T <= 32 (256 slots),
-        // eliminating the serial thread-0 loop & global-memory rescans during C4/C8 spec verify!
-        __shared__ int32_t s_ids[256];
+    if (total_slots <= 512) {
+        // R226/R228 (D3): Vectorized shared-memory 64-bit ballot mask fast path for T <= 64 (512 slots),
+        // eliminating the T=32 cliff & global-memory rescans during C8 spec verify!
+        __shared__ int32_t s_ids[512];
         __shared__ int32_t s_wu[4], s_ws[4];
         __shared__ int32_t s_wu_base[4], s_ws_base[4];
-        if (e < total_slots) s_ids[e] = expert_ids[e];
-        if (e + 128 < total_slots) s_ids[e + 128] = expert_ids[e + 128];
+        for (int i = e; i < total_slots; i += 128) s_ids[i] = expert_ids[i];
         __syncthreads();
 
-        uint64_t m0 = 0ULL, m1 = 0ULL, m2 = 0ULL, m3 = 0ULL;
-        int e0 = (total_slots < 64) ? total_slots : 64;
-        int e1 = (total_slots < 128) ? total_slots : 128;
-        int e2 = (total_slots < 192) ? total_slots : 192;
-        for (int i = 0; i < e0; ++i) {
-            if (s_ids[i] == e) m0 |= (1ULL << i);
+        uint64_t masks[8] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        int n_chunks = (total_slots + 63) >> 6;
+        for (int c = 0; c < n_chunks; ++c) {
+            int base = c << 6;
+            int end = (base + 64 < total_slots) ? (base + 64) : total_slots;
+            uint64_t m = 0ULL;
+            for (int i = base; i < end; ++i) {
+                if (s_ids[i] == e) m |= (1ULL << (i - base));
+            }
+            masks[c] = m;
         }
-        for (int i = 64; i < e1; ++i) {
-            if (s_ids[i] == e) m1 |= (1ULL << (i - 64));
-        }
-        for (int i = 128; i < e2; ++i) {
-            if (s_ids[i] == e) m2 |= (1ULL << (i - 128));
-        }
-        for (int i = 192; i < total_slots; ++i) {
-            if (s_ids[i] == e) m3 |= (1ULL << (i - 192));
-        }
-        int cnt = __popcll(m0) + __popcll(m1) + __popcll(m2) + __popcll(m3);
+        int cnt = 0;
+        for (int c = 0; c < n_chunks; ++c) cnt += __popcll(masks[c]);
         bool active = (cnt > 0);
         unsigned ballot = __ballot_sync(0xFFFFFFFFu, active);
         int local_u = __popc(ballot & ((1u << lane) - 1));
@@ -920,18 +1009,42 @@ __global__ void build_expert_groups_kernel(
             }
             group_offsets[ub] = sb;
             *num_unique_out = ub;
+            if (route_stats) {
+                int m_tok = total_slots / TOP_K;
+                int bkt = (m_tok < 24) ? m_tok : 24;
+                unsigned long long* st = route_stats + (size_t)bkt * 16;
+                atomicAdd(&st[0], 1ULL);
+                atomicAdd(&st[1], static_cast<unsigned long long>(m_tok));
+                atomicAdd(&st[2], static_cast<unsigned long long>(ub));
+            }
         }
         __syncthreads();
 
         if (active) {
+            if (route_stats) {
+                int m_tok = total_slots / TOP_K;
+                int bkt = (m_tok < 24) ? m_tok : 24;
+                unsigned long long* st = route_stats + (size_t)bkt * 16;
+                int c8 = (cnt + 7) >> 3;
+                int c4 = (cnt + 3) >> 2;
+                atomicAdd(&st[3], static_cast<unsigned long long>(c8));
+                atomicAdd(&st[13], static_cast<unsigned long long>(c4));
+                if (cnt <= 8) atomicAdd(&st[4 + (cnt - 1)], 1ULL);
+                else atomicAdd(&st[12], 1ULL);
+            }
             int u = s_wu_base[warp] + local_u;
             int off = s_ws_base[warp] + local_off;
             uniq_experts[u] = e;
             group_offsets[u] = off;
-            while (m0) { int bit = __ffsll(m0) - 1; group_slots[off++] = bit; m0 &= (m0 - 1ULL); }
-            while (m1) { int bit = __ffsll(m1) - 1; group_slots[off++] = 64 + bit; m1 &= (m1 - 1ULL); }
-            while (m2) { int bit = __ffsll(m2) - 1; group_slots[off++] = 128 + bit; m2 &= (m2 - 1ULL); }
-            while (m3) { int bit = __ffsll(m3) - 1; group_slots[off++] = 192 + bit; m3 &= (m3 - 1ULL); }
+            for (int c = 0; c < n_chunks; ++c) {
+                uint64_t m = masks[c];
+                int base = c << 6;
+                while (m) {
+                    int bit = __ffsll(m) - 1;
+                    group_slots[off++] = base + bit;
+                    m &= (m - 1ULL);
+                }
+            }
         }
         return;
     }
@@ -979,8 +1092,17 @@ struct Nvfp4MoeScratch {
     int32_t* d_goff = nullptr;
     int32_t* d_gslots = nullptr;
     int32_t* d_nuniq = nullptr;
+    unsigned long long* d_route_stats = nullptr; // 25 * 16 buckets when INKLING_MOE_ROUTE_PROF=1
     int cap_m = 0;
 };
+
+inline bool moe_route_prof_enabled() {
+    static const bool en = []() {
+        const char* ev = getenv("INKLING_MOE_ROUTE_PROF");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
+    return en;
+}
 
 inline Nvfp4MoeScratch& ensure_nvfp4_moe_scratch(int M) {
     static Nvfp4MoeScratch s;
@@ -1001,11 +1123,16 @@ inline Nvfp4MoeScratch& ensure_nvfp4_moe_scratch(int M) {
             cudaMalloc(&s.d_goff, (NUM_EXPERTS + 1) * sizeof(int32_t));
             cudaMalloc(&s.d_nuniq, sizeof(int32_t));
         }
+        if (moe_route_prof_enabled() && !s.d_route_stats) {
+            if (cudaMalloc(&s.d_route_stats, 25 * 16 * sizeof(unsigned long long)) == cudaSuccess) {
+                cudaMemset(s.d_route_stats, 0, 25 * 16 * sizeof(unsigned long long));
+            }
+        }
     }
     return s;
 }
 
-template <bool USE_PAL4>
+template <bool USE_PAL4, bool W2_T = false, bool W13_T = false>
 inline void launch_nvfp4_moe_r4_h2(
     Nvfp4MoeScratch& s,
     const __nv_bfloat16* x,
@@ -1034,7 +1161,8 @@ inline void launch_nvfp4_moe_r4_h2(
     int n_x = M * HIDDEN;
     bf16_to_fp16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(x, s.d_x_h, n_x);
     build_expert_groups_kernel<<<1, 128, 0, stream>>>(
-        expert_ids, M * TOP_K, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq);
+        expert_ids, M * TOP_K, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+        s.d_route_stats);
 
     int max_uniq = (M * TOP_K < NUM_EXPERTS) ? (M * TOP_K) : NUM_EXPERTS;
     dim3 g1((INTER + 31) / 32, max_uniq);
@@ -1045,21 +1173,43 @@ inline void launch_nvfp4_moe_r4_h2(
         constexpr bool CHUNK = decltype(chunk_tag)::value;
         constexpr int MB13 = decltype(mb13_tag)::value;
         constexpr int MB2 = decltype(mb2_tag)::value;
-        moe_w13_situ_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4, MB13><<<g1, 256, 0, stream>>>(
+        moe_w13_situ_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4, MB13, false, W13_T><<<g1, 256, 0, stream>>>(
             s.d_x_h, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
             w13_fp4, w13_scale_fp8, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
             w13_amax, w13_outer_denom, s.d_hidden_act_h);
-        moe_w2_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4, MB2><<<g2, 256, 0, stream>>>(
+        moe_w2_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4, MB2, false, W2_T><<<g2, 256, 0, stream>>>(
             s.d_hidden_act_h, expert_weights, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
             w2_fp4, w2_scale_fp8, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
             w2_amax, w2_outer_denom, s.d_w2_slots);
     };
 
+    static const bool d1_persist = []() {
+        const char* ev = getenv("INKLING_MOE_DECODE_D1_PERSIST");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
+    static const bool d1_maxg4 = []() {
+        const char* ev = getenv("INKLING_MOE_DECODE_D1");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
     if (M == 1) {
         launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+    } else if (M <= 16 && d1_persist) {
+        // D1_PERSIST (R232, arXiv:2501.16103v1): Zero-atomic compacted persistent grid (96 CTAs = 2 CTAs/SM x 48 SMs).
+        constexpr int kPersistGrid = 96;
+        moe_w13_situ_r4_h2_kernel<4, true, USE_PAL4, 2, true, W13_T><<<kPersistGrid, 256, 0, stream>>>(
+            s.d_x_h, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+            w13_fp4, w13_scale_fp8, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
+            w13_amax, w13_outer_denom, s.d_hidden_act_h);
+        moe_w2_r4_h2_kernel<4, true, USE_PAL4, 2, true, W2_T><<<kPersistGrid, 256, 0, stream>>>(
+            s.d_hidden_act_h, expert_weights, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+            w2_fp4, w2_scale_fp8, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
+            w2_amax, w2_outer_denom, s.d_w2_slots);
     } else if (M <= 4) {
         // R20.9g: MB=2 (128-reg cap, 16 warps/SM) eliminates pre-existing local-memory spills!
         launch_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    } else if (M <= 8 && d1_maxg4) {
+        // D1 (R231): MAX_G=4 CHUNK=true MB=2 doubles SM occupancy (2 CTAs/SM vs 1) on C8/M=5..8.
+        launch_pair(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     } else if (M <= 6) {
         launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     } else if (M <= 8) {
@@ -1068,7 +1218,7 @@ inline void launch_nvfp4_moe_r4_h2(
         // R213: Zero-spill MAX_G=8 fallback (M >= 24 routes to Grouped Tensor-Core MoE).
         launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
     }
-    sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(s.d_w2_slots, out, M);
+    launch_sum_top8_slots_to_bf16(s.d_w2_slots, out, M, stream);
 }
 
 } // namespace inkling
@@ -1118,6 +1268,128 @@ extern "C" int inkling_cuda_nvfp4_moe_layer(
             w2_fp4, w2_scale_fp8, nullptr, nullptr, nullptr, nullptr, w2_amax, w2_outer_denom,
             out, M, stream);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" void inkling_cuda_moe_route_prof_dump(void* cuda_stream) {
+    if (!inkling::moe_route_prof_enabled()) return;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(1);
+    if (!s.d_route_stats) return;
+    unsigned long long hs[25 * 16] = {};
+    if (cudaMemcpyAsync(hs, s.d_route_stats, sizeof(hs), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return;
+    for (int bkt = 1; bkt < 25; ++bkt) {
+        const unsigned long long* st = hs + (size_t)bkt * 16;
+        if (st[0] == 0) continue;
+        double n = (double)st[0];
+        fprintf(stderr, "[MOEROUTE-NVFP4] M=%d%s calls=%llu avg_uniq=%.2f avg_chunks4=%.2f avg_chunks8=%.2f g1..8=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] gt8=%.2f\n",
+                bkt, (bkt == 24 ? "+" : ""), st[0], st[2] / n, st[13] / n, st[3] / n,
+                st[4]/n, st[5]/n, st[6]/n, st[7]/n, st[8]/n, st[9]/n, st[10]/n, st[11]/n, st[12]/n);
+    }
+}
+
+extern "C" int inkling_cuda_nvfp4_moe_layer_pal4_wt(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    int w13_transposed,
+    int w2_transposed,
+    void* cuda_stream
+) {
+    if (M <= 0 || !x_bf16 || !expert_ids || !expert_weights || !out_bf16 ||
+        !w13_fp4 || !w13_pal || !w13_nibbles || !w13_row_esc_off || !w13_amax ||
+        !w2_fp4 || !w2_pal || !w2_nibbles || !w2_row_esc_off || !w2_amax) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(M);
+    const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
+    auto* out = static_cast<__nv_bfloat16*>(out_bf16);
+    if (w13_transposed && w2_transposed) {
+        inkling::launch_nvfp4_moe_r4_h2<true, true, true>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    } else if (w2_transposed) {
+        inkling::launch_nvfp4_moe_r4_h2<true, true, false>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    } else if (w13_transposed) {
+        inkling::launch_nvfp4_moe_r4_h2<true, false, true>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    } else {
+        inkling::launch_nvfp4_moe_r4_h2<true, false, false>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int inkling_cuda_nvfp4_moe_layer_pal4_w2t(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles_t,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    void* cuda_stream
+) {
+    if (M <= 0 || !x_bf16 || !expert_ids || !expert_weights || !out_bf16 ||
+        !w13_fp4 || !w13_pal || !w13_nibbles || !w13_row_esc_off || !w13_amax ||
+        !w2_fp4 || !w2_pal || !w2_nibbles_t || !w2_row_esc_off || !w2_amax) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(M);
+    inkling::launch_nvfp4_moe_r4_h2<true, true>(
+        s,
+        static_cast<const __nv_bfloat16*>(x_bf16),
+        expert_ids, expert_weights,
+        w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+        w2_fp4, nullptr, w2_pal, w2_nibbles_t, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+        static_cast<__nv_bfloat16*>(out_bf16), M, stream);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -1726,8 +1998,7 @@ inline int launch_mxfp8_moe_impl(
     else if (M <= 8) launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     else launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
 
-    sum_top8_slots_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(
-        d_w2_slots, static_cast<__nv_bfloat16*>(out_bf16), M);
+    launch_sum_top8_slots_to_bf16(d_w2_slots, static_cast<__nv_bfloat16*>(out_bf16), M, stream);
     return static_cast<int>(cudaGetLastError());
 }
 

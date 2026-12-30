@@ -363,9 +363,9 @@ mod tests {
         // 8192 pages * 128 tokens = 1,048,576 tokens!
         let mut alloc = HybridKvAllocator::new(cfg, 8192, 128, 4);
 
-        // Sequence 1 on adapter 1 (`adapter-a`) with 262,144 tokens (2048 pages)
+        // Sequence 1 on adapter 1 (`tyche`) with 262,144 tokens (2048 pages)
         alloc.allocate_sequence(1, Some(1), 262_144).unwrap();
-        // Sequence 2 on adapter 2 (`adapter-b`) with 786,432 tokens (6144 pages) -> exact 1M total!
+        // Sequence 2 on adapter 2 (`code-review`) with 786,432 tokens (6144 pages) -> exact 1M total!
         alloc.allocate_sequence(2, Some(2), 786_432).unwrap();
         assert_eq!(alloc.free_global_pages(), 0);
         alloc.check_invariants().unwrap();

@@ -3,7 +3,7 @@
 //   1. Sustained LPDDR5X DRAM bandwidth (vs 273 GB/s theoretical SOL)
 //   2. NVFP4 MoE GEMV hill-climb: v0 (scalar) -> v1 (vec128+smem) -> v2 (Blackwell PTX FP4) + M=8 DFlash2 verify
 //   3. Fused BF16 Dense Attention Projections: v0 -> v1 (vec128) + M=8 verify
-//   4. Multi-LoRA SGMV (concurrent base + adapter-a + adapter-b across 264 modules, 48 visits) + In-Place BF16 Delta Swap
+//   4. Multi-LoRA SGMV (concurrent base + tyche + code-review across 264 modules, 48 visits) + In-Place BF16 Delta Swap
 //   5. Paged Global Attention at 4K / 32K / 256K / 1M context (8 global visits)
 //   6. SWA-1024 (40 visits) + SConv4 (48 visits) + DepthMix (48 visits)
 //   7. Bitwise / numerical self-verification between baseline and optimized kernels
@@ -307,7 +307,7 @@ extern "C" int inkling_cuda_run_kernel_bench(
         cudaFree(d_x2); cudaFree(d_w2); cudaFree(d_y2);
     }
 
-    // 4. Multi-LoRA SGMV (concurrent base + adapter-a + adapter-b) + In-Place BF16 Delta Swap (all 264 modules)
+    // 4. Multi-LoRA SGMV (concurrent base + tyche + code-review) + In-Place BF16 Delta Swap (all 264 modules)
     {
         // Representative module sizes: AttnQ [3072,2304] r=64, AttnK [1024,2304] r=64, AttnO [2304,3072] r=64,
         // CtrlDown [64,4608] r=16, CtrlGain [2304,64] r=16
@@ -331,7 +331,7 @@ extern "C" int inkling_cuda_run_kernel_bench(
         const void* h_ap[2] = {d_a0, d_a1};
         const void* h_bp[2] = {d_b0, d_b1};
         float h_sc[2] = {2.0f, 2.0f};
-        // Heterogeneous batch: [-1 (base), 0 (adapter-a), 1 (adapter-b), 0, 1, -1, 0, 1]
+        // Heterogeneous batch: [-1 (base), 0 (tyche), 1 (code-review), 0, 1, -1, 0, 1]
         int32_t h_slots[8] = {0, 1, -1, 0, 1, -1, 0, 1};
 
         void **d_ap = nullptr, **d_bp = nullptr;

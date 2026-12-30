@@ -136,21 +136,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn concurrent_adapters_and_base_isolation() {
+    fn concurrent_tyche_code_review_and_base_isolation() {
         let req = MemoryBudgetRequest::preset_1m_bf16_multi_lora();
         let mut sched = MultiLoraScheduler::new(&req).unwrap();
 
-        let adapter_a = AdapterDescriptor {
+        let tyche = AdapterDescriptor {
             id: 1,
-            name: "adapter-a-v1".into(),
+            name: "tyche-astro-v4.9".into(),
             num_modules: 264,
             attn_rank: 64,
             ctrl_rank: 16,
             size_bytes: Inkling2Config::DEFAULT_LORA_ADAPTER_BYTES,
         };
-        let adapter_b = AdapterDescriptor {
+        let code_review = AdapterDescriptor {
             id: 2,
-            name: "adapter-b-v1".into(),
+            name: "code-review-v1".into(),
             num_modules: 264,
             attn_rank: 64,
             ctrl_rank: 16,
@@ -158,19 +158,19 @@ mod tests {
         };
 
         let s_base = sched.admit_sequence(None, 4096).unwrap();
-        let s_a = sched.admit_sequence(Some(adapter_a), 262_144).unwrap();
-        let s_b = sched.admit_sequence(Some(adapter_b), 524_288).unwrap();
+        let s_tyche = sched.admit_sequence(Some(tyche), 262_144).unwrap();
+        let s_cr = sched.admit_sequence(Some(code_review), 524_288).unwrap();
 
-        // Schedule heterogeneous DFlash2 M=8 verify batch across Base + adapter-a + adapter-b.
-        let step = sched.schedule_batch(&[s_base, s_a, s_b], 8).unwrap();
+        // Schedule heterogeneous DFlash2 M=8 verify batch across Base + Tyche + Code-Review!
+        let step = sched.schedule_batch(&[s_base, s_tyche, s_cr], 8).unwrap();
         assert_eq!(step.routing.token_slots.len(), 24);
         assert!(step.routing.token_slots[0..8].iter().all(|&s| s == -1));
         assert!(step.routing.token_slots[8..16].iter().all(|&s| s == 0));
         assert!(step.routing.token_slots[16..24].iter().all(|&s| s == 1));
 
         sched.finish_sequence(s_base).unwrap();
-        sched.finish_sequence(s_a).unwrap();
-        sched.finish_sequence(s_b).unwrap();
+        sched.finish_sequence(s_tyche).unwrap();
+        sched.finish_sequence(s_cr).unwrap();
         sched.kv.check_invariants().unwrap();
         sched.lora_pool.check_invariants().unwrap();
     }

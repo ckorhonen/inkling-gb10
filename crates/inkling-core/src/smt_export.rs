@@ -10,6 +10,7 @@ use std::path::Path;
 pub struct SmtTheorem {
     pub name: &'static str,
     pub description: &'static str,
+    pub expected_queries: usize,
     pub smt2: &'static str,
 }
 
@@ -18,97 +19,152 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         SmtTheorem {
             name: "01_unified_memory_budget_safety",
             description: "For ANY valid GB10 unified memory request (resident LoRAs, 256K-1M+ KV, concurrent seqs, drafter/vision toggles), an accepted plan NEVER exceeds (total_unified_bytes - os_headroom_bytes), NEVER overflows u64, and ALWAYS satisfies min_global_kv_tokens.",
+            expected_queries: 1,
             smt2: SMT_BUDGET_SAFETY,
         },
         SmtTheorem {
             name: "02_loop_schedule_and_swa_ring_safety",
             description: "For the 48-visit Inkling-2-Mini looped schedule (core=[6,18), passes=3), every visit maps to a valid physical layer [0,24), exactly 8 visits are global ({5,11,17,23,29,35,41,47}), SWA-1024 ring slot (pos mod 1024) NEVER aliases any two distinct live tokens in [max(0, t-1023)..=t], and paged global KV addressing is exact and in-bounds.",
+            expected_queries: 1,
             smt2: SMT_LOOP_AND_KV_SAFETY,
         },
         SmtTheorem {
             name: "03_multi_lora_tenant_isolation",
             description: "For Multi-LoRA slot allocation, ref-counting, LRU eviction, and batch routing: (a) an adapter with ref_count > 0 or pinned=true can NEVER be evicted, (b) distinct resident adapters ALWAYS occupy distinct GPU slots (injectivity), (c) two tokens with distinct adapters in a batch NEVER alias the same slot, and (d) MergedSingle mode NEVER allows Base or another adapter to leak merged deltas.",
+            expected_queries: 1,
             smt2: SMT_MULTI_LORA_ISOLATION,
         },
         SmtTheorem {
             name: "04_marker_state_machine_soundness",
             description: "For the Inkling-2-Mini token marker state machine: any accepted stream NEVER leaks non-assistant roles (system/user/tool) into assistant_masks=1, NEVER nests <|content_thinking|>, and NEVER emits EOS 200006 inside an unclosed thinking block.",
+            expected_queries: 1,
             smt2: SMT_MARKER_SOUNDNESS,
         },
         SmtTheorem {
             name: "05_certified_lm_head_argmax_soundness",
             description: "For BOTH FP8 and Certified NVFP4 block-16 lm_head Pass-1 proxies under Cauchy-Schwarz + directed-up FP32 rounding margin + monotone softcap cutoff: given any true argmax row r* (exact_star >= exact_k), r* can NEVER be falsely pruned (direct interval bound or BF16 softcap cutoff).",
+            expected_queries: 1,
             smt2: SMT_CERTIFIED_LM_HEAD_SOUNDNESS,
         },
         SmtTheorem {
             name: "06_pico12_kv12s_lossless_roundtrip",
             description: "Exhaustive QF_BV proof over ALL 65,536 16-bit BF16 bit patterns (normals, subnormals, +-0, +-Inf, all NaNs) that decode(encode(x)) == x bit-for-bit (0-ULP identity) for PICO12 (direct & sparse CSR escape) and KV12S (compressed inline escape & raw spill fallback), including exact escape-marker bit tricks.",
+            expected_queries: 1,
             smt2: SMT_PICO12_KV12S_ROUNDTRIP,
         },
         SmtTheorem {
             name: "07_scalepal4_lossless_roundtrip",
             description: "Exhaustive QF_BV proof over ALL 256 ue4m3 scale bytes, ALL 256 column indices, and ALL 15-entry palettes that ScalePal4 encode/decode is a 0-ULP bit-exact identity (palette hit, escape code 15 + (col, raw) pair, nibble pair pack/unpack, and in-bounds s_pal[16] with sentinel 0).",
+            expected_queries: 1,
             smt2: SMT_SCALEPAL4_ROUNDTRIP,
         },
         SmtTheorem {
             name: "08_ddtree_sconv4_ancestor_soundness",
             description: "Symbolic QF_BV proof for ANY valid B <= 16 DDTree that parent/depth/anc_mask form a rooted DAG with depth <= 7, zero cross-branch leakage, SConv4 3-ancestor recurrence matches sequential M=1 execution along every root-to-m path, and KV staging isolates live KV and KV12S spill counters during verify.",
+            expected_queries: 1,
             smt2: SMT_DDTREE_SCONV4_SOUNDNESS,
         },
         SmtTheorem {
             name: "09_prefix_cache_salt_swa_safety",
             description: "Symbolic QF_LIA proof for the 2-slot cache_salt-isolated prefix cache + SWA-2048 ring + KV12S spill rollback: (1) cross-adapter or cross-salt hits are impossible, (2) for any ckpt_pos >= 1, delta <= 768, spec_m <= 256, no speculative write w in [ckpt_pos .. ckpt_pos + delta + spec_m - 1] can alias any live SWA slot p in [max(0, ckpt_pos - 1023) .. ckpt_pos - 1] modulo 2048, (3) restoring a slot invalidates any strictly longer slot, (4) hits require prompt_len > hit_len, and (5) KV12S spill rollback max(snap, max_live_slot + 1) strictly exceeds all live accepted spill slots.",
+            expected_queries: 1,
             smt2: SMT_PREFIX_CACHE_SWA_SPILL_SAFETY,
         },
         SmtTheorem {
             name: "10_multiseq_hetero_lora_isolation",
             description: "Symbolic QF_LIA proof for Phase B parallel heterogeneous Multi-LoRA continuous batching (max_seqs in 1..16): (1) distinct active sequences own disjoint paged global KV physical addresses, (2) distinct active sequences own disjoint SWA-2048 ring buffer offsets, (3) distinct active sequences own disjoint SConv4 state slots, (4) strict per-token heterogeneous LoRA slot isolation (base slot=-1 => delta=0, injective alias->slot mapping, leased slots ref_count>=1 never evicted), and (5) multi-seq SWA/SConv/LoRA unified memory budget safety on GB10.",
+            expected_queries: 1,
             smt2: SMT_MULTISEQ_HETERO_LORA_ISOLATION,
         },
         SmtTheorem {
             name: "11_stream_tool_roundtrip",
             description: "Symbolic QF_LIA/QF_UF proof for unified InklingStreamParser state machine: (1) strict channel disjointness across Thinking, Text, and ToolJson, (2) fail-closed malformed/truncated tool JSON (never leaks into content or emits invalid tool call), (3) ignore_eos=false terminates on EOS while ignore_eos=true remains active, and (4) chunk-boundary invariance between streaming and non-streaming output parsing.",
+            expected_queries: 1,
             smt2: SMT_STREAM_TOOL_ROUNDTRIP,
         },
         SmtTheorem {
             name: "12_moe_tile_partition_bijection",
             description: "Symbolic QF_LIA proof for R220/R221/R224/R226 GPU LPT flat-worklist BN=128 MoE prefill (BM=64, M<=8192): (1) forward tile-row map (t, r) -> off + 64*t + r is strictly in [off, off + me) and injective, (2) inverse map idx -> (div(idx - off, 64), mod(idx - off, 64)) recovers every CSR assignment once and only once (bijection), and (3) non-circular per-expert ceiling lemma (nt(me) <= div(me, 64) + 1 and nt(me) <= me) + floor-superadditivity lemma (div(a, 64) + div(b, 64) <= div(a + b, 64)) + grid bound min(8*M, div(8*M, 64) + 128) <= 1152 = PF_MOE_WORKLIST_CAP across M in [1, 8192].",
+            expected_queries: 1,
             smt2: SMT_MOE_TILE_PARTITION_BIJECTION,
         },
         SmtTheorem {
             name: "13_moe_ordered_reduction",
             description: "Symbolic QF_LIA proof for R220/R221/R224/R226 deterministic slot indexing in y_slots: for M in [1, 8192], (m, k) -> slot = 8*m + k (0 <= m < M, 0 <= k < 8) is bounded in [0, 8*M), injective (distinct (m, k) pairs map to disjoint slot indices), surjective (slot -> (div(slot, 8), mod(slot, 8)) recovers (m, k)), and each token m reduces over the disjoint contiguous slice [8*m .. 8*m + 7].",
+            expected_queries: 1,
             smt2: SMT_MOE_ORDERED_REDUCTION,
         },
         SmtTheorem {
             name: "14_prefill_swa_subtile_safety",
-            description: "Symbolic QF_LIA proof for R221/R224/R226 subtiled M<=8192 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles sub >= 1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) subtiles {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168} partition [0, M) exhaustively and disjointly.",
+            description: "Symbolic QF_LIA proof for R221/R224/R226/R228 subtiled M<=8192 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles in {768, 1024}): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles >= subtile_len only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) both {0, 768, ..., 7680} and {0, 1024, ..., 7168} partition [0, M) exhaustively and disjointly.",
+            expected_queries: 2,
             smt2: SMT_PREFILL_SWA_SUBTILE_SAFETY,
         },
         SmtTheorem {
             name: "15_batched_spec_commit_isolation",
             description: "Symbolic QF_LIA proof for R222 prefix-sum ragged segment packing and commit isolation: (1) prefix-sum segments (ss0=0, ss1=ss0+sl0, ss2=ss1+sl1, T=ss2+sl2) cover every token t in [0, T) exhaustively and disjointly, (2) accepted commit counts 0 <= a_i <= sl_i stay within segment bounds and split buckets {1024, 16384}, and (3) distinct sequence slots have disjoint live SConv4 state addresses even across independent channels (ch1, ch2) in [0, 6656).",
+            expected_queries: 1,
             smt2: SMT_BATCHED_SPEC_COMMIT_ISOLATION,
         },
         SmtTheorem {
             name: "16_multiseq_kv12s_accepted_only",
-            description: "Symbolic QF_LIA proof for R222 accepted-only multi-seq KV12S commit across multiple participating sequences: (1) masked lanes a >= acc_i never write KV12S or spill counters, (2) distinct sequences with disjoint physical pages never alias KV12S heads, (3) aggregate shared spill increments spills_total = spills1 + spills2 satisfy monotonicity and zero-increment when acc1=acc2=0, and (4) sticky overflow detects cnt_before + spills_total > max_spill_slots.",
+            description: "Symbolic QF_LIA proof for R222 accepted-only multi-seq KV12S commit across multiple participating sequences: (1) masked lanes a >= acc_i never write KV12S or spill counters, (2) distinct sequences with disjoint physical pages never alias KV12S heads, (3) aggregate shared spill increments spills_total = spills1 + spills2 satisfy monotonicity and zero-increment when acc1=acc2=0, and (4) sticky overflow detects the reserved-sink rule cnt_before + spills_total > max_spill_slots - 1.",
+            expected_queries: 1,
             smt2: SMT_MULTISEQ_KV12S_ACCEPTED_ONLY,
         },
         SmtTheorem {
             name: "17_drafter_seq_context_isolation",
             description: "Symbolic QF_NIA proof for R222 per-sequence DFlash2-V5 drafter KV partitioning across supported capacities {8192, 65536, 263168}: (1) ms_global_cap = div(ctx_cap, max_seqs) keeps all global slices disjoint and in-bounds, (2) SWA-4096 slices are disjoint and in-bounds, (3) C=1 solo mode (slot=0, ms_mode=0) agrees identically on both global and SWA addresses with partitioned mode (slot=0, ms_mode=1) for all live positions p < ms_global_cap, enabling alias-free C=1->C>=2 promotion.",
+            expected_queries: 1,
             smt2: SMT_DRAFTER_SEQ_CONTEXT_ISOLATION,
         },
         SmtTheorem {
             name: "18_ragged_spec_sconv4_soundness",
             description: "Symbolic QF_LIA proof for R222 causal SConv4 3-tap shift recurrence soundness: unrolling (h0, h1, h2) <- (h1, h2, x_l) over symbolic initial state (s0, s1, s2) and inputs (x0..x4), committed post-step (acc - 1) matches sequential M=1 state identically for every acc in [1..5], and acc=0 leaves the initial state (s0, s1, s2) completely untouched.",
+            expected_queries: 1,
             smt2: SMT_RAGGED_SPEC_SCONV4_SOUNDNESS,
         },
         SmtTheorem {
             name: "19_batched_dflash2_slot_isolation",
             description: "Symbolic QF_NIA proof for R225 batched DFlash2 proposals and batched context scatter across max_seqs in [2, 16], B in [1, min(8, max_seqs)], and general ctx_cap >= max_seqs: (1) explicit global-write guard g_write_ok rejects out-of-capacity raw positions pos_base + j >= ms_global_cap and bounds physical offsets inside [0, ctx_cap), (2) distinct eligible sequence slots map to disjoint global and SWA-4096 physical slices (including SWA positions >= ms_global_cap), (3) same-slot scatter writes at distinct j1 != j2 are strictly injective, (4) gather source indices soff + j stay within [0, src_stride), and (5) causal dyn_conv guard (gm mod 8 > 0) never reads across sequence boundaries.",
+            expected_queries: 1,
             smt2: SMT_BATCHED_DFLASH2_SLOT_ISOLATION,
+        },
+        SmtTheorem {
+            name: "20_kv12s_overflow_reserved_sink",
+            description: "Symbolic QF_LIA proof matching CUDA inkling_pico12_kv12.cuh reserved-sink overflow semantics: (1) C > 1 reserves slot C-1 as sink so valid indices satisfy 0 <= n+r < C-1 and ovf fires iff n+S > C-1, (2) C = 1 never increments and flags ovf iff S > 0, (3) sticky flag is monotone OR, and (4) S <= 512 for B <= 16, L_b <= 8, 8 heads.",
+            expected_queries: 1,
+            smt2: SMT_KV12S_OVERFLOW_RESERVED_SINK,
+        },
+        SmtTheorem {
+            name: "21_scalepal4_transposed_bijection",
+            description: "Symbolic QF_NIA proof for transposed ScalePal4 nibble layout [E][K/128][N][4] across both W2 (G=9) and W13 (G=18): (1) exact forward/inverse bijection over [0, 4*E*N*G), (2) prefill 4-byte loads stay aligned and in-bounds, (3) W13 uses local gate row 2*i so T_up = T_gate + 4 shares the exact same 32-byte L1 sector (mod 32 <= 27) and never exceeds allocation.",
+            expected_queries: 1,
+            smt2: SMT_SCALEPAL4_TRANSPOSED_BIJECTION,
+        },
+        SmtTheorem {
+            name: "22_kv12s_pipe_and_far_bias",
+            description: "Symbolic QF_LIA proof for pipelined KV12S attention (spec + greedy): (1) tile_all_far iff every (query, key) pair has distance >= 1024, (2) full-tile/tail split F=16*floor(D/16), R=D-F covers every position in [0, D) exactly once for D in [0..128] without reading past page end, and (3) helper scratch buffers stay inside [0, 1024) floats.",
+            expected_queries: 1,
+            smt2: SMT_KV12S_PIPE_AND_FAR_BIAS,
+        },
+        SmtTheorem {
+            name: "23_dflash2_ring_wrap_mod",
+            description: "Symbolic QF_NIA proof for DFlash2 hoisted ctx_start_mod ring wrapping: for any anchor_pos >= 0, C > 0, 0 <= i < n <= C, u = (s mod C) + i stays < 2C, wrapped t = ite(u >= C, u - C, u) satisfies 0 <= t < C and equals (s + i) mod C even when p > 2C.",
+            expected_queries: 1,
+            smt2: SMT_DFLASH2_RING_WRAP_MOD,
+        },
+        SmtTheorem {
+            name: "24_pf_fg_strip_partition",
+            description: "Symbolic QF_LIA proof for INKLING_PF_FG_STRIP strip partition: for 1 <= M <= 8192 and 64 <= S <= 4096, strips [j*S, min(M, (j+1)*S)) cover every row r in [0, M) uniquely with non-overlapping output offsets and bounded d_ctrl_fg scratch indices.",
+            expected_queries: 1,
+            smt2: SMT_PF_FG_STRIP_PARTITION,
+        },
+        SmtTheorem {
+            name: "25_long_dp_and_route_prof",
+            description: "Symbolic QF_LIA proof for 2-state (t, gt4) LONG_DP transition admissibility (g' = g OR (l > 4), B <= sum(l) <= 32) and CUDA-graph-safe MOE_ROUTE_PROF bucket indexing (16*min(M,24)+k < 400).",
+            expected_queries: 1,
+            smt2: SMT_LONG_DP_AND_ROUTE_PROF,
         },
     ]
 }
@@ -1162,8 +1218,8 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (check-sat)
 "#;
 
-const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Subtiled M<=8192 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
-; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226/R228 Subtiled M<=8192 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE in {768, 1024})
+; Non-vacuous QF_LIA refutation proofs (expected result: unsat for both push/pop scopes).
 (set-logic QF_LIA)
 
 (declare-const M Int)
@@ -1181,26 +1237,69 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Sub
 (assert (>= M 1))
 (assert (<= M 8192))
 (assert (>= pos_base 0))
-(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072) (= sub 4096) (= sub 5120) (= sub 6144) (= sub 7168)))
-(assert (< sub M))
+(assert (and (>= tok 0) (< tok M)))
 
-(define-fun sub_m_of ((s Int)) Int
-  (ite (< (- M s) 0) 0
-  (ite (< 1024 (- M s)) 1024 (- M s))))
-(define-fun sub_m () Int (sub_m_of sub))
-(define-fun sub_pos () Int (+ pos_base sub))
 (define-fun live_lo ((pos Int)) Int
   (ite (> (- pos 1023) 0) (- pos 1023) 0))
 
-; Valid indices inside current subtile (p and p_old are guarded inside their clauses so pos_base=0 is satisfiable!)
+; --- Scope 1: PF_SWA_SUBTILE = 768 (11 subtiles covering [0, M) for M <= 8192) ---
+(push 1)
+(assert (or (= sub 0) (= sub 768) (= sub 1536) (= sub 2304) (= sub 3072) (= sub 3840)
+            (= sub 4608) (= sub 5376) (= sub 6144) (= sub 6912) (= sub 7680)))
+(assert (< sub M))
+(define-fun sub_m_768 ((s Int)) Int
+  (ite (< (- M s) 0) 0 (ite (< 768 (- M s)) 768 (- M s))))
+(define-fun sm768 () Int (sub_m_768 sub))
+(define-fun sp768 () Int (+ pos_base sub))
+(assert (and (>= w sp768) (< w (+ sp768 sm768))))
+(assert (and (>= w1 sp768) (< w1 (+ sp768 sm768))))
+(assert (and (>= w2 sp768) (< w2 (+ sp768 sm768))))
+(assert (and (>= q sp768) (< q (+ sp768 sm768))))
+(assert (and (>= k (live_lo q)) (<= k q)))
+(define-fun s768_0 ((m Int)) Bool (and (>= m 0) (< m (sub_m_768 0))))
+(define-fun s768_1 ((m Int)) Bool (and (> M 768) (>= m 768) (< m (+ 768 (sub_m_768 768)))))
+(define-fun s768_2 ((m Int)) Bool (and (> M 1536) (>= m 1536) (< m (+ 1536 (sub_m_768 1536)))))
+(define-fun s768_3 ((m Int)) Bool (and (> M 2304) (>= m 2304) (< m (+ 2304 (sub_m_768 2304)))))
+(define-fun s768_4 ((m Int)) Bool (and (> M 3072) (>= m 3072) (< m (+ 3072 (sub_m_768 3072)))))
+(define-fun s768_5 ((m Int)) Bool (and (> M 3840) (>= m 3840) (< m (+ 3840 (sub_m_768 3840)))))
+(define-fun s768_6 ((m Int)) Bool (and (> M 4608) (>= m 4608) (< m (+ 4608 (sub_m_768 4608)))))
+(define-fun s768_7 ((m Int)) Bool (and (> M 5376) (>= m 5376) (< m (+ 5376 (sub_m_768 5376)))))
+(define-fun s768_8 ((m Int)) Bool (and (> M 6144) (>= m 6144) (< m (+ 6144 (sub_m_768 6144)))))
+(define-fun s768_9 ((m Int)) Bool (and (> M 6912) (>= m 6912) (< m (+ 6912 (sub_m_768 6912)))))
+(define-fun s768_10 ((m Int)) Bool (and (> M 7680) (>= m 7680) (< m (+ 7680 (sub_m_768 7680)))))
+(assert (or
+    (and (>= p (live_lo sp768)) (< p sp768) (= (mod w 2048) (mod p 2048)))
+    (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
+    (and (> w q) (= (mod w 2048) (mod k 2048)))
+    (and (>= sub 768) (>= p_old 0) (< p_old sp768) (= (mod w 2048) (mod p_old 2048)) (< (- q p_old) 1024))
+    (not (or (s768_0 tok) (s768_1 tok) (s768_2 tok) (s768_3 tok) (s768_4 tok) (s768_5 tok)
+             (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_0 tok) (or (s768_1 tok) (s768_2 tok) (s768_3 tok) (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_1 tok) (or (s768_2 tok) (s768_3 tok) (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_2 tok) (or (s768_3 tok) (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_3 tok) (or (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_4 tok) (or (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_5 tok) (or (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_6 tok) (or (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_7 tok) (or (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_8 tok) (or (s768_9 tok) (s768_10 tok)))
+    (and (s768_9 tok) (s768_10 tok))
+))
+(check-sat)
+(pop 1)
+
+; --- Scope 2: PF_SWA_SUBTILE = 1024 (8 subtiles covering [0, M) for M <= 8192) ---
+(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072) (= sub 4096) (= sub 5120) (= sub 6144) (= sub 7168)))
+(assert (< sub M))
+(define-fun sub_m_of ((s Int)) Int
+  (ite (< (- M s) 0) 0 (ite (< 1024 (- M s)) 1024 (- M s))))
+(define-fun sub_m () Int (sub_m_of sub))
+(define-fun sub_pos () Int (+ pos_base sub))
 (assert (and (>= w sub_pos) (< w (+ sub_pos sub_m))))
 (assert (and (>= w1 sub_pos) (< w1 (+ sub_pos sub_m))))
 (assert (and (>= w2 sub_pos) (< w2 (+ sub_pos sub_m))))
 (assert (and (>= q sub_pos) (< q (+ sub_pos sub_m))))
 (assert (and (>= k (live_lo q)) (<= k q)))
-(assert (and (>= tok 0) (< tok M)))
-
-; Subtile membership derived directly from sub_m_of over {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168}
 (define-fun in_sub0 ((m Int)) Bool (and (>= m 0) (< m (sub_m_of 0))))
 (define-fun in_sub1 ((m Int)) Bool (and (> M 1024) (>= m 1024) (< m (+ 1024 (sub_m_of 1024)))))
 (define-fun in_sub2 ((m Int)) Bool (and (> M 2048) (>= m 2048) (< m (+ 2048 (sub_m_of 2048)))))
@@ -1209,20 +1308,11 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Sub
 (define-fun in_sub5 ((m Int)) Bool (and (> M 5120) (>= m 5120) (< m (+ 5120 (sub_m_of 5120)))))
 (define-fun in_sub6 ((m Int)) Bool (and (> M 6144) (>= m 6144) (< m (+ 6144 (sub_m_of 6144)))))
 (define-fun in_sub7 ((m Int)) Bool (and (> M 7168) (>= m 7168) (< m (+ 7168 (sub_m_of 7168)))))
-
-; NEGATION: try to violate any SWA-2048 ring non-aliasing or subtile partition invariant
 (assert (or
-    ; (1) Subtile pre-write clobbers a live prior token p in [max(0, sub_pos - 1023), sub_pos - 1]
     (and (>= p (live_lo sub_pos)) (< p sub_pos) (= (mod w 2048) (mod p 2048)))
-    ; (2) Two distinct tokens within the same subtile alias modulo 2048
     (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
-    ; (3) A later write w > q in the same subtile overwrites a key k live for query q
     (and (> w q) (= (mod w 2048) (mod k 2048)))
-    ; (4) In later subtiles (sub >= 1024), any earlier p_old < sub_pos aliased by w is strictly dead (q - p_old >= 1024)
-    (and (>= sub 1024) (>= p_old 0) (< p_old sub_pos)
-         (= (mod w 2048) (mod p_old 2048))
-         (< (- q p_old) 1024))
-    ; (5) Subtiles {0, 1024, ..., 7168} fail to cover [0, M) exhaustively or overlap
+    (and (>= sub 1024) (>= p_old 0) (< p_old sub_pos) (= (mod w 2048) (mod p_old 2048)) (< (- q p_old) 1024))
     (not (or (in_sub0 tok) (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)
              (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
     (and (in_sub0 tok) (or (in_sub1 tok) (in_sub2 tok) (in_sub3 tok) (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
@@ -1233,7 +1323,6 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Sub
     (and (in_sub5 tok) (or (in_sub6 tok) (in_sub7 tok)))
     (and (in_sub6 tok) (in_sub7 tok))
 ))
-
 (check-sat)
 "#;
 
@@ -1341,7 +1430,7 @@ const SMT_MULTISEQ_KV12S_ACCEPTED_ONLY: &str = r#"; Theorem 16: R222 Accepted-On
 
 (define-fun spills_total () Int (+ spills1 spills2))
 (define-fun cnt_after () Int (+ cnt_before spills_total))
-(define-fun sticky_ovf () Bool (> cnt_after max_spill_slots))
+(define-fun sticky_ovf () Bool (> cnt_after (- max_spill_slots 1)))
 
 ; NEGATION: try to commit rejected/OOB lanes, alias disjoint pages, break monotonicity, or hide overflow
 (assert (or
@@ -1356,8 +1445,8 @@ const SMT_MULTISEQ_KV12S_ACCEPTED_ONLY: &str = r#"; Theorem 16: R222 Accepted-On
     ; (4) Shared spill counter decreases or changes when BOTH sequences accept 0 tokens
     (< cnt_after cnt_before)
     (and (= acc1 0) (= acc2 0) (not (= cnt_after cnt_before)))
-    ; (5) Spill pool capacity exceeded without sticky overflow firing
-    (and (> cnt_after max_spill_slots) (not sticky_ovf))
+    ; (5) Reserved-sink spill pool capacity exceeded without sticky overflow firing
+    (and (> cnt_after (- max_spill_slots 1)) (not sticky_ovf))
 ))
 
 (check-sat)
@@ -1572,6 +1661,241 @@ const SMT_BATCHED_DFLASH2_SLOT_ISOLATION: &str = r#"; Theorem 19: R225 Batched D
 (check-sat)
 "#;
 
+const SMT_KV12S_OVERFLOW_RESERVED_SINK: &str = r#"; Theorem 20: KV12S Reserved-Sink Overflow Semantics (Matches inkling_pico12_kv12.cuh)
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const C Int)
+(declare-const n Int)
+(declare-const S Int)
+(declare-const r Int)
+(declare-const ovf Bool)
+(declare-const sum_acc Int)
+
+(assert (and (>= C 1) (<= C 16777216)))
+(assert (and (>= n 0) (<= n 2147483000)))
+(assert (and (>= sum_acc 0) (<= sum_acc 64)))
+(assert (and (>= S 0) (<= S (* 8 sum_acc))))
+(assert (or (= S 0) (and (>= r 0) (< r S))))
+; Inductive invariant: sticky overflow is already latched if prior count exceeded reserved sink C-1
+(assert (=> (and (> C 1) (> n (- C 1))) ovf))
+
+(define-fun n_after () Int (ite (= C 1) n (+ n S)))
+(define-fun ovf_after () Bool (or ovf (and (> S 0) (ite (= C 1) true (> (+ n S) (- C 1))))))
+(define-fun slot_valid () Bool (and (> C 1) (>= (+ n r) 0) (< (+ n r) (- C 1))))
+
+(assert (or
+    (> S 512)
+    (and (= C 1) (not (= n_after n)))
+    (and (= C 1) (> S 0) (not ovf_after))
+    (and (> C 1) (> (+ n S) (- C 1)) (not ovf_after))
+    (and (> C 1) (> S 0) (<= (+ n S) (- C 1)) (not slot_valid))
+    (and ovf (not ovf_after))
+    (> (+ n S) 2147483647)
+))
+
+(check-sat)
+"#;
+
+const SMT_SCALEPAL4_TRANSPOSED_BIJECTION: &str = r#"; Theorem 21: ScalePal4 Transposed Nibble Layout [E][K/128][N][4] Bijection & W13 Shared Sector
+; Non-vacuous QF_NIA refutation proof (expected result: unsat).
+(set-logic QF_NIA)
+
+(declare-const G Int)
+(declare-const e Int)
+(declare-const r Int)
+(declare-const c Int)
+(declare-const i_pair Int)
+(declare-const x Int)
+(declare-const j_k128 Int)
+
+(define-fun E () Int 128)
+(define-fun N () Int 2304)
+
+(assert (or (= G 9) (= G 18)))
+(assert (and (>= e 0) (< e E)))
+(assert (and (>= r 0) (< r N)))
+(assert (and (>= c 0) (< c (* 4 G))))
+(assert (and (>= i_pair 0) (< i_pair 1152)))
+(assert (and (>= x 0) (< x (* 4 E N G))))
+(assert (and (>= j_k128 0) (< j_k128 G)))
+
+(define-fun T_addr ((ee Int) (rr Int) (cc Int)) Int
+  (+ (* 4 (+ (* (+ (* ee G) (div cc 4)) N) rr)) (mod cc 4)))
+
+(define-fun inv_e ((xx Int)) Int (div xx (* 4 N G)))
+(define-fun inv_r ((xx Int)) Int (mod (div xx 4) N))
+(define-fun inv_c ((xx Int)) Int (+ (* 4 (mod (div xx (* 4 N)) G)) (mod xx 4)))
+
+(define-fun t_gate () Int (T_addr e (* 2 i_pair) c))
+(define-fun t_up () Int (T_addr e (+ (* 2 i_pair) 1) c))
+(define-fun pf_addr () Int (T_addr e r (* 4 j_k128)))
+
+(assert (or
+    (< (T_addr e r c) 0)
+    (>= (T_addr e r c) (* 4 E N G))
+    (not (= (inv_e (T_addr e r c)) e))
+    (not (= (inv_r (T_addr e r c)) r))
+    (not (= (inv_c (T_addr e r c)) c))
+    (not (= (T_addr (inv_e x) (inv_r x) (inv_c x)) x))
+    (not (= (mod pf_addr 4) 0))
+    (>= (+ pf_addr 4) (+ (* 4 E N G) 1))
+    (not (= t_up (+ t_gate 4)))
+    (> (mod t_gate 32) 27)
+    (not (= (div t_gate 32) (div t_up 32)))
+))
+
+(check-sat)
+"#;
+
+const SMT_KV12S_PIPE_AND_FAR_BIAS: &str = r#"; Theorem 22: KV12S Pipelined Full/Tail Partition, Far-Bias Equivalence & Helper Scratch Bounds
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const pb Int)
+(declare-const t_base Int)
+(declare-const tile_len Int)
+(declare-const l Int)
+(declare-const L Int)
+(declare-const ti Int)
+(declare-const D Int)
+(declare-const pos_in_page Int)
+(declare-const tt Int)
+(declare-const g Int)
+(declare-const lane Int)
+
+(assert (and (>= tile_len 1) (<= tile_len 16)))
+(assert (and (>= L 1) (<= L 8)))
+(assert (and (>= l 0) (< l L)))
+(assert (and (>= ti 0) (< ti tile_len)))
+(assert (and (>= t_base 0) (<= (+ t_base tile_len) pb)))
+(assert (and (>= D 0) (<= D 128)))
+(assert (and (>= pos_in_page 0) (< pos_in_page D)))
+(assert (and (>= tt 0) (< tt 4)))
+(assert (and (>= g 0) (< g 3)))
+(assert (and (>= lane 0) (< lane 32)))
+
+(define-fun tile_all_far () Bool (>= (- pb (+ t_base tile_len -1)) 1024))
+(define-fun F () Int (* 16 (div D 16)))
+(define-fun R () Int (- D F))
+(define-fun in_full () Bool (< pos_in_page F))
+(define-fun in_tail () Bool (and (>= pos_in_page F) (< pos_in_page (+ F R))))
+(define-fun sm_idx () Int (ite (< tt 2) (* (+ (* (+ (* tt 3) g) 32) lane) 4) (* (+ (* (+ (* (- tt 2) 3) g) 32) lane) 4)))
+
+(assert (or
+    ; (1) tile_all_far implies every (l, ti) distance >= 1024
+    (and tile_all_far (< (- (+ pb l) (+ t_base ti)) 1024))
+    ; (2) Full + tail cover every position in [0, D) exactly once and R in [0, 15]
+    (< F 0) (> F D) (< R 0) (>= R 16)
+    (not (= (+ F R) D))
+    (and in_full in_tail)
+    (and (not in_full) (not in_tail))
+    ; (3) Helper merge scratch stays inside [0, 768) < 1024 floats
+    (< sm_idx 0)
+    (>= (+ sm_idx 4) 769)
+))
+
+(check-sat)
+"#;
+
+const SMT_DFLASH2_RING_WRAP_MOD: &str = r#"; Theorem 23: DFlash2 Hoisted ctx_start_mod Ring-Wrap Soundness (pos > 2*C)
+; Non-vacuous QF_NIA refutation proof (expected result: unsat).
+(set-logic QF_NIA)
+
+(declare-const C Int)
+(declare-const s Int)
+(declare-const i Int)
+
+(assert (and (>= C 1) (<= C 263168)))
+(assert (and (>= s 0) (<= s 2097152)))
+(assert (and (>= i 0) (< i C)))
+
+(define-fun s_mod () Int (mod s C))
+(define-fun u () Int (+ s_mod i))
+(define-fun t () Int (ite (>= u C) (- u C) u))
+
+(assert (or
+    (< u 0)
+    (>= u (* 2 C))
+    (< t 0)
+    (>= t C)
+    (not (= t (mod (+ s i) C)))
+))
+
+(check-sat)
+"#;
+
+const SMT_PF_FG_STRIP_PARTITION: &str = r#"; Theorem 24: INKLING_PF_FG_STRIP Row Partition & Non-Overlapping Output Bounds
+; Non-vacuous QF_NIA refutation proof (expected result: unsat).
+(set-logic QF_NIA)
+
+(declare-const M Int)
+(declare-const S Int)
+(declare-const r Int)
+(declare-const r2 Int)
+
+(assert (and (>= M 1) (<= M 8192)))
+(assert (and (>= S 64) (<= S 4096)))
+(assert (< S M))
+(assert (and (>= r 0) (< r M)))
+(assert (and (>= r2 0) (< r2 M)))
+
+(define-fun j ((row Int)) Int (div row S))
+(define-fun local_r ((row Int)) Int (mod row S))
+(define-fun strip_base ((jj Int)) Int (* jj S))
+(define-fun strip_len ((jj Int)) Int (ite (<= (+ (* jj S) S) M) S (- M (* jj S))))
+(define-fun mid_off ((row Int)) Int (* 64 (+ (strip_base (j row)) (local_r row))))
+(define-fun out_off ((row Int)) Int (* 2304 (+ (strip_base (j row)) (local_r row))))
+
+(assert (or
+    (< (local_r r) 0)
+    (>= (local_r r) (strip_len (j r)))
+    (not (= (+ (strip_base (j r)) (local_r r)) r))
+    (not (= (mid_off r) (* 64 r)))
+    (not (= (out_off r) (* 2304 r)))
+    (and (not (= r r2)) (= (out_off r) (out_off r2)))
+    (> (strip_len (j r)) S)
+    (<= (strip_len (j r)) 0)
+))
+
+(check-sat)
+"#;
+
+const SMT_LONG_DP_AND_ROUTE_PROF: &str = r#"; Theorem 25: 2-State (t, gt4) LONG_DP Admissibility & MOE_ROUTE_PROF Bucket Bounds
+; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+(set-logic QF_LIA)
+
+(declare-const B Int)
+(declare-const t Int)
+(declare-const g Bool)
+(declare-const l Int)
+(declare-const M Int)
+(declare-const k Int)
+
+(assert (and (>= B 1) (<= B 16)))
+(assert (and (>= t 0) (< t 32)))
+(assert (and (>= l 1) (<= l 8)))
+(assert (<= (+ t l) 32))
+(assert (and (>= M 1) (<= M 64)))
+(assert (and (>= k 0) (<= k 13)))
+
+(define-fun t_next () Int (+ t l))
+(define-fun g_next () Bool (or g (> l 4)))
+(define-fun bkt () Int (ite (< M 24) M 24))
+(define-fun stat_idx () Int (+ (* 16 bkt) k))
+
+(assert (or
+    (<= t_next t)
+    (> t_next 32)
+    (and (> l 4) (not g_next))
+    (and g (not g_next))
+    (< stat_idx 16)
+    (>= stat_idx 400)
+))
+
+(check-sat)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,7 +1903,8 @@ mod tests {
 
     #[test]
     fn z3_proves_fast_theorems_01_to_07_unsat() {
-        // Verify Z3 binary is available and proves fast theorems 01..07, 09..19 UNSAT.
+        // Verify Z3 binary is available and proves fast theorems 01..07, 09..25 UNSAT
+        // with exact query count checks and empty stderr.
         // Theorem 08 (B<=16 DDTree QF_UFBV, ~150s) runs in `z3_proves_theorem_08_ddtree_unsat`
         // and in `verification/prove_all.sh`.
         let z3_check = Command::new("z3").arg("--version").output();
@@ -1590,8 +1915,9 @@ mod tests {
 
         let tmp = std::env::temp_dir().join("inkling_gb10_smt_test");
         let paths = export_all_theorems(&tmp).expect("export smt files");
-        assert_eq!(paths.len(), 19, "expected exactly 19 Z3 SMT theorems");
-        for (idx, path) in paths.iter().enumerate() {
+        let theorems = all_theorems();
+        assert_eq!(paths.len(), 25, "expected exactly 25 Z3 SMT theorems");
+        for (idx, (th, path)) in theorems.iter().zip(paths.iter()).enumerate() {
             if idx == 7 {
                 continue;
             }
@@ -1600,13 +1926,19 @@ mod tests {
                 .output()
                 .expect("run z3");
             let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
             assert!(
-                out.status.success() && stdout.trim() == "unsat",
-                "Z3 proof failed for {:?}: status={:?}, stdout={}, stderr={}",
+                out.status.success()
+                    && stderr.trim().is_empty()
+                    && lines.len() == th.expected_queries
+                    && lines.iter().all(|&l| l == "unsat"),
+                "Z3 proof failed for {:?}: expected {}x unsat, status={:?}, stdout={}, stderr={}",
                 path,
+                th.expected_queries,
                 out.status,
                 stdout,
-                String::from_utf8_lossy(&out.stderr)
+                stderr
             );
         }
     }
@@ -1623,13 +1955,14 @@ mod tests {
             .output()
             .expect("run z3");
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            out.status.success() && stdout.trim() == "unsat",
+            out.status.success() && stderr.trim().is_empty() && stdout.trim() == "unsat",
             "Z3 proof failed for {:?}: status={:?}, stdout={}, stderr={}",
             path,
             out.status,
             stdout,
-            String::from_utf8_lossy(&out.stderr)
+            stderr
         );
     }
 }

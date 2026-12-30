@@ -33,6 +33,37 @@ constexpr float PF_ROUTE_SCALE = 8.0f;
 constexpr float PF_GATE_CAP = 4.0f;
 constexpr float PF_UP_CAP = 25.0f;
 
+// R227: Zero-overhead opt-in CUDA-event profiler (INKLING_PROFILE=1).
+bool pf_prof_enabled();
+void pf_prof_reset();
+void pf_prof_add_ms(int bucket, float ms);
+void pf_prof_dump(const char* tag, int M, int pos_base);
+enum PfProfBucket : int {
+    PFP_EMBED = 0,
+    PFP_TAP_COPY,
+    PFP_BANK_MEMCPY,
+    PFP_DM_CTRL_NORM_ATTN,
+    PFP_DENSE_QKV_RGS,
+    PFP_SCONV_KV,
+    PFP_ATTN_SWA,
+    PFP_ATTN_GLOBAL,
+    PFP_DENSE_WO,
+    PFP_POST_ATTN_SCONV,
+    PFP_DM_CTRL_NORM_MLP,
+    PFP_MOE_ROUTER_GEMM,
+    PFP_MOE_ROUTER_GROUP,
+    PFP_MOE_FP4_QUANT_X,
+    PFP_MOE_FP4_W13,
+    PFP_MOE_FP4_QUANT_H,
+    PFP_MOE_FP4_W2,
+    PFP_MOE_MXFP8_W13,
+    PFP_MOE_MXFP8_W2,
+    PFP_MOE_REDUCE,
+    PFP_POST_MLP_SCONV,
+    PFP_DFLASH_INJECT,
+    PFP_COUNT
+};
+
 struct PrefillScratch {
     int32_t* d_toks;          // [PF_MAX]
     float* d_cur;             // [PF_MAX, 2304]
@@ -88,6 +119,10 @@ struct PrefillScratch {
     __nv_bfloat16* d_g_kv_k;       // [g_kv_cap, PF_KV_DIM]
     __nv_bfloat16* d_g_kv_v;       // [g_kv_cap, PF_KV_DIM]
     int g_kv_cap;
+    // R227: Lazily allocated FP32 online-softmax accumulators for >PF_GLOBAL_GATHER_CAP (1M!) tiled global attn
+    float* d_g_fa_o;               // [PF_MAX, PF_Q_HEADS, PF_HEAD_DIM] (96 MiB)
+    float* d_g_fa_m;               // [PF_MAX, PF_Q_HEADS] (768 KiB)
+    float* d_g_fa_l;               // [PF_MAX, PF_Q_HEADS] (768 KiB)
     // R226g: Native sm_121a m16n8k64 NVFP4 block-scaled Tensor-Core prefill scratch (51 MiB total)
     uint8_t* d_x_fp4;              // [PF_MAX, PF_HIDDEN / 2]
     uint8_t* d_x_sc;               // [PF_MAX, PF_HIDDEN / 16]
@@ -95,7 +130,14 @@ struct PrefillScratch {
     uint8_t* d_inter_fp4;          // [PF_MAX * PF_TOP_K, PF_INTER / 2]
     uint8_t* d_inter_sc;           // [PF_MAX * PF_TOP_K, PF_INTER / 16]
     float* d_inter_rscale;         // [PF_MAX * PF_TOP_K]
+    // R228: Native sm_121a mxf8f6f4 m16n8k32 MXFP8 block-scaled Tensor-Core prefill scratch (~93 MiB total)
+    uint8_t* d_x_fp8;              // [PF_MAX, PF_HIDDEN]
+    uint8_t* d_x_ue8m0;            // [PF_MAX, PF_HIDDEN / 32]
+    uint8_t* d_inter_fp8;          // [PF_MAX * PF_TOP_K, PF_INTER]
+    uint8_t* d_inter_ue8m0;        // [PF_MAX * PF_TOP_K, PF_INTER / 32]
 };
+
+void pf_prewarm_cublas(cublasHandle_t cublas, PrefillScratch* pf, cudaStream_t stream);
 
 int pf_run_moe_layer_pal4(
     cublasHandle_t cublas,
@@ -201,5 +243,30 @@ void launch_pf_sconv4_residual_add_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, float* res_cur_f32, int add_a,
     int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream);
+
+// R227 Milestone C: Single-pass register-cached multi-Q DepthMix + fused Loop-Control RMSNorm
+bool pf_legacy_dm_ctrl_enabled();
+
+void launch_pf_depth_mix_multi_q(
+    const float* block_stack, const float* cur, const float* queries,
+    float* dst_f32, int B, int Q, int M, cudaStream_t stream);
+
+void launch_pf_depth_mix_multi_q_rmsnorm_bf16(
+    const float* block_stack, const float* cur, const float* queries,
+    const __nv_bfloat16* gamma0, const __nv_bfloat16* gamma1, const __nv_bfloat16* gamma2,
+    __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2,
+    int B, int Q, int M, cudaStream_t stream);
+
+void launch_pf_depth_mix_multi_q_window(
+    const float* block_stack, const float* cur, const float* queries,
+    float* dst_f32, int B, int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows,
+    cudaStream_t stream);
+
+void launch_pf_fused_ctrl_full_rmsnorm_bf16(
+    const float* cur_f32, const float* msg_f32,
+    const __nv_bfloat16* w_down, const __nv_bfloat16* w_fg,
+    const __nv_bfloat16* gamma, __nv_bfloat16* out_bf16,
+    int M, cudaStream_t stream);
 
 } // namespace inkling
