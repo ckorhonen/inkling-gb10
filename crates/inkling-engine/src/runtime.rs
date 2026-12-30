@@ -3296,6 +3296,15 @@ impl InklingEngineRuntime {
             let drafter_oob = self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap;
             if !used_sam && !drafter_oob {
                 used_draft = true;
+                {
+                    static RECENT_VOCAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *RECENT_VOCAB.get_or_init(|| {
+                        std::env::var("INKLING_DFLASH2_RECENT_VOCAB").ok().as_deref() != Some("0")
+                    }) {
+                        let tail_start = history.len().saturating_sub(2048);
+                        self.gpu.dflash_set_recent_vocab(&history[tail_start..]);
+                    }
+                }
                 if ddtree_active {
                     match self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes()) {
                         Ok(tree) => {

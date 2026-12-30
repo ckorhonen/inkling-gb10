@@ -120,6 +120,7 @@ int dflash_draft_block8_conf_seq(DFlashDrafterGpu* df, const __nv_bfloat16* targ
 int dflash_draft_block8_batch_seq(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int B, const int32_t* seq_slots_host, const int32_t* anchor_toks_host, const int32_t* anchor_pos_host, int32_t* out_drafts8_host, float* out_pos_probs_host, float* out_pos_margins_host, float* out_mean_margins_host, cudaStream_t stream);
 int dflash_last_draft_confidences(const DFlashDrafterGpu* df, float* out_probs, int max_n);
 int dflash_last_draft_margins(const DFlashDrafterGpu* df, float* out_margins, int max_n);
+int dflash_set_recent_vocab(DFlashDrafterGpu* df, const int32_t* tokens_host, int count, cudaStream_t stream);
 
 // R16: DDTree structs & forward declarations matching dflash2_drafter.cu & inkling_batch_verify.cu verbatim
 constexpr int D5_TREE_MAX_NODES = 16;
@@ -3752,6 +3753,17 @@ extern "C" int inkling_runtime_dflash_last_draft_margins(
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (!rt->dflash) return 0;
     return dflash_last_draft_margins(rt->dflash, out_margins, max_n);
+}
+
+extern "C" int inkling_runtime_dflash_set_recent_vocab(
+    void* handle,
+    const int32_t* tokens_host,
+    int count
+) {
+    if (!handle) return 0;
+    auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (!rt->dflash) return 0;
+    return dflash_set_recent_vocab(rt->dflash, tokens_host, count, rt->stream);
 }
 
 // ===========================================================================

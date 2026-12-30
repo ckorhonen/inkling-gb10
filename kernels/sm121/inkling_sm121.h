@@ -526,6 +526,11 @@ int inkling_runtime_dflash_last_draft_margins(
     float* out_margins,         // [max_n], 7 for v5
     int max_n
 );
+int inkling_runtime_dflash_set_recent_vocab(
+    void* handle,
+    const int32_t* tokens_host,
+    int count
+);
 int inkling_runtime_dflash_draft_tree(
     void* handle,
     int32_t anchor_tok,

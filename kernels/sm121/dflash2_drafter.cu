@@ -556,6 +556,7 @@ constexpr int D5_TOPK_CHUNKS = 96;  // R211: exact 2 waves across 48 GB10 SMs (e
 constexpr int D5_DRAFT_POS = 7;      // block positions 1..7
 constexpr int D5_PREFILL_CHUNK = 1024; // R15A batched cublasGemmEx chunk for dflash_inject_context
 constexpr int D5_GRAPH_BUCKETS = 4;    // (g_splits, s_splits): (4,2), (4,4), (8,4), (16,4)
+constexpr int D5_RECENT_CAP = 256;     // R246b: opt-in request-local cold vocab (1536 + 256 = 1792 <= 2048!)
 
 // Dynamic per-step parameters read from device memory inside captured draft CUDA Graphs.
 struct D5DraftDynState {
@@ -739,6 +740,17 @@ struct DFlashDrafterGpu {
     float last_pos_probs[D5_DRAFT_POS];
     float last_pos_margins[D5_DRAFT_POS];
     bool last_conf_valid;
+    // R246b: opt-in request-local 256-token cold vocab (INKLING_DFLASH2_RECENT_VOCAB=1)
+    bool recent_vocab_enabled;
+    const __nv_bfloat16* target_unembed_bf16;
+    uint8_t* hot_vocab_mask;         // host [D_FULL_VOCAB]
+    int32_t* h_recent_ids;           // pinned host [D5_RECENT_CAP]
+    int32_t* d_recent_ids;           // device [D5_RECENT_CAP]
+    int32_t* h_recent_n;             // pinned host [1]
+    int32_t* d_recent_n;             // device [1]
+    float* d_recent_vals;            // device [D5_DRAFT_POS, D5_RECENT_CAP]
+    int last_recent_n;
+    int32_t last_recent_ids[D5_RECENT_CAP];
 
     // R225: Batched multi-sequence DFlash2 proposal & context-append scratch (max_seqs <= 8)
     static constexpr int MAX_BATCH_SEQS = 8;
@@ -2306,18 +2318,80 @@ __global__ void d5_topk16_stage1_kernel(
     }
 }
 
+static bool d5_recent_vocab_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_DFLASH2_RECENT_VOCAB");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return en;
+}
+
+// R246b: 1 warp per cold row (32 CTAs x 8 warps = 256 rows), reads each BF16 unembed row ONCE across all 7 draft positions.
+__global__ void d5_recent_vocab_bf16_score_kernel(
+    const __nv_bfloat16* __restrict__ h_draft,        // [D5_DRAFT_POS, D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ target_unembed, // [D_FULL_VOCAB, D5_HIDDEN]
+    const int32_t* __restrict__ recent_ids,           // [D5_RECENT_CAP]
+    const int32_t* __restrict__ recent_n,             // [1]
+    float* __restrict__ out_vals                      // [D5_DRAFT_POS, D5_RECENT_CAP]
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row_idx = blockIdx.x * 8 + warp;
+    if (row_idx >= D5_RECENT_CAP) return;
+    int n = __ldg(recent_n);
+    int32_t tok = (row_idx < n) ? __ldg(recent_ids + row_idx) : -1;
+    if (tok < 0 || tok >= D_FULL_VOCAB) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int p = 0; p < D5_DRAFT_POS; ++p) {
+                out_vals[(size_t)p * D5_RECENT_CAP + row_idx] = -INFINITY;
+            }
+        }
+        return;
+    }
+    float acc[D5_DRAFT_POS];
+    #pragma unroll
+    for (int p = 0; p < D5_DRAFT_POS; ++p) acc[p] = 0.0f;
+    const uint4* wv = reinterpret_cast<const uint4*>(target_unembed + (size_t)tok * D5_HIDDEN);
+    for (int kv = lane; kv < D5_HIDDEN / 8; kv += 32) {
+        uint4 wp = __ldg(wv + kv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wp);
+        #pragma unroll
+        for (int p = 0; p < D5_DRAFT_POS; ++p) {
+            uint4 hp = __ldg(reinterpret_cast<const uint4*>(h_draft + (size_t)p * D5_HIDDEN) + kv);
+            const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hp);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 wf = __bfloat1622float2(w2[j]);
+                float2 hf = __bfloat1622float2(h2[j]);
+                acc[p] = fmaf(wf.x, hf.x, fmaf(wf.y, hf.y, acc[p]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int p = 0; p < D5_DRAFT_POS; ++p) {
+        float s = d_warp_sum(acc[p]);
+        if (lane == 0) {
+            out_vals[(size_t)p * D5_RECENT_CAP + row_idx] = s;
+        }
+    }
+}
+
 __global__ void d5_topk16_stage2_kernel(
     float* __restrict__ top_vals,
     int32_t* __restrict__ top_ids,
     const float* __restrict__ s1_vals,
     const int32_t* __restrict__ s1_ids,
-    int num_cands
+    int num_cands,
+    const float* __restrict__ cold_vals = nullptr,
+    const int32_t* __restrict__ cold_ids = nullptr,
+    int cold_n = 0
 ) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    constexpr int MAX_LOCAL = 8; // 256 * 8 = 2048 == 128 * 16
+    constexpr int MAX_LOCAL = 8; // 256 * 8 = 2048 == 128 * 16; 96*16 + 256 = 1792 <= 2048!
     float lv[MAX_LOCAL];
     int32_t li[MAX_LOCAL];
     const float* iv = s1_vals + (size_t)row * num_cands;
@@ -2325,6 +2399,15 @@ __global__ void d5_topk16_stage2_kernel(
     int count = 0;
     for (int idx = tid; idx < num_cands && count < MAX_LOCAL; idx += blockDim.x) {
         lv[count] = iv[idx]; li[count] = ii[idx]; count++;
+    }
+    if (cold_vals && cold_ids && tid < cold_n && count < MAX_LOCAL) {
+        int32_t cid = cold_ids[tid];
+        float cv = cold_vals[(size_t)row * cold_n + tid];
+        if (cid >= 0 && cid < D_FULL_VOCAB && isfinite(cv)) {
+            lv[count] = cv;
+            li[count] = cid;
+            count++;
+        }
     }
     for (int c = count; c < MAX_LOCAL; ++c) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
 
@@ -2534,7 +2617,8 @@ __global__ void d5_build_ddtree_dyn_kernel(
     const D5DraftDynState* __restrict__ d_state,
     int max_nodes,
     int vocab_valid,
-    float dd_temp = 1.0f
+    float dd_temp = 1.0f,
+    float sel_scale = 1.0f
 ) {
     int tid = threadIdx.x; // 256
     int warp = tid >> 5;
@@ -2624,13 +2708,15 @@ __global__ void d5_build_ddtree_dyn_kernel(
                 continue;
             }
             float dot = 0.0f;
-            const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int r = lane + k * 32;
-                dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+            if (sel_scale != 0.0f) {
+                const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int r = lane + k * 32;
+                    dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+                }
+                dot = d_warp_sum(dot) * sel_scale;
             }
-            dot = d_warp_sum(dot);
             if (lane == 0) {
                 float score = top_vals[p * D5_SEL_TOPK + j] + dot;
                 if (softcap > 0.0f && isfinite(score)) {
@@ -3127,6 +3213,39 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     memset(df->h_v5_out, 0, sizeof(D5DraftOutput));
     memset(df->h_v5_tree_out, 0, sizeof(D5TreeDraftOutput));
 
+    df->recent_vocab_enabled = d5_recent_vocab_enabled() && (target_unembed != nullptr) && (df->hot_vocab_n < D_FULL_VOCAB);
+    df->target_unembed_bf16 = target_unembed;
+    df->last_recent_n = -1;
+    if (df->recent_vocab_enabled) {
+        df->hot_vocab_mask = static_cast<uint8_t*>(calloc(D_FULL_VOCAB, 1));
+        if (df->hot_vocab_mask) {
+            for (int32_t tid : h_hot) {
+                if (tid >= 0 && tid < D_FULL_VOCAB) df->hot_vocab_mask[tid] = 1u;
+            }
+        }
+        if (!df->hot_vocab_mask ||
+            cudaMallocHost(&df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&df->d_recent_ids, D5_RECENT_CAP * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost(&df->h_recent_n, sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&df->d_recent_n, sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&df->d_recent_vals, (size_t)D5_DRAFT_POS * D5_RECENT_CAP * sizeof(float)) != cudaSuccess) {
+            fprintf(stderr, "[WARN] recent-256 cold vocab alloc failed; disabling\n");
+            df->recent_vocab_enabled = false;
+            if (df->hot_vocab_mask) { free(df->hot_vocab_mask); df->hot_vocab_mask = nullptr; }
+            cudaGetLastError();
+        } else {
+            for (int i = 0; i < D5_RECENT_CAP; ++i) {
+                df->h_recent_ids[i] = INT32_MAX;
+                df->last_recent_ids[i] = INT32_MAX;
+            }
+            *df->h_recent_n = 0;
+            df->last_recent_n = 0;
+            cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
+            fprintf(stderr, "[DFLASH2-V5] Enabled request-local recent-%d cold vocab (hot=%d, full=%d)\n",
+                    D5_RECENT_CAP, df->hot_vocab_n, D_FULL_VOCAB);
+        }
+    }
+
     df->loaded = true;
     cudaError_t sync_err = cudaStreamSynchronize(stream);
     if (sync_err != cudaSuccess) {
@@ -3437,10 +3556,19 @@ static void d5_emit_draft_graph_body(
             df->hot_vocab_n, D5_HIDDEN, df->v5_topk_s1_vals, df->v5_topk_s1_ids);
     }
 
-    // 5. Stage-2 Top-16 merge -> [7, 16]
-    d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
-        df->v5_topk_vals, df->v5_topk_ids,
-        df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+    // 5. Stage-2 Top-16 merge -> [7, 16] (optionally merging request-local recent-256 cold vocab!)
+    if (df->recent_vocab_enabled && df->d_recent_vals && df->d_recent_ids && df->d_recent_n && df->target_unembed_bf16) {
+        d5_recent_vocab_bf16_score_kernel<<<(D5_RECENT_CAP + 7) / 8, 256, 0, stream>>>(
+            h_draft, df->target_unembed_bf16, df->d_recent_ids, df->d_recent_n, df->d_recent_vals);
+        d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
+            df->v5_topk_vals, df->v5_topk_ids,
+            df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK,
+            df->d_recent_vals, df->d_recent_ids, D5_RECENT_CAP);
+    } else {
+        d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
+            df->v5_topk_vals, df->v5_topk_ids,
+            df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+    }
 
     // 6. candidate_selector.hidden_projection [7, 256] + sequential Rank-256 Markov selector
     //    Writes tokens[8], mean_margin, pos_probs[7], pos_margins[7] to contiguous df->d_v5_out!
@@ -4505,7 +4633,7 @@ static void d5_emit_draft_batch_graph_body(
         int btile = btile_a.load(std::memory_order_relaxed);
         if (btile < 0) {
             const char* ev = getenv("INKLING_D5_HEAD_BTILE");
-            btile = (ev && ev[0] == '4' && ev[1] == '\0') ? 4 : 2;
+            btile = (ev && ev[0] == '2' && ev[1] == '\0') ? 2 : 4;
             btile_a.store(btile, std::memory_order_relaxed);
         }
         if (btile == 4 && B >= 3) {
@@ -4810,7 +4938,7 @@ int dflash_draft_tree_v5(
         df->d_v5_tree_out,
         df->v5_topk_ids, df->v5_topk_vals,
         df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
-        df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp());
+        df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp(), d5_sel_scale());
     cudaError_t build_err = cudaGetLastError();
     if (build_err != cudaSuccess) {
         df->last_conf_valid = false;
@@ -4848,6 +4976,43 @@ int dflash_draft_tree_v5_ex(
     df->last_target_embed = target_embed;
     df->last_target_embed_norm = target_embed_norm;
     return dflash_draft_tree_v5(df, anchor_tok, anchor_pos, max_nodes, out_host, stream);
+}
+
+// R246b: Update request-local recent-256 cold vocab from accepted/prompt history tail.
+// Walks backwards so the most recent distinct tokens outside hot_to_vocab fill [0..n).
+int dflash_set_recent_vocab(DFlashDrafterGpu* df, const int32_t* tokens_host, int count, cudaStream_t stream) {
+    if (!df || !df->loaded || !df->recent_vocab_enabled) return 0;
+    if (!df->hot_vocab_mask || !df->h_recent_ids || !df->d_recent_ids || !df->h_recent_n || !df->d_recent_n) return 0;
+    int out_n = 0;
+    int32_t buf[D5_RECENT_CAP];
+    for (int i = 0; i < D5_RECENT_CAP; ++i) buf[i] = INT32_MAX;
+    if (tokens_host && count > 0) {
+        int lim = (count > 2048) ? (count - 2048) : 0;
+        for (int idx = count - 1; idx >= lim && out_n < D5_RECENT_CAP; --idx) {
+            int32_t t = tokens_host[idx];
+            if (t < 0 || t >= D_FULL_VOCAB) continue;
+            if (df->hot_vocab_mask[t]) continue;
+            bool dup = false;
+            for (int j = 0; j < out_n; ++j) {
+                if (buf[j] == t) { dup = true; break; }
+            }
+            if (!dup) buf[out_n++] = t;
+        }
+    }
+    bool changed = (out_n != df->last_recent_n);
+    if (!changed) {
+        for (int i = 0; i < out_n; ++i) {
+            if (buf[i] != df->last_recent_ids[i]) { changed = true; break; }
+        }
+    }
+    if (!changed) return out_n;
+    memcpy(df->h_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
+    memcpy(df->last_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
+    *df->h_recent_n = out_n;
+    df->last_recent_n = out_n;
+    cudaMemcpyAsync(df->d_recent_ids, df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(df->d_recent_n, df->h_recent_n, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    return out_n;
 }
 
 // R15A: Copy cached per-position Top-16 softmax probabilities from the last v5 draft step (zero sync!).

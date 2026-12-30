@@ -1544,6 +1544,7 @@ fn engine_worker(
     let mut prefilling: VecDeque<PrefillingSeq> = VecDeque::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut ran_multiseq = false;
+    let mut clean_after_reset = [false; 16];
     let mut short_pf_streak: usize = 0;
     let mut coalesce_deadline: Option<Instant> = None;
     let first_arrival_probe_us: u64 = std::env::var("INKLING_FIRST_ARRIVAL_PROBE_US")
@@ -1891,6 +1892,7 @@ fn engine_worker(
                 eprintln!("[WORKER] FATAL: reset_kv failed: {}", e);
                 return;
             }
+            clean_after_reset = [true; 16];
             sched.reset_if_empty();
             rt.prefix_cache.invalidate_all();
             ran_multiseq = true;
@@ -1946,11 +1948,20 @@ fn engine_worker(
                 let st = sched.kv.get_sequence(seq_id).unwrap();
                 (st.swa_slot as i32, st.global_blocks.clone())
             };
-            if let Err(e) = rt
-                .gpu
-                .reset_seq_state(seq_slot)
-                .and_then(|_| rt.gpu.set_seq_block_table(seq_slot, &pages))
-            {
+            let need_reset_seq = seq_slot < 0
+                || (seq_slot as usize) >= clean_after_reset.len()
+                || !clean_after_reset[seq_slot as usize];
+            if seq_slot >= 0 && (seq_slot as usize) < clean_after_reset.len() {
+                clean_after_reset[seq_slot as usize] = false;
+            }
+            let prep_res = if need_reset_seq {
+                rt.gpu
+                    .reset_seq_state(seq_slot)
+                    .and_then(|_| rt.gpu.set_seq_block_table(seq_slot, &pages))
+            } else {
+                rt.gpu.set_seq_block_table(seq_slot, &pages)
+            };
+            if let Err(e) = prep_res {
                 let _ = sched.finish_sequence(seq_id);
                 let _ = job.event_tx.send(GenEvent::Error(e.to_string()));
                 continue;
@@ -2298,10 +2309,6 @@ fn engine_worker(
                     continue;
                 }
                 let ms_prof_verify_ms = t_ms_verify.elapsed().as_secs_f64() * 1000.0;
-                if let Some(lt) = ms_lat_tracker.as_mut() {
-                    let prior_ms = ms_spec_est_verify_ms(t_total, max_l_gt4);
-                    lt.observe(t_total, max_l_gt4, ms_prof_verify_ms, prior_ms);
-                }
 
                 let mut commit_lens = vec![0usize; b];
                 let mut post_items: Vec<(ActiveSeq, Vec<u32>, usize, u32, bool)> = Vec::with_capacity(b);
@@ -2395,6 +2402,10 @@ fn engine_worker(
                 }
 
                 let ms_prof_commit_ms = t_ms_commit.elapsed().as_secs_f64() * 1000.0;
+                if let Some(lt) = ms_lat_tracker.as_mut() {
+                    let prior_ms = ms_spec_est_verify_ms(t_total, max_l_gt4);
+                    lt.observe(t_total, max_l_gt4, ms_prof_verify_ms + ms_prof_commit_ms, prior_ms);
+                }
                 {
                     static MS_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     if *MS_PROF.get_or_init(|| std::env::var("INKLING_MS_PROF").ok().as_deref() == Some("1")) {
@@ -2593,12 +2604,14 @@ fn engine_worker(
                     toks.extend_from_slice(&pf.prompt_ids[..sl]);
                     batch_pfs.push(pf);
                 }
+                let want_short_dflash = use_ms_spec
+                    && (batch_cnt <= 4 || ms_spec_draft_k_info(batch_cnt).0 > 0);
                 let pf_res = rt.gpu.prefill_short_batch_ex(
                     &toks,
                     &sslots,
                     &seg_starts,
                     &seg_lens,
-                    use_ms_spec,
+                    want_short_dflash,
                 );
                 if let Err(e) = pf_res {
                     let msg = e.to_string();
@@ -2619,7 +2632,7 @@ fn engine_worker(
                 let last_pos: Vec<usize> = batch_pfs.iter().map(|pf| pf.prompt_ids.len() - 1).collect();
                 let last_aslots: Vec<i32> = vec![-1; batch_cnt];
                 let mut first_argmax = vec![0u32; batch_cnt];
-                let final_res = if use_ms_spec {
+                let final_res = if want_short_dflash {
                     let s0: Vec<usize> = (0..batch_cnt).collect();
                     let l1: Vec<usize> = vec![1; batch_cnt];
                     rt.gpu
@@ -2694,7 +2707,7 @@ fn engine_worker(
                             t_dec: Instant::now(),
                             first_emitted: 1,
                             cached_prompt_tokens: 0,
-                            dflash_valid: use_ms_spec && n <= ms_global_cap,
+                            dflash_valid: want_short_dflash && n <= ms_global_cap,
                             spec_ema_accept: 2.5,
                             dflash_cooldown: 0,
                             dflash_zero_alloc_streak: 0,
@@ -3116,46 +3129,98 @@ where
     let mut rc_acc = String::new();
     let mut vis_acc = String::new();
     let mut lp_entries: Vec<Value> = Vec::with_capacity(traces.len());
+    let mut pending_vis: VecDeque<&crate::runtime::TokenLogprobTrace> = VecDeque::new();
     let last_idx = traces.len().saturating_sub(1);
     for (idx, tr) in traces.iter().enumerate() {
         let td = decode_step(Some(tr.token_id));
         let mut cs_step = String::new();
+        let mut saw_reasoning = false;
         if !td.is_empty() {
             let out = parser.push(&td);
-            if let Some(rs) = out.reasoning { rc_acc.push_str(&rs); }
+            if let Some(rs) = out.reasoning {
+                if !rs.is_empty() { saw_reasoning = true; }
+                rc_acc.push_str(&rs);
+            }
             if let Some(cs) = out.content { cs_step.push_str(&cs); }
         }
         if idx == last_idx {
             let tail = decode_step(None);
             if !tail.is_empty() {
                 let out = parser.push(&tail);
-                if let Some(rs) = out.reasoning { rc_acc.push_str(&rs); }
+                if let Some(rs) = out.reasoning {
+                    if !rs.is_empty() { saw_reasoning = true; }
+                    rc_acc.push_str(&rs);
+                }
                 if let Some(cs) = out.content { cs_step.push_str(&cs); }
             }
             let fout = parser.finish();
-            if let Some(rs) = fout.reasoning { rc_acc.push_str(&rs); }
+            if let Some(rs) = fout.reasoning {
+                if !rs.is_empty() { saw_reasoning = true; }
+                rc_acc.push_str(&rs);
+            }
             if let Some(cs) = fout.content { cs_step.push_str(&cs); }
         }
         if !cs_step.is_empty() {
             vis_acc.push_str(&cs_step);
-            let top_arr: Vec<Value> = tr
-                .top_logprobs
-                .iter()
-                .map(|&(tid, lp)| {
-                    let (ts, tb) = top_tok_bytes(tid);
-                    json!({
-                        "token": ts,
-                        "logprob": lp,
-                        "bytes": tb
+            if pending_vis.is_empty() {
+                let top_arr: Vec<Value> = tr
+                    .top_logprobs
+                    .iter()
+                    .map(|&(tid, lp)| {
+                        let (ts, tb) = top_tok_bytes(tid);
+                        json!({
+                            "token": ts,
+                            "logprob": lp,
+                            "bytes": tb
+                        })
                     })
-                })
-                .collect();
-            lp_entries.push(json!({
-                "token": cs_step,
-                "logprob": tr.logprob,
-                "bytes": cs_step.as_bytes(),
-                "top_logprobs": top_arr
-            }));
+                    .collect();
+                lp_entries.push(json!({
+                    "token": cs_step,
+                    "logprob": tr.logprob,
+                    "bytes": cs_step.as_bytes(),
+                    "top_logprobs": top_arr
+                }));
+            } else {
+                pending_vis.push_back(tr);
+                let all_bytes = cs_step.as_bytes();
+                let mut cursor = 0usize;
+                let n_pend = pending_vis.len();
+                for (pi, ctr) in pending_vis.drain(..).enumerate() {
+                    let slice = if pi + 1 == n_pend {
+                        &all_bytes[cursor..]
+                    } else {
+                        let want_len = top_tok_bytes(ctr.token_id).1.len();
+                        let end = cursor.saturating_add(want_len).min(all_bytes.len());
+                        let s = &all_bytes[cursor..end];
+                        cursor = end;
+                        s
+                    };
+                    let tok_disp = String::from_utf8_lossy(slice).into_owned();
+                    let top_arr: Vec<Value> = ctr
+                        .top_logprobs
+                        .iter()
+                        .map(|&(tid, lp)| {
+                            let (ts, tb) = top_tok_bytes(tid);
+                            json!({
+                                "token": ts,
+                                "logprob": lp,
+                                "bytes": tb
+                            })
+                        })
+                        .collect();
+                    lp_entries.push(json!({
+                        "token": tok_disp,
+                        "logprob": ctr.logprob,
+                        "bytes": slice,
+                        "top_logprobs": top_arr
+                    }));
+                }
+            }
+        } else if saw_reasoning {
+            pending_vis.clear();
+        } else {
+            pending_vis.push_back(tr);
         }
     }
     let stopped_marker = parser.hit_stop_marker();
@@ -4534,6 +4599,51 @@ mod tests {
         assert_eq!(super::byte_level_token_raw_bytes("Ã"), vec![0xC3u8]);
         assert_eq!(super::byte_level_token_raw_bytes("©"), vec![0xA9u8]);
         assert_eq!(super::byte_level_token_raw_bytes("Ġhi"), b" hi".to_vec());
+
+        // Case 4: split 2-byte UTF-8 across two tokens preserves both per-token logprobs & exact bytes
+        let traces4 = vec![mk_tr(10, -0.15), mk_tr(11, -0.25)];
+        let (rc4, vis4, lp4, _s4) = super::assemble_chat_logprobs_with(
+            &traces4,
+            |opt_tid| match opt_tid {
+                Some(10) => String::new(),
+                Some(11) => "é".to_string(),
+                _ => String::new(),
+            },
+            super::InklingStreamParser::new_in_text(false),
+            |tid| match tid {
+                10 => ("\u{FFFD}".to_string(), vec![0xC3u8]),
+                11 => ("\u{FFFD}".to_string(), vec![0xA9u8]),
+                _ => (String::new(), Vec::new()),
+            },
+        );
+        assert!(rc4.is_empty());
+        assert_eq!(vis4, "é");
+        assert_eq!(lp4.len(), 2);
+        assert_eq!(bytes_from_entries(&lp4), vis4.as_bytes());
+        assert!((lp4[0]["logprob"].as_f64().unwrap() - (-0.15)).abs() < 1e-12);
+        assert!((lp4[1]["logprob"].as_f64().unwrap() - (-0.25)).abs() < 1e-12);
+
+        // Case 5: literal "<" marker prefix flushed by next "x" preserves both entries & exact bytes
+        let traces5 = vec![mk_tr(20, -0.35), mk_tr(21, -0.45)];
+        let (_rc5, vis5, lp5, _s5) = super::assemble_chat_logprobs_with(
+            &traces5,
+            |opt_tid| match opt_tid {
+                Some(20) => "<".to_string(),
+                Some(21) => "x".to_string(),
+                _ => String::new(),
+            },
+            super::InklingStreamParser::new_in_text(false),
+            |tid| match tid {
+                20 => ("<".to_string(), b"<".to_vec()),
+                21 => ("x".to_string(), b"x".to_vec()),
+                _ => (String::new(), Vec::new()),
+            },
+        );
+        assert_eq!(vis5, "<x");
+        assert_eq!(lp5.len(), 2);
+        assert_eq!(bytes_from_entries(&lp5), vis5.as_bytes());
+        assert!((lp5[0]["logprob"].as_f64().unwrap() - (-0.35)).abs() < 1e-12);
+        assert!((lp5[1]["logprob"].as_f64().unwrap() - (-0.45)).abs() < 1e-12);
     }
 
     #[test]

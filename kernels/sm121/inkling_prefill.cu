@@ -2379,18 +2379,32 @@ __global__ __launch_bounds__(256, 3) void pf_mxfp8_tc_w2_wl_kernel(
 // Per-row activation quantizer: BF16 or FP16 -> NVFP4 (E2M1 + UE4M3 block-16 + FP32 row scale)
 // When USE_46_MAE=true, implements Four-Over-Six (hf_quant_config.json: "fouroversix_mae"):
 // evaluates block scale candidates for max=6.0 and max=4.0 and picks lower dequantized MAE.
-template <typename SrcT, int K_DIM, bool USE_46_MAE = true, bool USE_46_AMAX256 = true>
+template <typename SrcT, int K_DIM, bool USE_46_MAE = true, bool USE_46_AMAX256 = true, bool BANDED = false>
 __global__ void pf_quant_to_nvfp4_row_kernel(
     const SrcT* __restrict__ src,   // [rows, K_DIM]
     uint8_t* __restrict__ out_fp4,  // [rows, K_DIM / 2]
     uint8_t* __restrict__ out_sc,   // [rows, K_DIM / 16]
     float* __restrict__ out_rscale, // [rows]
-    int rows
+    int rows,
+    const int32_t* __restrict__ exp_offsets = nullptr,
+    const uint32_t* __restrict__ worklist = nullptr,
+    const int32_t* __restrict__ num_tiles = nullptr,
+    int tile_base = 0
 ) {
     constexpr int NUM_BLK = K_DIM / 16; // 144 (PF_HIDDEN) or 72 (PF_INTER)
     constexpr int MAX_IT = (NUM_BLK + 127) / 128; // 2 for 2304, 1 for 1152
     int row = blockIdx.x;
     if (row >= rows) return;
+    if constexpr (BANDED) {
+        int w_idx = tile_base + (row >> 7);
+        if (w_idx >= __ldg(num_tiles)) return;
+        uint32_t item = __ldg(worklist + w_idx);
+        int e = static_cast<int>(item >> 16);
+        int m_base = static_cast<int>(item & 0xFFFFu) * 128;
+        int me = __ldg(exp_offsets + e + 1) - __ldg(exp_offsets + e);
+        int tile_m = min(128, me - m_base);
+        if ((row & 127) >= tile_m) return;
+    }
     int tid = threadIdx.x; // 128 threads
 
     const SrcT* x_row = src + (size_t)row * K_DIM;
@@ -2866,7 +2880,7 @@ __device__ __forceinline__ int pf_swizzle_64b(int row) {
 
 // R228: Zero-spill BM=128, BN=128, BK=128, 2-stage, 512-thread (16 warps, 2 CTAs/SM) NVFP4 TC MoE
 // Proven 202.9 TFLOPS standalone (2.12x vs 64x128x64's 95.7 TFLOPS) at REG=64, STACK=0, 37 KiB SMEM.
-template <bool USE_PAL4, bool IS_W13, bool TRANSPOSED_NIB = false>
+template <bool USE_PAL4, bool IS_W13, bool TRANSPOSED_NIB = false, bool BANDED = false>
 __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     const uint8_t* __restrict__ x_fp4,
     const uint8_t* __restrict__ x_sc,
@@ -2883,7 +2897,8 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     const uint16_t* __restrict__ w_esc_pairs,
     const float* __restrict__ w_amax,
     float w_outer_denom,
-    __nv_bfloat16* __restrict__ out_buf
+    __nv_bfloat16* __restrict__ out_buf,
+    int tile_base = 0
 ) {
     constexpr int BM = 128;
     constexpr int BN = 128;
@@ -2895,7 +2910,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     constexpr int K_BYTES = K_TOTAL >> 1;
     constexpr int K_SC = K_TOTAL >> 4;
 
-    int w_idx = blockIdx.y;
+    int w_idx = BANDED ? (tile_base + blockIdx.y) : blockIdx.y;
     if (w_idx >= __ldg(num_tiles)) return;
 
     uint32_t item = __ldg(worklist + w_idx);
@@ -2905,6 +2920,8 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     int me = __ldg(exp_offsets + e + 1) - off;
     int tile_m = min(BM, me - m_base);
     if (tile_m <= 0) return;
+
+    const int band_row_base = BANDED ? (blockIdx.y * BM) : (off + m_base);
 
     int n_base = blockIdx.x * BN;
     int tid = threadIdx.x;
@@ -2933,7 +2950,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     if (tid < tile_m) {
         int id = __ldg(exp_idx + off + m_base + tid);
         s_idx[tid] = id;
-        s_x_rs[tid] = __ldg(x_rscale + (IS_W13 ? id : (off + m_base + tid)));
+        s_x_rs[tid] = __ldg(x_rscale + (IS_W13 ? id : (band_row_base + tid)));
     }
     if constexpr (USE_PAL4) {
         if (tid == 0) {
@@ -2956,7 +2973,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
         int c = (tid & 3) << 4;    // 0,16,32,48
         int swz = pf_swizzle_64b(r);
         bool valid = (r < tile_m);
-        int xr = IS_W13 ? (valid ? s_idx[r] : 0) : (off + m_base + (valid ? r : 0));
+        int xr = IS_W13 ? (valid ? s_idx[r] : 0) : (band_row_base + (valid ? r : 0));
         const void* gx = valid
             ? static_cast<const void*>(x_fp4 + (size_t)xr * K_BYTES + (k_base >> 1) + c)
             : static_cast<const void*>(x_fp4);
@@ -2967,7 +2984,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
         if (tid < BM) {
             uint2 xsc = make_uint2(0u, 0u);
             if (tid < tile_m) {
-                int xsr = IS_W13 ? s_idx[tid] : (off + m_base + tid);
+                int xsr = IS_W13 ? s_idx[tid] : (band_row_base + tid);
                 xsc = __ldg(reinterpret_cast<const uint2*>(x_sc + (size_t)xsr * K_SC + (k_base >> 4)));
             }
             *reinterpret_cast<uint2*>(&s_x_sc[buf][tid][0]) = xsc;
@@ -3041,6 +3058,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
         int ep_nb = blockIdx.x * BN;
         float gscale = (w_outer_denom > 0.0f) ? (__ldg(w_amax + ep_e) / w_outer_denom) : 1.0f;
         if constexpr (IS_W13) {
+            const int ep_out_base = BANDED ? (blockIdx.y * BM) : (ep_off + ep_mb);
             __half* inter_h = reinterpret_cast<__half*>(out_buf);
             #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
@@ -3052,11 +3070,11 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
                 for (int nt = 0; nt < 4; ++nt) {
                     int inter_col = (ep_nb + wn * 32 + nt * 8 + t * 2) >> 1;
                     if (r0 < ep_tm) {
-                        inter_h[(size_t)(ep_off + ep_mb + r0) * PF_INTER + inter_col] =
+                        inter_h[(size_t)(ep_out_base + r0) * PF_INTER + inter_col] =
                             __float2half(pf_situ_softcap(acc[mt][nt][0] * gs0, acc[mt][nt][1] * gs0));
                     }
                     if (r1 < ep_tm) {
-                        inter_h[(size_t)(ep_off + ep_mb + r1) * PF_INTER + inter_col] =
+                        inter_h[(size_t)(ep_out_base + r1) * PF_INTER + inter_col] =
                             __float2half(pf_situ_softcap(acc[mt][nt][2] * gs1, acc[mt][nt][3] * gs1));
                     }
                 }
@@ -3085,7 +3103,7 @@ __device__ __forceinline__ void pf_nvfp4_tc_128x128x128_wl_impl(
     }
 }
 
-template <bool USE_PAL4>
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false, bool BANDED = false>
 __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w13_wl_kernel(
     const uint8_t* __restrict__ x_fp4,
     const uint8_t* __restrict__ x_sc,
@@ -3102,15 +3120,16 @@ __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w13_wl_kernel(
     const uint16_t* __restrict__ w13_esc_pairs,
     const float* __restrict__ w13_amax,
     float w13_outer_denom,
-    __nv_bfloat16* __restrict__ inter_sorted
+    __nv_bfloat16* __restrict__ inter_sorted,
+    int tile_base = 0
 ) {
-    pf_nvfp4_tc_128x128x128_wl_impl<USE_PAL4, true>(
+    pf_nvfp4_tc_128x128x128_wl_impl<USE_PAL4, true, TRANSPOSED_NIB, BANDED>(
         x_fp4, x_sc, x_rscale, exp_offsets, exp_tokens, worklist, num_tiles,
         w13_fp4, w13_scale, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
-        w13_amax, w13_outer_denom, inter_sorted);
+        w13_amax, w13_outer_denom, inter_sorted, tile_base);
 }
 
-template <bool USE_PAL4, bool TRANSPOSED_NIB = false>
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false, bool BANDED = false>
 __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w2_wl_kernel(
     const uint8_t* __restrict__ inter_fp4,
     const uint8_t* __restrict__ inter_sc,
@@ -3127,12 +3146,13 @@ __global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_w2_wl_kernel(
     const uint16_t* __restrict__ w2_esc_pairs,
     const float* __restrict__ w2_amax,
     float w2_outer_denom,
-    __nv_bfloat16* __restrict__ y_slots
+    __nv_bfloat16* __restrict__ y_slots,
+    int tile_base = 0
 ) {
-    pf_nvfp4_tc_128x128x128_wl_impl<USE_PAL4, false, TRANSPOSED_NIB>(
+    pf_nvfp4_tc_128x128x128_wl_impl<USE_PAL4, false, TRANSPOSED_NIB, BANDED>(
         inter_fp4, inter_sc, inter_rscale, exp_offsets, exp_slots, worklist, num_tiles,
         w2_fp4, w2_scale, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
-        w2_amax, w2_outer_denom, y_slots);
+        w2_amax, w2_outer_denom, y_slots, tile_base);
 }
 
 // R230: Zero-spill BM=128, BN=256, BK=128, 2-stage dynamic SMEM (54 KiB), 1024 threads (32 warps, WM=4, WN=8)
@@ -3920,6 +3940,80 @@ int pf_run_moe_layer_pal4(
                     }
                 }
                 if (has_pal4) {
+                    static const int pf_band_tiles = []() {
+                        const char* ev = getenv("INKLING_PF_MOE_BAND_TILES");
+                        if (!ev || !ev[0]) return 0;
+                        char* end = nullptr;
+                        long v = strtol(ev, &end, 10);
+                        if (end == ev || *end != '\0' || v <= 0 || v > 64) return 0;
+                        return static_cast<int>(v);
+                    }();
+                    static const bool pf_w13_t = []() {
+                        const char* ev = getenv("INKLING_PF_W13_T");
+                        return !(ev && ev[0] == '0' && ev[1] == '\0');
+                    }();
+                    static const bool pf_w2_t = []() {
+                        const char* ev = getenv("INKLING_PF_W2_T");
+                        return !(ev && ev[0] == '0' && ev[1] == '\0');
+                    }();
+                    const bool do_w13_t = bm128 && pf_w13_t && (w13_pal4->d_nibbles_t != nullptr);
+                    const bool do_w2_t = bm128 && pf_w2_t && (w2_pal4->d_nibbles_t != nullptr);
+                    if (bm128 && !use_bn256 && pf_band_tiles > 0 && (pf_band_tiles * 128) <= n_pairs) {
+                        ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W13);
+                        const int bt = pf_band_tiles;
+                        const int band_rows = bt * 128;
+                        dim3 gb_w13((2 * PF_INTER) / PF_BIG_BN, bt);
+                        dim3 gb_w2(PF_HIDDEN / PF_BIG_BN, bt);
+                        for (int tb = 0; tb < max_tiles; tb += bt) {
+                            int b_n = (max_tiles - tb < bt) ? (max_tiles - tb) : bt;
+                            gb_w13.y = b_n;
+                            gb_w2.y = b_n;
+                            int b_rows = b_n * 128;
+                            if (do_w13_t) {
+                                pf_nvfp4_tc_128_w13_wl_kernel<true, true, true><<<gb_w13, 512, 0, stream>>>(
+                                    pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                    pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                    w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles_t, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
+                                    w13_amax, w13_outer_denom, pf->d_inter_sorted, tb);
+                            } else {
+                                pf_nvfp4_tc_128_w13_wl_kernel<true, false, true><<<gb_w13, 512, 0, stream>>>(
+                                    pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                    pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                    w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
+                                    w13_amax, w13_outer_denom, pf->d_inter_sorted, tb);
+                            }
+                            if (use_46 == 2) {
+                                pf_quant_to_nvfp4_row_kernel<__half, PF_INTER, true, true, true><<<b_rows, 128, 0, stream>>>(
+                                    reinterpret_cast<const __half*>(pf->d_inter_sorted),
+                                    pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale, b_rows,
+                                    pf->d_exp_offsets, pf->d_moe_worklist, pf->d_moe_num_tiles, tb);
+                            } else if (use_46 == 1) {
+                                pf_quant_to_nvfp4_row_kernel<__half, PF_INTER, true, false, true><<<b_rows, 128, 0, stream>>>(
+                                    reinterpret_cast<const __half*>(pf->d_inter_sorted),
+                                    pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale, b_rows,
+                                    pf->d_exp_offsets, pf->d_moe_worklist, pf->d_moe_num_tiles, tb);
+                            } else {
+                                pf_quant_to_nvfp4_row_kernel<__half, PF_INTER, false, false, true><<<b_rows, 128, 0, stream>>>(
+                                    reinterpret_cast<const __half*>(pf->d_inter_sorted),
+                                    pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale, b_rows,
+                                    pf->d_exp_offsets, pf->d_moe_worklist, pf->d_moe_num_tiles, tb);
+                            }
+                            if (do_w2_t) {
+                                pf_nvfp4_tc_128_w2_wl_kernel<true, true, true><<<gb_w2, 512, 0, stream>>>(
+                                    pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                    pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                    w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles_t, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                    w2_amax, w2_outer_denom, pf->d_y_slots, tb);
+                            } else {
+                                pf_nvfp4_tc_128_w2_wl_kernel<true, false, true><<<gb_w2, 512, 0, stream>>>(
+                                    pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                    pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                    w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                    w2_amax, w2_outer_denom, pf->d_y_slots, tb);
+                            }
+                        }
+                        (void)band_rows;
+                    } else {
                     {
                         ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W13);
                         if (use_bn256) {
@@ -3927,6 +4021,12 @@ int pf_run_moe_layer_pal4(
                                 pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
                                 pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
                                 w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
+                                w13_amax, w13_outer_denom, pf->d_inter_sorted);
+                        } else if (do_w13_t) {
+                            pf_nvfp4_tc_128_w13_wl_kernel<true, true><<<g_w13, 512, 0, stream>>>(
+                                pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles_t, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
                                 w13_amax, w13_outer_denom, pf->d_inter_sorted);
                         } else if (bm128) {
                             pf_nvfp4_tc_128_w13_wl_kernel<true><<<g_w13, 512, 0, stream>>>(
@@ -3966,13 +4066,7 @@ int pf_run_moe_layer_pal4(
                                 pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
                                 w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
                                 w2_amax, w2_outer_denom, pf->d_y_slots);
-                        } else if (bm128 && w2_pal4->d_nibbles_t && [](){
-                            static const bool pf_w2_t = []() {
-                                const char* ev = getenv("INKLING_PF_W2_T");
-                                return (ev && ev[0] == '1' && ev[1] == '\0');
-                            }();
-                            return pf_w2_t;
-                        }()) {
+                        } else if (do_w2_t) {
                             pf_nvfp4_tc_128_w2_wl_kernel<true, true><<<g_w2, 512, 0, stream>>>(
                                 pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
                                 pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
@@ -3991,6 +4085,7 @@ int pf_run_moe_layer_pal4(
                                 w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
                                 w2_amax, w2_outer_denom, pf->d_y_slots);
                         }
+                    }
                     }
                 } else {
                     {

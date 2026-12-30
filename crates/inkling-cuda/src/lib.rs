@@ -432,6 +432,11 @@ extern "C" {
         out_margins: *mut f32,
         max_n: i32,
     ) -> i32;
+    fn inkling_runtime_dflash_set_recent_vocab(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        count: i32,
+    ) -> i32;
     fn inkling_runtime_dflash_draft_tree(
         handle: *mut c_void,
         anchor_tok: i32,
@@ -1646,6 +1651,25 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             None
+        }
+    }
+
+    /// Update the opt-in request-local recent-256 cold draft vocabulary from accepted/prompt tokens.
+    pub fn dflash_set_recent_vocab(&self, tokens: &[u32]) -> i32 {
+        #[cfg(has_cuda_sm121)]
+        {
+            unsafe {
+                inkling_runtime_dflash_set_recent_vocab(
+                    self.handle,
+                    tokens.as_ptr() as *const i32,
+                    tokens.len().min(i32::MAX as usize) as i32,
+                )
+            }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = tokens;
+            0
         }
     }
 

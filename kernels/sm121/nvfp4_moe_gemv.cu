@@ -1026,7 +1026,9 @@ __global__ void build_expert_groups_kernel(
                 int bkt = (m_tok < 24) ? m_tok : 24;
                 unsigned long long* st = route_stats + (size_t)bkt * 16;
                 int c8 = (cnt + 7) >> 3;
+                int c4 = (cnt + 3) >> 2;
                 atomicAdd(&st[3], static_cast<unsigned long long>(c8));
+                atomicAdd(&st[13], static_cast<unsigned long long>(c4));
                 if (cnt <= 8) atomicAdd(&st[4 + (cnt - 1)], 1ULL);
                 else atomicAdd(&st[12], 1ULL);
             }
@@ -1285,8 +1287,8 @@ extern "C" void inkling_cuda_moe_route_prof_dump(void* cuda_stream) {
         const unsigned long long* st = hs + (size_t)bkt * 16;
         if (st[0] == 0) continue;
         double n = (double)st[0];
-        fprintf(stderr, "[MOEROUTE-NVFP4] M=%d%s calls=%llu avg_uniq=%.2f avg_chunks8=%.2f g1..8=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] gt8=%.2f\n",
-                bkt, (bkt == 24 ? "+" : ""), st[0], st[2] / n, st[3] / n,
+        fprintf(stderr, "[MOEROUTE-NVFP4] M=%d%s calls=%llu avg_uniq=%.2f avg_chunks4=%.2f avg_chunks8=%.2f g1..8=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] gt8=%.2f\n",
+                bkt, (bkt == 24 ? "+" : ""), st[0], st[2] / n, st[13] / n, st[3] / n,
                 st[4]/n, st[5]/n, st[6]/n, st[7]/n, st[8]/n, st[9]/n, st[10]/n, st[11]/n, st[12]/n);
     }
 }
