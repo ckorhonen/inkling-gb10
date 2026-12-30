@@ -3167,12 +3167,23 @@ int dflash_inject_context_seq_strided(
             for (int off = 0; off < count; off += D5_PREFILL_CHUNK) {
                 int ch = (count - off < D5_PREFILL_CHUNK) ? (count - off) : D5_PREFILL_CHUNK;
                 int pb = pos_base + off;
+                bool any_layer_active = false;
+                for (int l = 0; l < D5_LAYERS; ++l) {
+                    const auto& L = df->v5_layers[l];
+                    int eff_cap = (L.is_global && ms_mode != 0) ? df->ms_global_cap : L.kv_cap;
+                    if (L.is_global) {
+                        if (pb < eff_cap) { any_layer_active = true; break; }
+                    } else {
+                        int swa_keep_start = (count > eff_cap) ? (count - eff_cap) : 0;
+                        if (off + ch > swa_keep_start) { any_layer_active = true; break; }
+                    }
+                }
+                if (!any_layer_active) continue;
                 d5_pack_4taps_bf16_strided_kernel<<<dim3((D5_HIDDEN + 255) / 256, ch, 4), 256, 0, stream>>>(
                     t_feats, df->pf_cat9216, ch, src_stride, src_off + off);
                 d5_cublas_gemm_bf16(df->cublas, df->pf_cat9216, df->v5_fc_bf16, df->pf_ctx_hid, ch, D5_HIDDEN, 9216);
                 d5_rms_norm_bf16_to_bf16_kernel<<<ch, 256, 0, stream>>>(
                     df->pf_ctx_hid, df->v5_hidden_norm, df->pf_norm, ch, D5_HIDDEN);
-                bool norm_fp16_ready = false;
                 for (int l = 0; l < D5_LAYERS; ++l) {
                     const auto& L = df->v5_layers[l];
                     int eff_cap = (L.is_global && ms_mode != 0) ? df->ms_global_cap : L.kv_cap;
@@ -3211,17 +3222,9 @@ int dflash_inject_context_seq_strided(
                         }
                     } else {
                         if (df->all_nvfp4) {
-                            if (local_start == 0) {
-                                if (!norm_fp16_ready) {
-                                    int n_full = ch * D5_HIDDEN;
-                                    d5_bf16_to_fp16_kernel<<<(n_full + 255) / 256, 256, 0, stream>>>(df->pf_norm, df->v5_x_h, n_full);
-                                    norm_fp16_ready = true;
-                                }
-                            } else {
-                                int n_e = ch_eff * D5_HIDDEN;
-                                d5_bf16_to_fp16_kernel<<<(n_e + 255) / 256, 256, 0, stream>>>(x_eff, df->v5_x_h, n_e);
-                                norm_fp16_ready = false;
-                            }
+                            // Fix Bug #1: v5_x_h holds at most D_BLOCK rows; always convert only ch_eff rows from x_eff.
+                            int n_e = ch_eff * D5_HIDDEN;
+                            d5_bf16_to_fp16_kernel<<<(n_e + 255) / 256, 256, 0, stream>>>(x_eff, df->v5_x_h, n_e);
                             d5_launch_nvfp4_bf16(df->v5_x_h, L.k_fp4, df->pf_k, ch_eff, stream);
                             d5_launch_nvfp4_bf16(df->v5_x_h, L.v_fp4, df->pf_v, ch_eff, stream);
                         } else {

@@ -383,6 +383,24 @@ fn sam_record_enabled() -> bool {
     })
 }
 
+fn sam_match_depth_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_SAM_MATCH_DEPTH")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+fn sam_relax_cont_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_SAM_RELAX_CONT")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
 /// Read-once env toggle for `A1` short-span (`span >= 3-4`) ContextSuffixAutomaton boost + prompt-copy rescue.
 #[inline]
 fn sam_short_boost_enabled() -> bool {
@@ -1280,19 +1298,58 @@ impl RollingSuffixMatcher {
         }
         let max_cont = cap_m - 1;
         let order = 12usize;
+        let use_depth = sam_match_depth_enabled();
+        let use_relax = sam_relax_cont_enabled();
+        self.match_draft_16_inner(history, anchor_tok, max_cont, order, use_depth, use_relax)
+    }
+
+    fn match_draft_16_inner(
+        &self,
+        history: &[u32],
+        anchor_tok: u32,
+        max_cont: usize,
+        order: usize,
+        use_depth: bool,
+        use_relax: bool,
+    ) -> Option<([u32; MAX_SAM_VERIFY_M], usize)> {
+        let hlen = history.len();
+        let min_cont = if use_relax && max_cont < 7 {
+            2.min(max_cont)
+        } else {
+            7
+        };
+        if hlen < order + min_cont {
+            return None;
+        }
         let pat = &history[hlen - order..hlen];
         let h = Self::hash_slice(pat);
         if let Some(&ring) = self.gram12.get(&h) {
             let mut best_end: Option<usize> = None;
             let mut best_cont = 0usize;
+            let mut best_depth = 0usize;
             for &cand_end in ring.iter().rev() {
                 if cand_end >= order
                     && cand_end < hlen
-                    && cand_end + 7 <= hlen
+                    && cand_end + min_cont <= hlen
                     && &history[cand_end - order..cand_end] == pat
                 {
                     let cont = (hlen - cand_end).min(max_cont);
-                    if cont > best_cont {
+                    if use_depth {
+                        let max_extra = (cand_end - order).min(hlen - order).min(64);
+                        let mut extra = 0usize;
+                        while extra < max_extra
+                            && history[cand_end - order - 1 - extra]
+                                == history[hlen - order - 1 - extra]
+                        {
+                            extra += 1;
+                        }
+                        let depth = order + extra;
+                        if depth > best_depth || (depth == best_depth && cont > best_cont) {
+                            best_depth = depth;
+                            best_cont = cont;
+                            best_end = Some(cand_end);
+                        }
+                    } else if cont > best_cont {
                         best_cont = cont;
                         best_end = Some(cand_end);
                         if cont == max_cont {
@@ -4396,6 +4453,10 @@ impl InklingEngineRuntime {
         } else {
             1000.0 / ttft_ms.max(1e-3)
         };
+        if let Err(e) = self.gpu.check_kv12s_overflow() {
+            self.prefix_cache.invalidate_all();
+            return Err(e.into());
+        }
         Ok(GreedyLogprobsResult {
             generated_tokens,
             traces,
@@ -5408,5 +5469,51 @@ mod tests {
             "unk", "model.llm.layers.0.controllers.attn.down_weight",
             16, 4608, 64, 2.0, 16 * 4608 * 2, 64 * 16 * 2, &mut af2, &mut cf2,
         ).is_err());
+    }
+
+    #[test]
+    fn sam_match_depth_and_relaxed_continuation() {
+        let mut sam = RollingSuffixMatcher::new();
+        // Two earlier matches for 12-gram [10..22]:
+        //   - older match at end=20 has 20 tokens of common suffix (depth=20, extra=8: [2..10] == [2..10])
+        //     and 7+ tokens of continuation ([22, 23, 24, 25, 26, 27, 28, ...])
+        //   - newer match at end=44 has only 12 tokens of common suffix (depth=12)
+        //     and also 7+ tokens of continuation ([99, 98, 97, 96, 95, 94, 93, ...])
+        let mut hist = Vec::new();
+        hist.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // idx 0..8
+        hist.extend(10u32..22u32);                          // idx 8..20 (cand_end=20, deep prefix [1..8])
+        hist.extend_from_slice(&[22, 23, 24, 25, 26, 27, 28, 29, 30]); // idx 20..29
+        hist.extend_from_slice(&[70, 71, 72, 73, 74, 75, 76, 77]);     // idx 29..37 (different prefix)
+        hist.extend(10u32..22u32);                          // idx 37..49 (cand_end=49, shallow depth=12)
+        hist.extend_from_slice(&[99, 98, 97, 96, 95, 94, 93, 92, 91]); // idx 49..58
+        // Current tail matches [1..8] + [10..22] (deep match!)
+        hist.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        hist.extend(10u32..22u32);
+        sam.sync_before_query(&hist);
+
+        // With use_depth=false, most-recent max-cont match (99, 98, ...) wins.
+        let (d_nodepth, n_nd) = sam.match_draft_16_inner(&hist, 500, 7, 12, false, false).unwrap();
+        assert_eq!(n_nd, 8);
+        assert_eq!(d_nodepth[1], 99);
+
+        // With use_depth=true, deeper suffix match (22, 23, ...) wins!
+        let (d_depth, n_d) = sam.match_draft_16_inner(&hist, 500, 7, 12, true, false).unwrap();
+        assert_eq!(n_d, 8);
+        assert_eq!(&d_depth[1..8], &[22, 23, 24, 25, 26, 27, 28]);
+
+        // Test relaxed <7 continuation when max_cont < 7 (e.g. max_cont=4, only 3 tokens follow match).
+        // Periodic sequence [1,2,3]*5 (len=15): only match is cand_end=12 matching tail [3..15], cont=3 (<7).
+        let mut periodic = Vec::new();
+        for _ in 0..5 {
+            periodic.extend_from_slice(&[1, 2, 3]);
+        }
+        let mut psam = RollingSuffixMatcher::new();
+        psam.sync_before_query(&periodic);
+        assert!(psam.match_draft_16_inner(&periodic, 999, 4, 12, false, false).is_none());
+        let (dr, nr) = psam.match_draft_16_inner(&periodic, 999, 4, 12, false, true).unwrap();
+        assert_eq!(nr, 4); // anchor + 3 continuation tokens
+        assert_eq!(&dr[1..4], &[1, 2, 3]);
+        // When max_cont >= 7, min_cont remains 7 even with use_relax=true.
+        assert!(psam.match_draft_16_inner(&periodic, 999, 7, 12, false, true).is_none());
     }
 }

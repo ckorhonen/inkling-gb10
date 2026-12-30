@@ -2856,6 +2856,64 @@ fn write_sse_done(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
+fn assemble_chat_logprobs_with<F>(
+    traces: &[crate::runtime::TokenLogprobTrace],
+    mut decode_step: F,
+    mut parser: InklingStreamParser,
+    mut top_tok_str: impl FnMut(u32) -> String,
+) -> (String, String, Vec<Value>, bool)
+where
+    F: FnMut(Option<u32>) -> String,
+{
+    let mut rc_acc = String::new();
+    let mut vis_acc = String::new();
+    let mut lp_entries: Vec<Value> = Vec::with_capacity(traces.len());
+    let last_idx = traces.len().saturating_sub(1);
+    for (idx, tr) in traces.iter().enumerate() {
+        let td = decode_step(Some(tr.token_id));
+        let mut cs_step = String::new();
+        if !td.is_empty() {
+            let out = parser.push(&td);
+            if let Some(rs) = out.reasoning { rc_acc.push_str(&rs); }
+            if let Some(cs) = out.content { cs_step.push_str(&cs); }
+        }
+        if idx == last_idx {
+            let tail = decode_step(None);
+            if !tail.is_empty() {
+                let out = parser.push(&tail);
+                if let Some(rs) = out.reasoning { rc_acc.push_str(&rs); }
+                if let Some(cs) = out.content { cs_step.push_str(&cs); }
+            }
+            let fout = parser.finish();
+            if let Some(rs) = fout.reasoning { rc_acc.push_str(&rs); }
+            if let Some(cs) = fout.content { cs_step.push_str(&cs); }
+        }
+        if !cs_step.is_empty() {
+            vis_acc.push_str(&cs_step);
+            let top_arr: Vec<Value> = tr
+                .top_logprobs
+                .iter()
+                .map(|&(tid, lp)| {
+                    let ts = top_tok_str(tid);
+                    json!({
+                        "token": ts,
+                        "logprob": lp,
+                        "bytes": ts.as_bytes()
+                    })
+                })
+                .collect();
+            lp_entries.push(json!({
+                "token": cs_step,
+                "logprob": tr.logprob,
+                "bytes": cs_step.as_bytes(),
+                "top_logprobs": top_arr
+            }));
+        }
+    }
+    let stopped_marker = parser.hit_stop_marker();
+    (rc_acc, vis_acc, lp_entries, stopped_marker)
+}
+
 fn handle_client(
     mut stream: TcpStream,
     tx: mpsc::SyncSender<EngineMsg>,
@@ -3396,79 +3454,21 @@ fn handle_client(
                     Ok(()) => match reply_rx.recv() {
                         Ok(Ok(res)) => {
                             let mut dec = IncrementalUtf8Decoder::new(max_tokens);
-                            let mut parser = if force_text_prefix {
+                            let parser = if force_text_prefix {
                                 InklingStreamParser::new_in_text(req.ignore_eos)
                             } else {
                                 InklingStreamParser::new(req.ignore_eos)
                             };
-                            let mut rc_acc = String::new();
-                            let mut vis_acc = String::new();
-                            let mut lp_entries: Vec<Value> = Vec::with_capacity(res.traces.len());
-                            for (idx, tr) in res.traces.iter().enumerate() {
-                                let td = dec.push(&tokenizer, &[tr.token_id]);
-                                let out = if !td.is_empty() {
-                                    parser.push(&td)
-                                } else if idx + 1 == res.traces.len() {
-                                    let tail = dec.finish(&tokenizer);
-                                    if !tail.is_empty() { parser.push(&tail) } else { StreamChunkOut::default() }
-                                } else {
-                                    StreamChunkOut::default()
-                                };
-                                if let Some(rs) = out.reasoning {
-                                    rc_acc.push_str(&rs);
-                                }
-                                if let Some(cs) = out.content {
-                                    if !cs.is_empty() {
-                                        vis_acc.push_str(&cs);
-                                        let top_arr: Vec<Value> = tr
-                                            .top_logprobs
-                                            .iter()
-                                            .map(|&(tid, lp)| {
-                                                let ts = tokenizer.decode(&[tid], false).unwrap_or_default();
-                                                json!({
-                                                    "token": ts,
-                                                    "logprob": lp,
-                                                    "bytes": ts.as_bytes()
-                                                })
-                                            })
-                                            .collect();
-                                        lp_entries.push(json!({
-                                            "token": cs,
-                                            "logprob": tr.logprob,
-                                            "bytes": cs.as_bytes(),
-                                            "top_logprobs": top_arr
-                                        }));
-                                    }
-                                }
-                            }
-                            let tail = dec.finish(&tokenizer);
-                            if !tail.is_empty() {
-                                let out = parser.push(&tail);
-                                if let Some(rs) = out.reasoning { rc_acc.push_str(&rs); }
-                                if let Some(cs) = out.content {
-                                    if !cs.is_empty() {
-                                        vis_acc.push_str(&cs);
-                                        if let Some(last) = lp_entries.last_mut().and_then(|v| v.as_object_mut()) {
-                                            let merged = format!("{}{}", last.get("token").and_then(|v| v.as_str()).unwrap_or(""), cs);
-                                            last.insert("bytes".to_string(), json!(merged.as_bytes()));
-                                            last.insert("token".to_string(), Value::String(merged));
-                                        }
-                                    }
-                                }
-                            }
-                            let fout = parser.finish();
-                            if let Some(rs) = fout.reasoning { rc_acc.push_str(&rs); }
-                            if let Some(cs) = fout.content {
-                                if !cs.is_empty() {
-                                    vis_acc.push_str(&cs);
-                                    if let Some(last) = lp_entries.last_mut().and_then(|v| v.as_object_mut()) {
-                                        let merged = format!("{}{}", last.get("token").and_then(|v| v.as_str()).unwrap_or(""), cs);
-                                        last.insert("bytes".to_string(), json!(merged.as_bytes()));
-                                        last.insert("token".to_string(), Value::String(merged));
-                                    }
-                                }
-                            }
-                            let stopped = !req.ignore_eos && (res.hit_eos || parser.hit_stop_marker());
+                            let (rc_acc, vis_acc, lp_entries, hit_marker) = assemble_chat_logprobs_with(
+                                &res.traces,
+                                |opt_tid| match opt_tid {
+                                    Some(tid) => dec.push(&tokenizer, &[tid]),
+                                    None => dec.finish(&tokenizer),
+                                },
+                                parser,
+                                |tid| tokenizer.decode(&[tid], false).unwrap_or_default(),
+                            );
+                            let stopped = !req.ignore_eos && (res.hit_eos || hit_marker);
                             let finish_reason = if stopped { "stop" } else { "length" };
                             let mut message = Map::new();
                             message.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -4219,5 +4219,63 @@ mod tests {
         for w in tr.top_logprobs.windows(2) {
             assert!(w[0].1 >= w[1].1);
         }
+    }
+
+    #[test]
+    fn assemble_chat_logprobs_preserves_bytes_on_tail_and_empty_lp() {
+        use crate::runtime::TokenLogprobTrace;
+        let mk_tr = |id: u32, lp: f64| TokenLogprobTrace {
+            token_id: id,
+            logprob: lp,
+            top_logprobs: vec![(id, lp)],
+        };
+        let bytes_from_entries = |entries: &[serde_json::Value]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for e in entries {
+                for b in e["bytes"].as_array().unwrap() {
+                    out.push(b.as_u64().unwrap() as u8);
+                }
+            }
+            out
+        };
+
+        // Case 1: reasoning + content + multi-byte UTF-8 flushed via finish_dec()
+        let traces1 = vec![
+            mk_tr(0, -0.1), // "<|think|>hmm<|end_message|><|content_text|>"
+            mk_tr(1, -0.2), // "hi "
+            mk_tr(2, -0.3), // "" (buffered multi-byte UTF-8)
+        ];
+        let (rc1, vis1, lp1, _s1) = super::assemble_chat_logprobs_with(
+            &traces1,
+            |opt_tid| match opt_tid {
+                Some(0) => "<|content_thinking|>hmm<|end_message|><|message_model|><|content_text|>".to_string(),
+                Some(1) => "hi ".to_string(),
+                Some(_) => String::new(),
+                None => "é".to_string(),
+            },
+            super::InklingStreamParser::new(false),
+            |tid| format!("t{tid}"),
+        );
+        assert_eq!(rc1, "hmm");
+        assert_eq!(vis1, "hi é");
+        assert_eq!(bytes_from_entries(&lp1), vis1.as_bytes());
+        assert_eq!(lp1.len(), 2);
+
+        // Case 2: lp_entries empty until parser.finish() flushes partial prefix "<|"
+        let traces2 = vec![mk_tr(0, -0.4)];
+        let (rc2, vis2, lp2, _s2) = super::assemble_chat_logprobs_with(
+            &traces2,
+            |opt_tid| match opt_tid {
+                Some(_) => "<|".to_string(),
+                None => String::new(),
+            },
+            super::InklingStreamParser::new_in_text(false),
+            |_| "<|".to_string(),
+        );
+        assert!(rc2.is_empty());
+        assert_eq!(vis2, "<|");
+        assert_eq!(lp2.len(), 1);
+        assert_eq!(bytes_from_entries(&lp2), vis2.as_bytes());
+        assert!((lp2[0]["logprob"].as_f64().unwrap() - (-0.4)).abs() < 1e-12);
     }
 }
