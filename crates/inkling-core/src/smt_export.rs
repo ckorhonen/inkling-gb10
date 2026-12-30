@@ -82,7 +82,7 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "14_prefill_swa_subtile_safety",
-            description: "Symbolic QF_LIA proof for R221/R224/R226 subtiled M<=8192 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles <= 1024): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles sub >= 1024 only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) subtiles {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168} partition [0, M) exhaustively and disjointly.",
+            description: "Symbolic QF_LIA proof for R221/R224/R226/R228 subtiled M<=8192 prefill over the SWA-2048 physical ring (logical window 1024, physical subtiles in {768, 1024}): (1) no subtile write aliases any live prior slot in [max(0, sub_pos - 1023), sub_pos - 1] mod 2048, (2) writes within a subtile are strictly injective mod 2048, (3) no later write in the same subtile overwrites any live key read by query q in [max(0, q - 1023), q], (4) writes in subtiles >= subtile_len only overwrite slots strictly dead (distance >= 1024) for all queries q >= pos_base + sub, and (5) both {0, 768, ..., 7680} and {0, 1024, ..., 7168} partition [0, M) exhaustively and disjointly.",
             smt2: SMT_PREFILL_SWA_SUBTILE_SAFETY,
         },
         SmtTheorem {
@@ -1162,8 +1162,8 @@ const SMT_MOE_ORDERED_REDUCTION: &str = r#"; Theorem 13: R220 Deterministic MoE 
 (check-sat)
 "#;
 
-const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Subtiled M<=8192 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE=1024)
-; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226/R228 Subtiled M<=8192 Prefill SWA-2048 Ring Safety (PF_SWA_SUBTILE in {768, 1024})
+; Non-vacuous QF_LIA refutation proofs (expected result: unsat for both push/pop scopes).
 (set-logic QF_LIA)
 
 (declare-const M Int)
@@ -1181,26 +1181,69 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Sub
 (assert (>= M 1))
 (assert (<= M 8192))
 (assert (>= pos_base 0))
-(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072) (= sub 4096) (= sub 5120) (= sub 6144) (= sub 7168)))
-(assert (< sub M))
+(assert (and (>= tok 0) (< tok M)))
 
-(define-fun sub_m_of ((s Int)) Int
-  (ite (< (- M s) 0) 0
-  (ite (< 1024 (- M s)) 1024 (- M s))))
-(define-fun sub_m () Int (sub_m_of sub))
-(define-fun sub_pos () Int (+ pos_base sub))
 (define-fun live_lo ((pos Int)) Int
   (ite (> (- pos 1023) 0) (- pos 1023) 0))
 
-; Valid indices inside current subtile (p and p_old are guarded inside their clauses so pos_base=0 is satisfiable!)
+; --- Scope 1: PF_SWA_SUBTILE = 768 (11 subtiles covering [0, M) for M <= 8192) ---
+(push 1)
+(assert (or (= sub 0) (= sub 768) (= sub 1536) (= sub 2304) (= sub 3072) (= sub 3840)
+            (= sub 4608) (= sub 5376) (= sub 6144) (= sub 6912) (= sub 7680)))
+(assert (< sub M))
+(define-fun sub_m_768 ((s Int)) Int
+  (ite (< (- M s) 0) 0 (ite (< 768 (- M s)) 768 (- M s))))
+(define-fun sm768 () Int (sub_m_768 sub))
+(define-fun sp768 () Int (+ pos_base sub))
+(assert (and (>= w sp768) (< w (+ sp768 sm768))))
+(assert (and (>= w1 sp768) (< w1 (+ sp768 sm768))))
+(assert (and (>= w2 sp768) (< w2 (+ sp768 sm768))))
+(assert (and (>= q sp768) (< q (+ sp768 sm768))))
+(assert (and (>= k (live_lo q)) (<= k q)))
+(define-fun s768_0 ((m Int)) Bool (and (>= m 0) (< m (sub_m_768 0))))
+(define-fun s768_1 ((m Int)) Bool (and (> M 768) (>= m 768) (< m (+ 768 (sub_m_768 768)))))
+(define-fun s768_2 ((m Int)) Bool (and (> M 1536) (>= m 1536) (< m (+ 1536 (sub_m_768 1536)))))
+(define-fun s768_3 ((m Int)) Bool (and (> M 2304) (>= m 2304) (< m (+ 2304 (sub_m_768 2304)))))
+(define-fun s768_4 ((m Int)) Bool (and (> M 3072) (>= m 3072) (< m (+ 3072 (sub_m_768 3072)))))
+(define-fun s768_5 ((m Int)) Bool (and (> M 3840) (>= m 3840) (< m (+ 3840 (sub_m_768 3840)))))
+(define-fun s768_6 ((m Int)) Bool (and (> M 4608) (>= m 4608) (< m (+ 4608 (sub_m_768 4608)))))
+(define-fun s768_7 ((m Int)) Bool (and (> M 5376) (>= m 5376) (< m (+ 5376 (sub_m_768 5376)))))
+(define-fun s768_8 ((m Int)) Bool (and (> M 6144) (>= m 6144) (< m (+ 6144 (sub_m_768 6144)))))
+(define-fun s768_9 ((m Int)) Bool (and (> M 6912) (>= m 6912) (< m (+ 6912 (sub_m_768 6912)))))
+(define-fun s768_10 ((m Int)) Bool (and (> M 7680) (>= m 7680) (< m (+ 7680 (sub_m_768 7680)))))
+(assert (or
+    (and (>= p (live_lo sp768)) (< p sp768) (= (mod w 2048) (mod p 2048)))
+    (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
+    (and (> w q) (= (mod w 2048) (mod k 2048)))
+    (and (>= sub 768) (>= p_old 0) (< p_old sp768) (= (mod w 2048) (mod p_old 2048)) (< (- q p_old) 1024))
+    (not (or (s768_0 tok) (s768_1 tok) (s768_2 tok) (s768_3 tok) (s768_4 tok) (s768_5 tok)
+             (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_0 tok) (or (s768_1 tok) (s768_2 tok) (s768_3 tok) (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_1 tok) (or (s768_2 tok) (s768_3 tok) (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_2 tok) (or (s768_3 tok) (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_3 tok) (or (s768_4 tok) (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_4 tok) (or (s768_5 tok) (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_5 tok) (or (s768_6 tok) (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_6 tok) (or (s768_7 tok) (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_7 tok) (or (s768_8 tok) (s768_9 tok) (s768_10 tok)))
+    (and (s768_8 tok) (or (s768_9 tok) (s768_10 tok)))
+    (and (s768_9 tok) (s768_10 tok))
+))
+(check-sat)
+(pop 1)
+
+; --- Scope 2: PF_SWA_SUBTILE = 1024 (8 subtiles covering [0, M) for M <= 8192) ---
+(assert (or (= sub 0) (= sub 1024) (= sub 2048) (= sub 3072) (= sub 4096) (= sub 5120) (= sub 6144) (= sub 7168)))
+(assert (< sub M))
+(define-fun sub_m_of ((s Int)) Int
+  (ite (< (- M s) 0) 0 (ite (< 1024 (- M s)) 1024 (- M s))))
+(define-fun sub_m () Int (sub_m_of sub))
+(define-fun sub_pos () Int (+ pos_base sub))
 (assert (and (>= w sub_pos) (< w (+ sub_pos sub_m))))
 (assert (and (>= w1 sub_pos) (< w1 (+ sub_pos sub_m))))
 (assert (and (>= w2 sub_pos) (< w2 (+ sub_pos sub_m))))
 (assert (and (>= q sub_pos) (< q (+ sub_pos sub_m))))
 (assert (and (>= k (live_lo q)) (<= k q)))
-(assert (and (>= tok 0) (< tok M)))
-
-; Subtile membership derived directly from sub_m_of over {0, 1024, 2048, 3072, 4096, 5120, 6144, 7168}
 (define-fun in_sub0 ((m Int)) Bool (and (>= m 0) (< m (sub_m_of 0))))
 (define-fun in_sub1 ((m Int)) Bool (and (> M 1024) (>= m 1024) (< m (+ 1024 (sub_m_of 1024)))))
 (define-fun in_sub2 ((m Int)) Bool (and (> M 2048) (>= m 2048) (< m (+ 2048 (sub_m_of 2048)))))
@@ -1209,20 +1252,11 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Sub
 (define-fun in_sub5 ((m Int)) Bool (and (> M 5120) (>= m 5120) (< m (+ 5120 (sub_m_of 5120)))))
 (define-fun in_sub6 ((m Int)) Bool (and (> M 6144) (>= m 6144) (< m (+ 6144 (sub_m_of 6144)))))
 (define-fun in_sub7 ((m Int)) Bool (and (> M 7168) (>= m 7168) (< m (+ 7168 (sub_m_of 7168)))))
-
-; NEGATION: try to violate any SWA-2048 ring non-aliasing or subtile partition invariant
 (assert (or
-    ; (1) Subtile pre-write clobbers a live prior token p in [max(0, sub_pos - 1023), sub_pos - 1]
     (and (>= p (live_lo sub_pos)) (< p sub_pos) (= (mod w 2048) (mod p 2048)))
-    ; (2) Two distinct tokens within the same subtile alias modulo 2048
     (and (not (= w1 w2)) (= (mod w1 2048) (mod w2 2048)))
-    ; (3) A later write w > q in the same subtile overwrites a key k live for query q
     (and (> w q) (= (mod w 2048) (mod k 2048)))
-    ; (4) In later subtiles (sub >= 1024), any earlier p_old < sub_pos aliased by w is strictly dead (q - p_old >= 1024)
-    (and (>= sub 1024) (>= p_old 0) (< p_old sub_pos)
-         (= (mod w 2048) (mod p_old 2048))
-         (< (- q p_old) 1024))
-    ; (5) Subtiles {0, 1024, ..., 7168} fail to cover [0, M) exhaustively or overlap
+    (and (>= sub 1024) (>= p_old 0) (< p_old sub_pos) (= (mod w 2048) (mod p_old 2048)) (< (- q p_old) 1024))
     (not (or (in_sub0 tok) (in_sub1 tok) (in_sub2 tok) (in_sub3 tok)
              (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
     (and (in_sub0 tok) (or (in_sub1 tok) (in_sub2 tok) (in_sub3 tok) (in_sub4 tok) (in_sub5 tok) (in_sub6 tok) (in_sub7 tok)))
@@ -1233,7 +1267,6 @@ const SMT_PREFILL_SWA_SUBTILE_SAFETY: &str = r#"; Theorem 14: R221/R224/R226 Sub
     (and (in_sub5 tok) (or (in_sub6 tok) (in_sub7 tok)))
     (and (in_sub6 tok) (in_sub7 tok))
 ))
-
 (check-sat)
 "#;
 
@@ -1600,8 +1633,9 @@ mod tests {
                 .output()
                 .expect("run z3");
             let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
             assert!(
-                out.status.success() && stdout.trim() == "unsat",
+                out.status.success() && !lines.is_empty() && lines.iter().all(|&l| l == "unsat"),
                 "Z3 proof failed for {:?}: status={:?}, stdout={}, stderr={}",
                 path,
                 out.status,

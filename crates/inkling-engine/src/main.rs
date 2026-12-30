@@ -1,8 +1,10 @@
 //! CLI entrypoint for `inkling-gb10` (NVIDIA DGX Spark GB10 `sm_121a` Inkling-2-Mini Engine).
 
+mod online_budget;
 mod runtime;
 mod scheduler;
 mod server;
+mod suffix_automaton;
 mod vision;
 
 use anyhow::Context;
@@ -287,7 +289,8 @@ fn main() -> anyhow::Result<()> {
                     .output()
                     .context("failed to run z3 — is z3 installed in PATH?")?;
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !out.status.success() || stdout != "unsat" {
+                let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                if !out.status.success() || lines.is_empty() || !lines.iter().all(|&l| l == "unsat") {
                     anyhow::bail!("SMT proof FAILED for {}: stdout={}", th.name, stdout);
                 }
                 println!("  [PROVED QED / unsat] {} ({})", th.name, path.display());

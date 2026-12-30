@@ -314,10 +314,20 @@ fn ms_spec_est_verify_ms(t_total: usize, max_l_gt4: bool) -> f64 {
 /// `surv[i]` holds monotonic prefix survival probabilities `S(i, 1..=k)` for candidate drafts after anchor.
 /// Optimizes `sum(E[accepted_i]) / (draft_cost_ms + ms_spec_est_verify_ms(sum(l_i), any(l_i > 4)))`
 /// globally across `(total_rows in B..=64, max_l_gt4 in {false, true})` subject to `1 <= l[i] <= max_l[i]`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn allocate_ms_spec_lengths(
     max_l: &[usize],
     surv: &[&[f64]],
     draft_cost_ms: f64,
+) -> Vec<usize> {
+    allocate_ms_spec_lengths_online(max_l, surv, draft_cost_ms, None)
+}
+
+fn allocate_ms_spec_lengths_online(
+    max_l: &[usize],
+    surv: &[&[f64]],
+    draft_cost_ms: f64,
+    lat_tracker: Option<&crate::online_budget::MultiSeqLatencyTracker>,
 ) -> Vec<usize> {
     let b = max_l.len();
     if b == 0 {
@@ -378,7 +388,11 @@ fn allocate_ms_spec_lengths(
             if !exp_acc.is_finite() {
                 continue;
             }
-            let tps = exp_acc / (draft_cost_ms + ms_spec_est_verify_ms(t, gt4 != 0));
+            let prior_v = ms_spec_est_verify_ms(t, gt4 != 0);
+            let est_v = lat_tracker
+                .map(|lt| lt.estimate(t, gt4 != 0, prior_v))
+                .unwrap_or(prior_v);
+            let tps = exp_acc / (draft_cost_ms + est_v);
             if tps > best_tps {
                 best_tps = tps;
                 best_t = t;
@@ -1336,6 +1350,12 @@ fn engine_worker(
     let mut ran_multiseq = false;
     let mut short_pf_streak: usize = 0;
     let mut coalesce_deadline: Option<Instant> = None;
+    let use_online_budget = crate::online_budget::online_budget_enabled();
+    let mut ms_lat_tracker = if use_online_budget {
+        Some(crate::online_budget::MultiSeqLatencyTracker::new())
+    } else {
+        None
+    };
 
     let drain_incoming = |rx: &mpsc::Receiver<EngineMsg>,
                           pg: &mut VecDeque<GenJob>,
@@ -1814,6 +1834,7 @@ fn engine_worker(
                 // R225/Astra P1#2: Chunk neural misses in batches of <= 8 so >8 concurrent misses never abort.
                 let neural_calls = neural_misses.len();
                 let mut draft_cost_ms = 0.0f64;
+                let t_ms_draft = Instant::now();
                 'draft_chunks: for chunk in neural_misses.chunks(8) {
                     if batch_draft && chunk.len() >= 2 {
                         draft_cost_ms += 2.6 + (chunk.len() - 1) as f64 * 0.45;
@@ -1888,7 +1909,56 @@ fn engine_worker(
 
                 let chosen_ls = if adaptive_spec && prefilling.is_empty() && b >= 1 {
                     let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
-                    allocate_ms_spec_lengths(&max_ls, &surv_refs, draft_cost_ms)
+                    static LONG_DP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let long_dp = *LONG_DP.get_or_init(|| std::env::var("INKLING_MS_LONG_DP").ok().as_deref() == Some("1"));
+                    if long_dp && step_items.iter().map(|it| it.pos).sum::<usize>() / b >= 4096 {
+                        // R234: Empirical B=4, ~15.5K context verify + draft model (measured via [MSPROF])
+                        // verify(T) ≈ 42.1 + 4.32 * T ms; draft ≈ 6.0 ms after 4x DFlash2 ctx read fusion.
+                        let d_eff = 6.0f64.max(draft_cost_ms);
+                        let mut best_ls = vec![1usize; b];
+                        let mut best_rate = 0.0f64;
+                        let max_t = max_ls.iter().sum::<usize>().min(32);
+                        let mut dp = vec![f64::NEG_INFINITY; max_t + 1];
+                        let mut back = vec![vec![0usize; max_t + 1]; b];
+                        dp[0] = 0.0;
+                        for i in 0..b {
+                            let mut ndp = vec![f64::NEG_INFINITY; max_t + 1];
+                            let hi = max_ls[i].min(8);
+                            for t_prev in 0..=max_t {
+                                if !dp[t_prev].is_finite() { continue; }
+                                for l in 1..=hi {
+                                    let nt = t_prev + l;
+                                    if nt > max_t { break; }
+                                    let e_acc = 1.0 + surv_refs[i].iter().take(l - 1).sum::<f64>();
+                                    let cand_v = dp[t_prev] + e_acc;
+                                    if cand_v > ndp[nt] {
+                                        ndp[nt] = cand_v;
+                                        back[i][nt] = l;
+                                    }
+                                }
+                            }
+                            dp = ndp;
+                        }
+                        let mut best_t = b;
+                        for t_tot in b..=max_t {
+                            if !dp[t_tot].is_finite() { continue; }
+                            let step_ms = d_eff + 42.1 + 4.32 * (t_tot as f64);
+                            let rate = dp[t_tot] / step_ms;
+                            if rate > best_rate {
+                                best_rate = rate;
+                                best_t = t_tot;
+                            }
+                        }
+                        let mut rem = best_t;
+                        for i in (0..b).rev() {
+                            let l = back[i][rem].max(1);
+                            best_ls[i] = l;
+                            rem = rem.saturating_sub(l);
+                        }
+                        best_ls
+                    } else {
+                        allocate_ms_spec_lengths_online(&max_ls, &surv_refs, draft_cost_ms, ms_lat_tracker.as_ref())
+                    }
                 } else {
                     max_ls.clone()
                 };
@@ -1915,7 +1985,9 @@ fn engine_worker(
                 }
 
                 let t_total = toks.len();
+                let max_l_gt4 = seg_lens.iter().any(|&l| l > 4);
                 let mut argmax = vec![0u32; t_total];
+                let t_ms_verify = Instant::now();
                 if let Err(e) = rt.gpu.forward_multi_seq_spec(
                     &toks,
                     &sslots,
@@ -1938,6 +2010,11 @@ fn engine_worker(
                     }
                     sched.reset_if_empty();
                     continue;
+                }
+                if let Some(lt) = ms_lat_tracker.as_mut() {
+                    let obs_ms = t_ms_verify.elapsed().as_secs_f64() * 1000.0;
+                    let prior_ms = ms_spec_est_verify_ms(t_total, max_l_gt4);
+                    lt.observe(t_total, max_l_gt4, obs_ms, prior_ms);
                 }
 
                 let mut commit_lens = vec![0usize; b];
@@ -2015,6 +2092,9 @@ fn engine_worker(
                     post_items.push((item, emitted, accepted, next_tok, finished));
                 }
 
+                let ms_prof_draft_ms = t_ms_draft.elapsed().as_secs_f64() * 1000.0;
+                let ms_prof_verify_ms = t_ms_verify.elapsed().as_secs_f64() * 1000.0;
+                let t_ms_commit = Instant::now();
                 if let Err(e) = rt.gpu.commit_multi_seq_spec(&commit_lens, true) {
                     let msg = e.to_string();
                     for (item, _, _, _, _) in post_items {
@@ -2030,6 +2110,20 @@ fn engine_worker(
                     continue;
                 }
 
+                let ms_prof_commit_ms = t_ms_commit.elapsed().as_secs_f64() * 1000.0;
+                {
+                    static MS_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *MS_PROF.get_or_init(|| std::env::var("INKLING_MS_PROF").ok().as_deref() == Some("1")) {
+                        let tot_acc: usize = post_items.iter().map(|x| x.2).sum();
+                        let pos_avg: usize = post_items.iter().map(|x| x.0.pos).sum::<usize>() / post_items.len().max(1);
+                        let lens_str: Vec<usize> = seg_lens.clone();
+                        eprintln!(
+                            "[MSPROF] B={} T={} gt4={} pos={} draft={:.2}ms verify={:.2}ms commit={:.2}ms acc={} lens={:?} nc={} pf={}",
+                            b, t_total, max_l_gt4 as u8, pos_avg, ms_prof_draft_ms, ms_prof_verify_ms, ms_prof_commit_ms,
+                            tot_acc, lens_str, neural_misses.len(), prefilling.len()
+                        );
+                    }
+                }
                 for (mut item, emitted, accepted, next_tok, finished) in post_items {
                     if item.client_closed.load(Ordering::Acquire) {
                         let _ = sched.finish_sequence(item.seq_id);

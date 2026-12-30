@@ -281,7 +281,7 @@ __device__ __forceinline__ void nvfp4_accum_half16(
     }
 }
 
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4, bool PERSISTENT = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     const __half* __restrict__ x_h,            // [M, 2304] in FP16 (100% L1/L2 resident!)
     const int32_t* __restrict__ uniq_experts,  // [num_unique]
@@ -304,20 +304,26 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     // ALLOW_CHUNKING=true handles M=9..16 (up to 128 slots) with zero dropped slots and zero spills.
     static_assert(INTER % 32 == 0, "INTER must be a multiple of 32");
     constexpr int ROWS_PER_BLK = 32;
-    int u = blockIdx.y;
-    if (u >= *num_unique_ptr) return;
+    constexpr int N_ROW_BLKS = INTER / ROWS_PER_BLK; // 36
+    const int n_uniq = *num_unique_ptr;
+    const int total_tasks = PERSISTENT ? (n_uniq * N_ROW_BLKS) : 1;
 
     int sub_id = threadIdx.x >> 3;   // 0..31
     int lane = threadIdx.x & 7;      // 0..7
-    int out_idx = blockIdx.x * ROWS_PER_BLK + sub_id;
-
-    int exp_id = uniq_experts[u];
     __shared__ int s_slots[MAX_G];
     __shared__ int s_m[MAX_G];
     __shared__ int s_g_start;
     __shared__ int s_g_total;
     __shared__ float s_global_scale;
     __shared__ __align__(16) float s_pal_f[USE_PAL4 ? 16 : 1];
+
+    for (int task = PERSISTENT ? (int)blockIdx.x : 0; task < total_tasks; task += (PERSISTENT ? (int)gridDim.x : 1)) {
+    int u = PERSISTENT ? (task / N_ROW_BLKS) : (int)blockIdx.y;
+    int bx = PERSISTENT ? (task % N_ROW_BLKS) : (int)blockIdx.x;
+    if (!PERSISTENT && u >= n_uniq) return;
+    int out_idx = bx * ROWS_PER_BLK + sub_id;
+
+    int exp_id = uniq_experts[u];
     if (threadIdx.x == 0) {
         int gs = group_offsets[u];
         s_g_start = gs;
@@ -544,6 +550,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
             if (g_base + MAX_G < step_limit) __syncthreads();
         }
     }
+    if constexpr (PERSISTENT) {
+        if (task + (int)gridDim.x < total_tasks) __syncthreads();
+    }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -617,7 +627,7 @@ __global__ void moe_w2_reduce_v01_kernel(
 //   - 32 output rows per 256-thread block + HALF register footprint!
 //   - Deterministic per-slot write (ZERO atomicAdd + BITWISE M=1==M=8!)
 // ---------------------------------------------------------------------------
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4, bool PERSISTENT = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
     const __half* __restrict__ hidden_act_h,   // [M * 8, 1152] FP16 (only 147 KB for M=8 -> 100% L2!)
     const float* __restrict__ expert_weights,  // [M * 8]
@@ -640,20 +650,26 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
     // Hill-Climb R16: optional ScalePal4 (16 B SMEM palette + lazy escape branch) -> -44.82% scale DRAM, 0 B spill!
     static_assert(HIDDEN % 64 == 0, "HIDDEN must be a multiple of 64");
     constexpr int ROWS_PER_BLK = 64;
-    int u = blockIdx.y;
-    if (u >= *num_unique_ptr) return;
+    constexpr int N_ROW_BLKS = HIDDEN / ROWS_PER_BLK; // 36
+    const int n_uniq = *num_unique_ptr;
+    const int total_tasks = PERSISTENT ? (n_uniq * N_ROW_BLKS) : 1;
 
     int sub_id = threadIdx.x >> 2;   // 0..63
     int lane = threadIdx.x & 3;      // 0..3
-    int out_idx = blockIdx.x * ROWS_PER_BLK + sub_id;
-
-    int exp_id = uniq_experts[u];
     __shared__ int s_slots[MAX_G];
     __shared__ float s_scale[MAX_G];
     __shared__ int s_g_start;
     __shared__ int s_g_total;
     __shared__ float s_exp_gscale;
     __shared__ __align__(16) float s_pal_f[USE_PAL4 ? 16 : 1];
+
+    for (int task = PERSISTENT ? (int)blockIdx.x : 0; task < total_tasks; task += (PERSISTENT ? (int)gridDim.x : 1)) {
+    int u = PERSISTENT ? (task / N_ROW_BLKS) : (int)blockIdx.y;
+    int bx = PERSISTENT ? (task % N_ROW_BLKS) : (int)blockIdx.x;
+    if (!PERSISTENT && u >= n_uniq) return;
+    int out_idx = bx * ROWS_PER_BLK + sub_id;
+
+    int exp_id = uniq_experts[u];
     if (threadIdx.x == 0) {
         int gs = group_offsets[u];
         s_g_start = gs;
@@ -831,6 +847,10 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
         if constexpr (ALLOW_CHUNKING) {
             if (g_base + MAX_G < step_limit) __syncthreads();
         }
+    }
+    if constexpr (PERSISTENT) {
+        if (task + (int)gridDim.x < total_tasks) __syncthreads();
+    }
     }
 }
 
@@ -1055,11 +1075,33 @@ inline void launch_nvfp4_moe_r4_h2(
             w2_amax, w2_outer_denom, s.d_w2_slots);
     };
 
+    static const bool d1_persist = []() {
+        const char* ev = getenv("INKLING_MOE_DECODE_D1_PERSIST");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
+    static const bool d1_maxg4 = []() {
+        const char* ev = getenv("INKLING_MOE_DECODE_D1");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
     if (M == 1) {
         launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+    } else if (M <= 16 && d1_persist) {
+        // D1_PERSIST (R232, arXiv:2501.16103v1): Zero-atomic compacted persistent grid (96 CTAs = 2 CTAs/SM x 48 SMs).
+        constexpr int kPersistGrid = 96;
+        moe_w13_situ_r4_h2_kernel<4, true, USE_PAL4, 2, true><<<kPersistGrid, 256, 0, stream>>>(
+            s.d_x_h, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+            w13_fp4, w13_scale_fp8, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
+            w13_amax, w13_outer_denom, s.d_hidden_act_h);
+        moe_w2_r4_h2_kernel<4, true, USE_PAL4, 2, true><<<kPersistGrid, 256, 0, stream>>>(
+            s.d_hidden_act_h, expert_weights, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
+            w2_fp4, w2_scale_fp8, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
+            w2_amax, w2_outer_denom, s.d_w2_slots);
     } else if (M <= 4) {
         // R20.9g: MB=2 (128-reg cap, 16 warps/SM) eliminates pre-existing local-memory spills!
         launch_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    } else if (M <= 8 && d1_maxg4) {
+        // D1 (R231): MAX_G=4 CHUNK=true MB=2 doubles SM occupancy (2 CTAs/SM vs 1) on C8/M=5..8.
+        launch_pair(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     } else if (M <= 6) {
         launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     } else if (M <= 8) {

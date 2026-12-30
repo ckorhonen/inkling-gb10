@@ -11,17 +11,22 @@ echo "=== 2. Export & Verify Standalone SMT-LIB2 Proofs via Z3 ==="
 cargo run -q --bin inkling-gb10 -- verify-smt --out-dir verification/smt
 proved=0
 total=0
+queries=0
 for f in verification/smt/*.smt2; do
   total=$((total + 1))
   res="$(z3 "$f")"
-  echo "  [z3] $(basename "$f") -> $res"
-  if [[ "$res" != "unsat" ]]; then
+  non_empty="$(printf '%s\n' "$res" | sed '/^[[:space:]]*$/d')"
+  q_count="$(printf '%s\n' "$non_empty" | wc -l | tr -d ' ')"
+  bad_lines="$(printf '%s\n' "$non_empty" | grep -vx 'unsat' || true)"
+  echo "  [z3] $(basename "$f") -> ${q_count}q ($(printf '%s' "$non_empty" | tr '\n' ' ' | sed 's/[[:space:]]*$//'))"
+  if [[ -z "$non_empty" || -n "$bad_lines" ]]; then
     echo "ERROR: Z3 proof failed for $f (got: $res)" >&2
     exit 1
   fi
   proved=$((proved + 1))
+  queries=$((queries + q_count))
 done
-echo "  Verified ${proved}/${total} standalone Z3 SMT-LIB2 theorems (unsat QED)."
+echo "  Verified ${proved}/${total} standalone Z3 SMT-LIB2 files (${queries} direct unsat queries QED)."
 if [[ "$total" -lt 10 ]]; then
   echo "ERROR: expected at least 10 SMT theorems, found $total" >&2
   exit 1

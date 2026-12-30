@@ -383,6 +383,100 @@ fn sam_record_enabled() -> bool {
     })
 }
 
+/// Read-once env toggle for `A1` short-span (`span >= 3-4`) ContextSuffixAutomaton boost + prompt-copy rescue.
+#[inline]
+fn sam_short_boost_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("INKLING_SAM_SHORT_BOOST")
+            .ok()
+            .as_deref()
+            == Some("1")
+    })
+}
+
+/// A1: Lossless short-span (`span >= 4`, or `>= 3` when margin `< 2.0`) suffix boost
+/// and low-confidence prompt-copy rescue using read-only `ContextSuffixAutomaton`.
+/// Exact greedy target verification guarantees identical output (`diff=None`).
+fn apply_sam_short_boost(
+    csam: &crate::suffix_automaton::ContextSuffixAutomaton,
+    anchor_tok: u32,
+    draft_block: &mut [u32; MAX_SAM_VERIFY_M],
+    raw_probs: &[f32; 7],
+    raw_margins: &[f32; 7],
+    eff_probs: &mut [f32; 7],
+) -> usize {
+    let mut prefix = [0u32; 8];
+    prefix[0] = anchor_tok;
+    let mut copy_buf = [0u32; 4];
+    let mut touched = 0usize;
+
+    for k in 1..8usize {
+        let slot = k - 1;
+        let (n_prop, mlen) = csam.propose_after(&prefix[..k], 3, &mut copy_buf);
+        if n_prop == 0 {
+            prefix[k] = draft_block[k];
+            continue;
+        }
+        let copy_tok = copy_buf[0];
+        let raw_p = if raw_probs[slot].is_finite() {
+            raw_probs[slot].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let marg = if raw_margins[slot].is_finite() {
+            raw_margins[slot]
+        } else {
+            0.0
+        };
+
+        if draft_block[k] == copy_tok && (mlen >= 4 || (mlen == 3 && marg < 2.0)) {
+            let floor = (0.70 + 0.05 * (mlen.saturating_sub(3).min(5) as f32)).min(0.94);
+            if eff_probs[slot] < floor {
+                eff_probs[slot] = floor;
+                touched += 1;
+            }
+            prefix[k] = copy_tok;
+        } else if mlen >= 4 && raw_p < 0.45 && marg < 1.8 {
+            draft_block[k] = copy_tok;
+            let rescue_p = if mlen >= 6 {
+                0.55
+            } else if mlen >= 5 {
+                0.45
+            } else {
+                0.35
+            };
+            eff_probs[slot] = rescue_p;
+            touched += 1;
+            for j in 1..n_prop {
+                let kk = k + j;
+                if kk >= 8 {
+                    break;
+                }
+                let s2 = kk - 1;
+                let rp2 = if raw_probs[s2].is_finite() {
+                    raw_probs[s2].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mg2 = if raw_margins[s2].is_finite() {
+                    raw_margins[s2]
+                } else {
+                    0.0
+                };
+                if draft_block[kk] != copy_buf[j] && rp2 < 0.50 && mg2 < 2.0 {
+                    draft_block[kk] = copy_buf[j];
+                    eff_probs[s2] = eff_probs[s2].max(rescue_p);
+                }
+            }
+            break;
+        } else {
+            prefix[k] = draft_block[k];
+        }
+    }
+    touched
+}
+
 /// Fast O(1) hash-indexed 12-gram rolling suffix matcher (SAM-64) plus a strictly-verified
 /// schema-free repeating-record predictor supporting cycling enums, bounded wildcards, and
 /// linear/quadratic counters (R20.9d).
@@ -1435,7 +1529,7 @@ fn expected_accept_from_probs(probs: &[f32], m: usize) -> f64 {
     expected
 }
 
-/// SpecDec++ (`arXiv:2502.14862`) cost-calibrated adaptive verify-width controller.
+/// SpecDec++ (`arXiv:2405.19715`) cost-calibrated adaptive verify-width controller.
 ///
 /// Maximizes expected throughput `E[accepted(M)] / (draft_ms + v(M))` over the cached CUDA-Graph
 /// width set `{1, 2, 3, 4, 5, 6, 8, 12, 16}` using the measured GB10 verify curve.
@@ -3044,6 +3138,21 @@ impl InklingEngineRuntime {
         let mut history: Vec<u32> = Vec::with_capacity(n.saturating_add(cap_new));
         history.extend_from_slice(prompt_tokens);
         history.push(anchor_tok);
+        let use_short_boost = enable_sam && sam_short_boost_enabled();
+        let mut csam = if use_short_boost {
+            let mut c = crate::suffix_automaton::ContextSuffixAutomaton::new();
+            let safe_len = history.len().saturating_sub(1);
+            c.sync_to(&history[..safe_len]);
+            Some(c)
+        } else {
+            None
+        };
+        let use_online_budget = crate::online_budget::online_budget_enabled();
+        let mut online_budget = if use_online_budget {
+            Some(crate::online_budget::OnlineBudget::new())
+        } else {
+            None
+        };
         let mut sam = RollingSuffixMatcher::new();
         if enable_sam {
             sam.sync_before_query_with_digits(&history, &self.digit_codec);
@@ -3085,6 +3194,10 @@ impl InklingEngineRuntime {
 
             if enable_sam {
                 sam.sync_before_query_with_digits(&history, &self.digit_codec);
+                if let Some(cs) = csam.as_mut() {
+                    let safe_len = history.len().saturating_sub(1);
+                    cs.sync_to(&history[..safe_len]);
+                }
                 if let Some((sam_draft, len)) = sam.match_draft_16(&history, anchor_tok, sam_cap_m) {
                     draft_block = sam_draft;
                     sam_len = len;
@@ -3134,7 +3247,9 @@ impl InklingEngineRuntime {
                     }
                 }
             }
-            total_draft_ms += td.elapsed().as_secs_f64() * 1000.0;
+            let step_draft_ms = td.elapsed().as_secs_f64() * 1000.0;
+            total_draft_ms += step_draft_ms;
+            let mut remember_tail_info: Option<([u32; 8], [f32; 7])> = None;
 
             let remaining = max_new_tokens.saturating_sub(out.len()) + 1;
             let tokens_left = max_new_tokens.saturating_sub(out.len());
@@ -3355,15 +3470,99 @@ impl InklingEngineRuntime {
                         }
                         best_m
                     } else {
-                        let desired = select_adaptive_verify_width_specdec_cal(
-                            accepted_ema,
-                            false,
-                            mean_margin,
-                            pos_probs.as_ref().map(|p| p.as_slice()),
-                            pos_margins.as_ref().map(|m| m.as_slice()),
-                            vcap_calibrated_enabled(),
-                            remaining.min(MAX_VERIFY_M),
-                        );
+                        let desired = if use_short_boost || use_online_budget {
+                            if let Some(probs_arr) = pos_probs.as_ref() {
+                                if probs_arr.iter().any(|p| !p.is_finite())
+                                    || pos_margins
+                                        .as_ref()
+                                        .is_some_and(|ms| ms.iter().any(|m| !m.is_finite()))
+                                    || probs_arr.iter().all(|&p| p <= 0.0)
+                                {
+                                    1
+                                } else {
+                                    let margins_arr = pos_margins.unwrap_or([mean_margin; 7]);
+                                    let mut eff_probs = [0.0f32; 7];
+                                    let cal_on = vcap_calibrated_enabled();
+                                    for k in 0..7 {
+                                        let base_p = if cal_on {
+                                            calibrate_draft_slot_prob(k, probs_arr[k], margins_arr[k]) as f32
+                                        } else {
+                                            probs_arr[k].clamp(0.0, 1.0)
+                                        };
+                                        let scaled = if let Some(ob) = online_budget.as_ref() {
+                                            (base_p as f64 * ob.tail_scale(k)).clamp(0.0, 1.0) as f32
+                                        } else {
+                                            base_p
+                                        };
+                                        eff_probs[k] = scaled;
+                                    }
+                                    if let Some(cs) = csam.as_ref() {
+                                        let _ = apply_sam_short_boost(
+                                            cs,
+                                            anchor_tok,
+                                            &mut draft_block,
+                                            probs_arr,
+                                            &margins_arr,
+                                            &mut eff_probs,
+                                        );
+                                    }
+                                    let min_p1 = spec_min_p1_env();
+                                    if min_p1 > 0.0 && (eff_probs[0] as f64) < min_p1 {
+                                        1
+                                    } else {
+                                        let draft_ms = online_budget
+                                            .as_ref()
+                                            .map(|ob| ob.draft_ms(GB10_DRAFT_MS))
+                                            .unwrap_or(GB10_DRAFT_MS);
+                                        let cap = remaining.min(MAX_VERIFY_M);
+                                        let mut best_m = 1usize;
+                                        let mut best_tps = -1.0f64;
+                                        for &m in &GRAPH_VERIFY_WIDTHS {
+                                            if m > cap {
+                                                break;
+                                            }
+                                            let v_prior = gb10_verify_latency_ms(m);
+                                            let v_ms = online_budget
+                                                .as_ref()
+                                                .map(|ob| ob.verify_ms(m, v_prior))
+                                                .unwrap_or(v_prior);
+                                            let exp_acc = expected_accept_from_probs(&eff_probs, m);
+                                            let tps = exp_acc / (draft_ms + v_ms);
+                                            if tps > best_tps {
+                                                best_tps = tps;
+                                                best_m = m;
+                                            }
+                                        }
+                                        if online_budget.is_some() {
+                                            let mut d8 = [anchor_tok; 8];
+                                            d8.copy_from_slice(&draft_block[..8]);
+                                            remember_tail_info = Some((d8, eff_probs));
+                                        }
+                                        best_m
+                                    }
+                                }
+                            } else {
+                                select_adaptive_verify_width_specdec_cal(
+                                    accepted_ema,
+                                    false,
+                                    mean_margin,
+                                    None,
+                                    pos_margins.as_ref().map(|m| m.as_slice()),
+                                    vcap_calibrated_enabled(),
+                                    remaining.min(MAX_VERIFY_M),
+                                )
+                            }
+                        } else {
+                            select_adaptive_verify_width_specdec_cal(
+                                accepted_ema,
+                                false,
+                                mean_margin,
+                                pos_probs.as_ref().map(|p| p.as_slice()),
+                                pos_margins.as_ref().map(|m| m.as_slice()),
+                                vcap_calibrated_enabled(),
+                                remaining.min(MAX_VERIFY_M),
+                            )
+                        };
                         cap_verify_m_for_pos(pos, desired, max_kv_toks)
                     }
                 } else {
@@ -3408,7 +3607,12 @@ impl InklingEngineRuntime {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
             }
-            total_verify_ms += tv.elapsed().as_secs_f64() * 1000.0;
+            let step_verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+            total_verify_ms += step_verify_ms;
+            if let Some(ob) = online_budget.as_mut() {
+                let d_opt = if used_draft { Some(step_draft_ms) } else { None };
+                ob.observe_step(verify_m, step_verify_ms, d_opt, gb10_verify_latency_ms(verify_m), GB10_DRAFT_MS);
+            }
             verify_steps += 1;
             total_verify_m += verify_m;
 
@@ -3436,6 +3640,7 @@ impl InklingEngineRuntime {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
             }
+            let step_pos_base = pos;
             pos += accepted;
             last_f_rnn_idx = accepted - 1;
             total_accepted += accepted;
@@ -3444,6 +3649,9 @@ impl InklingEngineRuntime {
             let mut step_n = 0usize;
             for &tok in &draft_block[1..accepted] {
                 if out.len() >= max_new_tokens { break; }
+                if let Some(ob) = online_budget.as_mut() {
+                    ob.observe_emitted(step_pos_base + 1 + step_n, tok);
+                }
                 out.push(tok);
                 history.push(tok);
                 step_toks[step_n] = tok;
@@ -3454,6 +3662,18 @@ impl InklingEngineRuntime {
                 }
             }
             if (ignore_eos || !hit_eos) && out.len() < max_new_tokens {
+                if let Some(ob) = online_budget.as_mut() {
+                    if let Some((d8, ep)) = remember_tail_info.take() {
+                        if accepted == verify_m && verify_m < 8 {
+                            // Remember tail starting at `step_pos_base + verify_m`, then immediately
+                            // score `bonus_tok` (which IS the exact target token at that position!).
+                            ob.remember_truncated_tail(step_pos_base, verify_m, &d8, &ep);
+                        } else {
+                            ob.reset_tail();
+                        }
+                    }
+                    ob.observe_emitted(step_pos_base + 1 + step_n, bonus_tok);
+                }
                 out.push(bonus_tok);
                 history.push(bonus_tok);
                 step_toks[step_n] = bonus_tok;
@@ -3461,6 +3681,8 @@ impl InklingEngineRuntime {
                 if !ignore_eos && bonus_tok == eos {
                     hit_eos = true;
                 }
+            } else if let Some(ob) = online_budget.as_mut() {
+                ob.reset_tail();
             }
             if step_n > 0 {
                 client_ok = on_tokens(&step_toks[..step_n]);

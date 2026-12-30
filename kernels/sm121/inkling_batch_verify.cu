@@ -6427,6 +6427,17 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
             __syncthreads();
 
             if (warp_active) {
+                const bool tile_all_far = (rel_bias == nullptr) && (pos_base - (t_base + tile_len - 1)) >= 1024;
+                float neg_sink[MR_SUB];
+                if (tile_all_far) {
+                    #pragma unroll
+                    for (int t = 0; t < MR_SUB; ++t) {
+                        int l = m_base + t;
+                        neg_sink[t] = (l < seg_len)
+                            ? -__bfloat162float(__ldg(sinks + (size_t)(seg_start + l) * B_Q_HEADS + qh))
+                            : 0.0f;
+                    }
+                }
                 for (int ti = 0; ti < tile_len; ++ti) {
                     int pos = t_base + ti;
                     uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
@@ -6440,10 +6451,11 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
                     for (int t = 0; t < MR_SUB; ++t) {
                         int l = m_base + t;
                         if (l < seg_len) {
-                            int dist = cur_pos[t] - pos;
-                            int r_idx = (dist < 1024) ? dist : 1024;
                             float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
-                            float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, dist);
+                            float rb = tile_all_far
+                                ? neg_sink[t]
+                                : b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, cur_pos[t] - pos);
+                            float score = b_warp_allreduce(dot) + rb;
                             float new_m = fmaxf(m_run[t], score);
                             float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
                             float exp_cur = __expf(score - new_m);

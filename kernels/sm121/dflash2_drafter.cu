@@ -3172,6 +3172,7 @@ int dflash_inject_context_seq_strided(
                 d5_cublas_gemm_bf16(df->cublas, df->pf_cat9216, df->v5_fc_bf16, df->pf_ctx_hid, ch, D5_HIDDEN, 9216);
                 d5_rms_norm_bf16_to_bf16_kernel<<<ch, 256, 0, stream>>>(
                     df->pf_ctx_hid, df->v5_hidden_norm, df->pf_norm, ch, D5_HIDDEN);
+                bool norm_fp16_ready = false;
                 for (int l = 0; l < D5_LAYERS; ++l) {
                     const auto& L = df->v5_layers[l];
                     int eff_cap = (L.is_global && ms_mode != 0) ? df->ms_global_cap : L.kv_cap;
@@ -3210,8 +3211,17 @@ int dflash_inject_context_seq_strided(
                         }
                     } else {
                         if (df->all_nvfp4) {
-                            int n_e = ch_eff * D5_HIDDEN;
-                            d5_bf16_to_fp16_kernel<<<(n_e + 255) / 256, 256, 0, stream>>>(x_eff, df->v5_x_h, n_e);
+                            if (local_start == 0) {
+                                if (!norm_fp16_ready) {
+                                    int n_full = ch * D5_HIDDEN;
+                                    d5_bf16_to_fp16_kernel<<<(n_full + 255) / 256, 256, 0, stream>>>(df->pf_norm, df->v5_x_h, n_full);
+                                    norm_fp16_ready = true;
+                                }
+                            } else {
+                                int n_e = ch_eff * D5_HIDDEN;
+                                d5_bf16_to_fp16_kernel<<<(n_e + 255) / 256, 256, 0, stream>>>(x_eff, df->v5_x_h, n_e);
+                                norm_fp16_ready = false;
+                            }
                             d5_launch_nvfp4_bf16(df->v5_x_h, L.k_fp4, df->pf_k, ch_eff, stream);
                             d5_launch_nvfp4_bf16(df->v5_x_h, L.v_fp4, df->pf_v, ch_eff, stream);
                         } else {
@@ -3237,6 +3247,10 @@ int dflash_inject_context_seq_strided(
             launch_dense_gemm_bf16(df->v5_cat9216, df->v5_fc_bf16, df->v5_ctx_hid, ch, D5_HIDDEN, 9216, 1, stream);
             d5_rms_norm_bf16_to_bf16_kernel<<<ch, 256, 0, stream>>>(
                 df->v5_ctx_hid, df->v5_hidden_norm, df->d_norm, ch, D5_HIDDEN);
+            if (df->all_nvfp4) {
+                int n_full = ch * D5_HIDDEN;
+                d5_bf16_to_fp16_kernel<<<(n_full + 255) / 256, 256, 0, stream>>>(df->d_norm, df->v5_x_h, n_full);
+            }
             for (int l = 0; l < D5_LAYERS; ++l) {
                 const auto& L = df->v5_layers[l];
                 int eff_cap = (L.is_global && ms_mode != 0) ? df->ms_global_cap : L.kv_cap;
@@ -3249,8 +3263,6 @@ int dflash_inject_context_seq_strided(
                     continue;
                 }
                 if (df->all_nvfp4) {
-                    int n_e = ch_eff * D5_HIDDEN;
-                    d5_bf16_to_fp16_kernel<<<(n_e + 255) / 256, 256, 0, stream>>>(df->d_norm, df->v5_x_h, n_e);
                     d5_launch_nvfp4_bf16(df->v5_x_h, L.k_fp4, df->d_k, ch_eff, stream);
                     d5_launch_nvfp4_bf16(df->v5_x_h, L.v_fp4, df->d_v, ch_eff, stream);
                 } else {
@@ -3993,12 +4005,13 @@ __global__ void d5_attn_split_stage1_batch_kernel(
     constexpr int G = 4;
     int kvh = blockIdx.x;
     int split = blockIdx.y;
-    int b = blockIdx.z >> 2;
-    int tp = blockIdx.z & 3;
+    // R234: grid.z = B (was B*4!) — processes all 4 tp=0..3 token pairs (8 draft query tokens)
+    // in ONE pass over ctx_k/ctx_v, cutting evict_first global DRAM reads by 4.0x (100% bit-exact!).
+    int b = blockIdx.z;
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int g = warp_id % G;
-    int t_tok = tp * 2 + (warp_id / G);
+    int w_tok = warp_id / G; // 0 or 1
     int h = kvh * G + g;
 
     D5DraftDynState st = d_b_state[b];
@@ -4010,12 +4023,16 @@ __global__ void d5_attn_split_stage1_batch_kernel(
         : ((ctx_len <= 256) ? 2 : 4);
     if (seq_splits > num_splits) seq_splits = num_splits;
     if (split >= seq_splits) {
-        int gt = b * D_BLOCK + t_tok;
-        size_t pidx = ((size_t)gt * D5_Q_HEADS + h) * num_splits + split;
-        reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (lane == 0) {
-            part_m[pidx] = -INFINITY;
-            part_l[pidx] = 0.0f;
+        #pragma unroll
+        for (int tp = 0; tp < 4; ++tp) {
+            int t_tok = tp * 2 + w_tok;
+            int gt = b * D_BLOCK + t_tok;
+            size_t pidx = ((size_t)gt * D5_Q_HEADS + h) * num_splits + split;
+            reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (lane == 0) {
+                part_m[pidx] = -INFINITY;
+                part_l[pidx] = 0.0f;
+            }
         }
         return;
     }
@@ -4028,11 +4045,24 @@ __global__ void d5_attn_split_stage1_batch_kernel(
     const __nv_bfloat16* v_b = v_blk + (size_t)b * D_BLOCK * D5_KV_DIM;
 
     float inv_sqrt_d = rsqrtf((float)D5_HEAD_DIM);
-    uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_seq + ((size_t)t_tok * D5_Q_HEADS + h) * D5_HEAD_DIM) + lane);
-    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-    float2 q0 = __bfloat1622float2(qp[0]), q1 = __bfloat1622float2(qp[1]);
-    float qr[4] = {q0.x * inv_sqrt_d, q0.y * inv_sqrt_d, q1.x * inv_sqrt_d, q1.y * inv_sqrt_d};
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float qr[4][4];
+    float acc[4][4];
+    float m_run[4];
+    float l_run[4];
+    #pragma unroll
+    for (int tp = 0; tp < 4; ++tp) {
+        int t_tok = tp * 2 + w_tok;
+        uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_seq + ((size_t)t_tok * D5_Q_HEADS + h) * D5_HEAD_DIM) + lane);
+        const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        float2 q0 = __bfloat1622float2(qp[0]), q1 = __bfloat1622float2(qp[1]);
+        qr[tp][0] = q0.x * inv_sqrt_d;
+        qr[tp][1] = q0.y * inv_sqrt_d;
+        qr[tp][2] = q1.x * inv_sqrt_d;
+        qr[tp][3] = q1.y * inv_sqrt_d;
+        acc[tp][0] = acc[tp][1] = acc[tp][2] = acc[tp][3] = 0.0f;
+        m_run[tp] = -INFINITY;
+        l_run[tp] = 0.0f;
+    }
 
     int ctx_start = (window_size > 0 && ctx_len > window_size) ? (ctx_len - window_size) : 0;
     int ctx_count = is_global ? min(ctx_len, eff_cap) : (ctx_len - ctx_start);
@@ -4040,7 +4070,6 @@ __global__ void d5_attn_split_stage1_batch_kernel(
     int chunk = (total_kv + seq_splits - 1) / seq_splits;
     int t_begin = split * chunk;
     int t_end = min(total_kv, t_begin + chunk);
-    float m_run = -INFINITY, l_run = 0.0f;
 
     __shared__ uint4 smem_k[16][16];
     __shared__ uint4 smem_v[16][16];
@@ -4073,34 +4102,43 @@ __global__ void d5_attn_split_stage1_batch_kernel(
         __syncthreads();
 
         for (int ti = 0; ti < tile_len; ++ti) {
-            if (window_size > 0 && (ctx_len + t_tok - (ctx_start + t_tile + ti)) >= window_size) continue;
+            int pos_dist_base = ctx_len - (ctx_start + t_tile + ti);
             uint2 kv = reinterpret_cast<const uint2*>(smem_k[ti])[lane];
-            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
-            float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
-            float dot = fmaf(qr[0], k0.x, fmaf(qr[1], k0.y, fmaf(qr[2], k1.x, qr[3] * k1.y)));
-            float sc = d_warp_allreduce(dot);
-            float m_new = fmaxf(m_run, sc);
-            float alpha = (l_run > 0.0f) ? __expf(m_run - m_new) : 0.0f;
-            float p = __expf(sc - m_new);
-            l_run = l_run * alpha + p;
-            m_run = m_new;
             uint2 vv = reinterpret_cast<const uint2*>(smem_v[ti])[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
             const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+            float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
             float2 v0 = __bfloat1622float2(vp[0]), v1 = __bfloat1622float2(vp[1]);
-            acc[0] = fmaf(acc[0], alpha, p * v0.x);
-            acc[1] = fmaf(acc[1], alpha, p * v0.y);
-            acc[2] = fmaf(acc[2], alpha, p * v1.x);
-            acc[3] = fmaf(acc[3], alpha, p * v1.y);
+            #pragma unroll
+            for (int tp = 0; tp < 4; ++tp) {
+                int t_tok = tp * 2 + w_tok;
+                if (window_size > 0 && (pos_dist_base + t_tok) >= window_size) continue;
+                float dot = fmaf(qr[tp][0], k0.x, fmaf(qr[tp][1], k0.y, fmaf(qr[tp][2], k1.x, qr[tp][3] * k1.y)));
+                float sc = d_warp_allreduce(dot);
+                float m_new = fmaxf(m_run[tp], sc);
+                float alpha = (l_run[tp] > 0.0f) ? __expf(m_run[tp] - m_new) : 0.0f;
+                float p = __expf(sc - m_new);
+                l_run[tp] = l_run[tp] * alpha + p;
+                m_run[tp] = m_new;
+                acc[tp][0] = fmaf(acc[tp][0], alpha, p * v0.x);
+                acc[tp][1] = fmaf(acc[tp][1], alpha, p * v0.y);
+                acc[tp][2] = fmaf(acc[tp][2], alpha, p * v1.x);
+                acc[tp][3] = fmaf(acc[tp][3], alpha, p * v1.y);
+            }
         }
         __syncthreads();
     }
 
-    int gt = b * D_BLOCK + t_tok;
-    size_t pidx = ((size_t)gt * D5_Q_HEADS + h) * num_splits + split;
-    reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    if (lane == 0) {
-        part_m[pidx] = m_run;
-        part_l[pidx] = l_run;
+    #pragma unroll
+    for (int tp = 0; tp < 4; ++tp) {
+        int t_tok = tp * 2 + w_tok;
+        int gt = b * D_BLOCK + t_tok;
+        size_t pidx = ((size_t)gt * D5_Q_HEADS + h) * num_splits + split;
+        reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(acc[tp][0], acc[tp][1], acc[tp][2], acc[tp][3]);
+        if (lane == 0) {
+            part_m[pidx] = m_run[tp];
+            part_l[pidx] = l_run[tp];
+        }
     }
 }
 
@@ -4343,7 +4381,7 @@ static void d5_emit_draft_batch_graph_body(
 
         int win = L.is_global ? 0 : D5_SWA_WIN;
         int splits = L.is_global ? g_splits : s_splits;
-        d5_attn_split_stage1_batch_kernel<<<dim3(D5_KV_HEADS, splits, B * 4), 256, 0, stream>>>(
+        d5_attn_split_stage1_batch_kernel<<<dim3(D5_KV_HEADS, splits, B), 256, 0, stream>>>(
             df->b_q, L.ctx_k, L.ctx_v, df->b_k, df->b_v,
             df->d_b_state, win, splits, L.kv_cap, df->ms_global_cap, L.is_global ? 1 : 0,
             df->b_part_out, df->b_part_m, df->b_part_l);

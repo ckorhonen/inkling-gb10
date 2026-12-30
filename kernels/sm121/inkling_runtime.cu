@@ -3129,9 +3129,9 @@ static void batch_run_visit(
     bool use_cublas_dense = (M >= rt->cublas_dense_min_m && rt->cublas != nullptr);
     bool use_p12 = (!use_cublas_dense && rt->use_pico12 && rt->inplace_merged_slot < 0);
     if (use_cublas_dense) {
-        cublasStatus_t st_s = cublasSetStream(rt->cublas, rt->stream);
-        int g_rc = (st_s == CUBLAS_STATUS_SUCCESS) ? 0 : (-100 - static_cast<int>(st_s));
-        if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wq, rt->d_b_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
+        // rt->cublas is bound exclusively to rt->stream at handle creation; avoid redundant
+        // cublasSetStream() calls which reset cuBLAS workspace binding.
+        int g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wq, rt->d_b_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f);
         if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, rt->d_b_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
         if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, rt->d_b_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f);
         if (g_rc == 0) g_rc = pf_cublas_gemm_bf16(rt->cublas, rt->d_b_norm_q, L.wr, rt->d_b_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f);
@@ -3645,9 +3645,9 @@ extern "C" int inkling_runtime_commit_spec_state(void* handle, int accepted_coun
         }
     }
     if (rt->dflash) {
-        compact_t_feats_kernel<<<dim3((RT_HIDDEN + 255) / 256, 4, accepted_count), 256, 0, rt->stream>>>(
-            rt->d_t_feats, rt->d_t_feats_compact, M, accepted_count);
-        dflash_inject_context(rt->dflash, rt->d_t_feats_compact, accepted_count, pos_base, rt->stream);
+        // Bypass redundant compact_t_feats_kernel copy via strided injector (src_stride=M, src_off=0).
+        dflash_inject_context_seq_strided(
+            rt->dflash, 0, 0, rt->d_t_feats, accepted_count, M, 0, pos_base, rt->stream);
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -4333,11 +4333,86 @@ static int pf_run_loop_control(
     return 0;
 }
 
+// R232: Bit-exact fused SWA K L2-clip + V RMSNorm + ring-buffer write prologue.
+// Replaces 2 norm kernels + separate ring-copy kernel across all 40 local SWA visits (80 launches/chunk).
+__global__ void pf_kv_norm_write_swa_ring_kernel(
+    const __nv_bfloat16* __restrict__ k_in, // [sub_m, KV_HEADS * HEAD_DIM]
+    const __nv_bfloat16* __restrict__ v_in, // [sub_m, KV_HEADS * HEAD_DIM]
+    __nv_bfloat16* __restrict__ swa_k,      // [RT_SWA_RING, KV_HEADS * HEAD_DIM]
+    __nv_bfloat16* __restrict__ swa_v,      // [RT_SWA_RING, KV_HEADS * HEAD_DIM]
+    float k_threshold,
+    int pos_base,
+    int sub_m
+) {
+    int kv_pair = blockIdx.x; // 0..2*RT_KV_HEADS-1 (< RT_KV_HEADS: K, else: V)
+    int m = blockIdx.y;
+    int tid = threadIdx.x;    // 128
+    if (m >= sub_m) return;
+    bool is_v = (kv_pair >= RT_KV_HEADS);
+    int h = is_v ? (kv_pair - RT_KV_HEADS) : kv_pair;
+    const __nv_bfloat16* src = (is_v ? v_in : k_in) + ((size_t)m * RT_KV_HEADS + h) * RT_HEAD_DIM;
+    int slot = (pos_base + m) & (RT_SWA_RING - 1);
+    __nv_bfloat16* dst = (is_v ? swa_v : swa_k) + ((size_t)slot * RT_KV_HEADS + h) * RT_HEAD_DIM;
+
+    float v = __bfloat162float(src[tid]);
+    float sq = v * v;
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+    __shared__ float s_sq[4];
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float s_mult;
+    if (tid == 0) {
+        float tot = s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3];
+        if (is_v) {
+            s_mult = rsqrtf(tot / (float)RT_HEAD_DIM + 1e-6f);
+        } else {
+            float norm = sqrtf(tot);
+            s_mult = (norm > k_threshold) ? (k_threshold / norm) : 1.0f;
+        }
+    }
+    __syncthreads();
+    dst[tid] = __float2bfloat16(v * s_mult);
+}
+
+// R231: Bit-exact half-concat RMSNorm reusing already-normalized `a` half in `out4608[m, 0..2303]`.
+__global__ void pf_concat_norm_reuse_a_bf16_kernel(
+    const float* __restrict__ b,         // [M, 2304]
+    __nv_bfloat16* __restrict__ out4608, // [M, 4608]
+    int M
+) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    const float* src = b + (size_t)m * RT_HIDDEN;
+    __nv_bfloat16* dst = out4608 + (size_t)m * (2 * RT_HIDDEN) + RT_HIDDEN;
+    __shared__ float s_sq[8];
+    int tid = threadIdx.x;
+    float sq = 0.0f;
+    for (int i = tid; i < RT_HIDDEN; i += 256) {
+        float v = src[i];
+        sq = fmaf(v, v, sq);
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_sq[w];
+        s_inv = rsqrtf(tot / (float)RT_HIDDEN + 1e-6f);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int i = tid; i < RT_HIDDEN; i += 256) dst[i] = __float2bfloat16(src[i] * inv);
+}
+
 static int pf_run_loop_control_rmsnorm_bf16(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int phys_layer, int ctrl_idx, int active_slot,
     const float* cur_f32, const float* msg_f32,
-    const __nv_bfloat16* gamma, __nv_bfloat16* out_bf16, float* scratch_f32
+    const __nv_bfloat16* gamma, __nv_bfloat16* out_bf16, float* scratch_f32,
+    bool reuse_cur_norm = false
 ) {
     const auto& L = rt->layers[phys_layer];
     const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
@@ -4354,7 +4429,37 @@ static int pf_run_loop_control_rmsnorm_bf16(
         }
         int core_i = phys_layer - 6;
         (void)core_i;
-        batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, M), 256, 0, rt->stream>>>(cur_f32, msg_f32, pf->d_ctrl_in, M);
+        static const bool reuse_ctrl_norm = []() {
+            const char* env = getenv("INKLING_PF_REUSE_CTRL_NORM");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        static const int ctrl_strip = []() {
+            const char* env = getenv("INKLING_PF_CTRL_STRIP");
+            if (!env || !env[0]) return 0;
+            int v = atoi(env);
+            if (v <= 0) return 0;
+            return (v >= 64 && v <= 4096) ? v : 384;
+        }();
+        if (ctrl_strip > 0 && M > ctrl_strip && !(reuse_ctrl_norm && reuse_cur_norm)) {
+            for (int m0 = 0; m0 < M; m0 += ctrl_strip) {
+                int sm = (m0 + ctrl_strip <= M) ? ctrl_strip : (M - m0);
+                const float* cf = cur_f32 + (size_t)m0 * RT_HIDDEN;
+                const float* mf = msg_f32 + (size_t)m0 * RT_HIDDEN;
+                __nv_bfloat16* ob = out_bf16 + (size_t)m0 * RT_HIDDEN;
+                batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_in, sm);
+                int rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ctrl_idx], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                if (rc != 0) return rc;
+                rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ctrl_idx], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                if (rc != 0) return rc;
+                apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gamma, ob, sm);
+            }
+            return 0;
+        }
+        if (reuse_ctrl_norm && reuse_cur_norm) {
+            pf_concat_norm_reuse_a_bf16_kernel<<<M, 256, 0, rt->stream>>>(msg_f32, pf->d_ctrl_in, M);
+        } else {
+            batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, M), 256, 0, rt->stream>>>(cur_f32, msg_f32, pf->d_ctrl_in, M);
+        }
         int rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ctrl_idx], pf->d_ctrl_mid, M, 64, 4608, 1.0f, 0.0f);
         if (rc != 0) return rc;
         rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ctrl_idx], pf->d_ctrl_fg, M, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
@@ -4457,12 +4562,56 @@ static int pf_run_visit(
                 const __nv_bfloat16* gq = is_global ? L.q_input_norm : L.attn_norm;
                 const __nv_bfloat16* gk = is_global ? L.k_input_norm : L.attn_norm;
                 const __nv_bfloat16* gv = is_global ? L.v_input_norm : L.attn_norm;
-                rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 1, active_slot, inp_k, pf->d_msgs + (size_t)M * RT_HIDDEN, gk, pf->d_norm_k, c_k);
-                if (rc != 0) return rc;
-                rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 2, active_slot, inp_v, pf->d_msgs + (size_t)2 * M * RT_HIDDEN, gv, pf->d_norm_v, c_v);
-                if (rc != 0) return rc;
-                rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 0, active_slot, inp_q, pf->d_msgs, gq, pf->d_norm_q, c_q);
-                if (rc != 0) return rc;
+                static const int ctrl_strip_kvq = []() {
+                    const char* env = getenv("INKLING_PF_CTRL_STRIP");
+                    if (!env || !env[0]) return 0;
+                    int v = atoi(env);
+                    if (v <= 0) return 0;
+                    return (v >= 64 && v <= 4096) ? v : 384;
+                }();
+                const LoraSlotGpu* ls_c = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
+                static const bool fused_ctrl_c = []() {
+                    const char* env = getenv("INKLING_PF_FUSED_CTRL");
+                    return (env && env[0] == '1' && env[1] == '\0');
+                }();
+                if (!is_global && ctrl_strip_kvq > 0 && M > ctrl_strip_kvq && !fused_ctrl_c && !(ls_c && ls_c->loaded) && L.ctrl_fg[0] && L.ctrl_fg[1] && L.ctrl_fg[2] && pf->d_ctrl_fg) {
+                    // R233 PF2-B: L2-resident joint {K,V,Q} strip loop (cur_f32 + cur_norm stay hot in 24 MiB L2!).
+                    for (int m0 = 0; m0 < M; m0 += ctrl_strip_kvq) {
+                        int sm = (m0 + ctrl_strip_kvq <= M) ? ctrl_strip_kvq : (M - m0);
+                        const float* cf = inp_k + (size_t)m0 * RT_HIDDEN;
+                        const int c_ids[3] = {1, 2, 0};
+                        const float* msgs[3] = {
+                            pf->d_msgs + (size_t)M * RT_HIDDEN + (size_t)m0 * RT_HIDDEN,
+                            pf->d_msgs + (size_t)2 * M * RT_HIDDEN + (size_t)m0 * RT_HIDDEN,
+                            pf->d_msgs + (size_t)m0 * RT_HIDDEN,
+                        };
+                        __nv_bfloat16* outs[3] = {
+                            pf->d_norm_k + (size_t)m0 * RT_HIDDEN,
+                            pf->d_norm_v + (size_t)m0 * RT_HIDDEN,
+                            pf->d_norm_q + (size_t)m0 * RT_HIDDEN,
+                        };
+                        for (int wi = 0; wi < 3; ++wi) {
+                            int ci = c_ids[wi];
+                            if (wi == 0) {
+                                batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, msgs[wi], pf->d_ctrl_in, sm);
+                            } else {
+                                pf_concat_norm_reuse_a_bf16_kernel<<<sm, 256, 0, rt->stream>>>(msgs[wi], pf->d_ctrl_in, sm);
+                            }
+                            rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                            if (rc != 0) return rc;
+                            rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                            if (rc != 0) return rc;
+                            apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, msgs[wi], pf->d_ctrl_fg, gk, outs[wi], sm);
+                        }
+                    }
+                } else {
+                    rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 1, active_slot, inp_k, pf->d_msgs + (size_t)M * RT_HIDDEN, gk, pf->d_norm_k, c_k, false);
+                    if (rc != 0) return rc;
+                    rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 2, active_slot, inp_v, pf->d_msgs + (size_t)2 * M * RT_HIDDEN, gv, pf->d_norm_v, c_v, !is_global);
+                    if (rc != 0) return rc;
+                    rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 0, active_slot, inp_q, pf->d_msgs, gq, pf->d_norm_q, c_q, !is_global);
+                    if (rc != 0) return rc;
+                }
                 bx_k = pf->d_norm_k;
                 bx_v = pf->d_norm_v;
             } else if (!is_global) {
@@ -4528,12 +4677,18 @@ static int pf_run_visit(
     // 6-8. QK/R L2-Clip + V RMSNorm + Write KV + Flash-style Shared-KV Causal Attention
     {
         RtScopedEv _t(_prof, rt->stream, is_global ? PFP_ATTN_GLOBAL : PFP_ATTN_SWA);
+        static const bool fused_swa_pro = []() {
+            const char* ev = getenv("INKLING_PF_FUSED_SWA_PROLOGUE");
+            return !(ev && ev[0] == '0' && ev[1] == '\0');
+        }();
         batch_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, M), 128, 0, rt->stream>>>(
             pf->d_q, L.q_l2_clip, RT_QK_CLIP, rt->d_b_pos_base, is_global ? 1 : 0, M, RT_Q_HEADS, RT_HEAD_DIM);
-        batch_head_scale_l2_clip_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
-            pf->d_k_conv, nullptr, RT_QK_CLIP, rt->d_b_pos_base, 0, M, RT_KV_HEADS, RT_HEAD_DIM);
-        batch_head_rmsnorm_no_gamma_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
-            pf->d_v_conv, M, RT_KV_HEADS, RT_HEAD_DIM);
+        if (is_global || !fused_swa_pro) {
+            batch_head_scale_l2_clip_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
+                pf->d_k_conv, nullptr, RT_QK_CLIP, rt->d_b_pos_base, 0, M, RT_KV_HEADS, RT_HEAD_DIM);
+            batch_head_rmsnorm_no_gamma_kernel<<<dim3(RT_KV_HEADS, M), 128, 0, rt->stream>>>(
+                pf->d_v_conv, M, RT_KV_HEADS, RT_HEAD_DIM);
+        }
         batch_head_scale_l2_clip_kernel<<<dim3(RT_Q_HEADS, M), 32, 0, rt->stream>>>(
             pf->d_r, L.rel_l2_clip, RT_REL_CLIP, rt->d_b_pos_base, is_global ? 1 : 0, M, RT_Q_HEADS, RT_D_REL);
 
@@ -4582,10 +4737,17 @@ static int pf_run_visit(
             for (int sub = 0; sub < M; sub += swa_sub) {
                 int sub_m = (M - sub < swa_sub) ? (M - sub) : swa_sub;
                 int sub_pos = pos_base + sub;
-                launch_pf_write_kv_swa_subtile(
-                    pf->d_k_conv + (size_t)sub * RT_KV_DIM,
-                    pf->d_v_conv + (size_t)sub * RT_KV_DIM,
-                    swa_k, swa_v, sub_pos, sub_m, rt->stream);
+                if (fused_swa_pro) {
+                    pf_kv_norm_write_swa_ring_kernel<<<dim3(RT_KV_HEADS * 2, sub_m), 128, 0, rt->stream>>>(
+                        pf->d_k_conv + (size_t)sub * RT_KV_DIM,
+                        pf->d_v_conv + (size_t)sub * RT_KV_DIM,
+                        swa_k, swa_v, RT_QK_CLIP, sub_pos, sub_m);
+                } else {
+                    launch_pf_write_kv_swa_subtile(
+                        pf->d_k_conv + (size_t)sub * RT_KV_DIM,
+                        pf->d_v_conv + (size_t)sub * RT_KV_DIM,
+                        swa_k, swa_v, sub_pos, sub_m, rt->stream);
+                }
                 launch_pf_attn_bf16(
                     pf->d_q + (size_t)sub * RT_Q_DIM,
                     pf->d_r + (size_t)sub * RT_REL_DIM,
@@ -4810,12 +4972,6 @@ static int prefill_chunk_impl(
         // Use per-handle pf->d_lp_tile (eliminates process-wide static pointer race).
         cudaMemcpyAsync(pf->d_toks, next_tokens_host, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
         float* d_lp_tile = pf->d_lp_tile;
-        cublasStatus_t lp_st_s = cublasSetStream(rt->cublas, rt->stream);
-        if (lp_st_s != CUBLAS_STATUS_SUCCESS) {
-            cudaStreamSynchronize(rt->stream);
-            fprintf(stderr, "[ERROR] logprob cublasSetStream failed: status=%d\n", static_cast<int>(lp_st_s));
-            return -100 - static_cast<int>(lp_st_s);
-        }
         const float alpha = 1.0f, beta = 0.0f;
         for (int m0 = 0; m0 < M; m0 += InklingRuntimeHandle::MAX_BM) {
             int B = M - m0;
@@ -6323,9 +6479,12 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
     if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_b_pos_base, pos_bases_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
     if (h2d != cudaSuccess) return static_cast<int>(h2d);
 
+    static uint64_t s_ms_hits = 0, s_ms_caps = 0, s_ms_eager = 0, s_ms_full = 0;
     auto key = std::make_tuple(T, B, max_l_gt4, split_bucket, has_any_lora ? 1 : 0, do_logits ? 1 : 0);
     auto it = rt->multiseq_spec_graph_cache.find(key);
     if (it == rt->multiseq_spec_graph_cache.end()) {
+        if (rt->multiseq_spec_graph_cache.size() >= 512) s_ms_full++;
+        else s_ms_eager++;
         int emit_rc = inkling::emit_multiseq_spec_48visit_body(rt, T, B, max_l_gt4, max_global_splits, has_any_lora, do_logits);
         if (emit_rc != 0) {
             cudaStreamSynchronize(rt->stream);
@@ -6333,10 +6492,11 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
         }
         cudaError_t sync_w = cudaStreamSynchronize(rt->stream);
         if (sync_w != cudaSuccess) return static_cast<int>(sync_w);
-        if (rt->multiseq_spec_graph_cache.size() < 64) {
+        if (rt->multiseq_spec_graph_cache.size() < 512) {
             rt->multiseq_spec_graph_cache[key] = nullptr;
         }
     } else if (it->second == nullptr) {
+        s_ms_caps++;
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         cudaError_t beg_err = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal);
@@ -6357,8 +6517,19 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
         cudaError_t launch_err = cudaGraphLaunch(exec, rt->stream);
         if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
     } else {
+        s_ms_hits++;
         cudaError_t launch_err = cudaGraphLaunch(it->second, rt->stream);
         if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
+    }
+    static const bool s_ms_gprof = []() {
+        const char* e = getenv("INKLING_MS_PROF");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    if (s_ms_gprof && ((s_ms_hits + s_ms_caps + s_ms_eager + s_ms_full) % 25 == 0)) {
+        fprintf(stderr, "[MSGRAPH] size=%zu hits=%llu caps=%llu eager=%llu full_miss=%llu\n",
+                rt->multiseq_spec_graph_cache.size(),
+                (unsigned long long)s_ms_hits, (unsigned long long)s_ms_caps,
+                (unsigned long long)s_ms_eager, (unsigned long long)s_ms_full);
     }
 
     if (do_logits) {
