@@ -4065,46 +4065,77 @@ __global__ void d5_attn_split_stage1_batch_kernel(
     }
 
     int ctx_start = (window_size > 0 && ctx_len > window_size) ? (ctx_len - window_size) : 0;
+    int ctx_start_mod = (eff_cap > 0) ? (ctx_start % eff_cap) : 0;
     int ctx_count = is_global ? min(ctx_len, eff_cap) : (ctx_len - ctx_start);
     int total_kv = ctx_count + D_BLOCK;
     int chunk = (total_kv + seq_splits - 1) / seq_splits;
     int t_begin = split * chunk;
     int t_end = min(total_kv, t_begin + chunk);
 
-    __shared__ uint4 smem_k[16][16];
-    __shared__ uint4 smem_v[16][16];
-    const uint64_t l2_pol = l2_policy_evict_first();
-
-    for (int t_tile = t_begin; t_tile < t_end; t_tile += 16) {
-        int tile_len = min(16, t_end - t_tile);
+    __shared__ uint4 smem_k[2][16][16];
+    __shared__ uint4 smem_v[2][16][16];
+    auto issue_tile = [&](int buf, int tile_start) {
+        int tile_len = min(16, t_end - tile_start);
         int total_vec = tile_len * 16;
         for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
             bool is_v = idx >= total_vec;
             int idx2 = is_v ? (idx - total_vec) : idx;
             int ti = idx2 >> 4;
             int vi = idx2 & 15;
-            int kv_idx = t_tile + ti;
+            int kv_idx = tile_start + ti;
             const __nv_bfloat16* base_ptr;
-            uint4 val;
             if (kv_idx < ctx_count) {
-                int t = (ctx_start + kv_idx) % eff_cap;
+                // Exact fast ring wrap: 0 <= ctx_start_mod < eff_cap and 0 <= kv_idx < ctx_count <= eff_cap.
+                int t = ctx_start_mod + kv_idx;
+                if (t >= eff_cap) t -= eff_cap;
                 base_ptr = (is_v ? v_c : k_c) + (size_t)t * D5_KV_DIM + kvh * D5_HEAD_DIM;
-                const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
-                val = is_global ? ld_stream_evict_first_u4(src, l2_pol) : __ldg(src);
             } else {
                 int bk = kv_idx - ctx_count;
                 base_ptr = (is_v ? v_b : k_b) + (size_t)bk * D5_KV_DIM + kvh * D5_HEAD_DIM;
-                val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
             }
-            if (is_v) smem_v[ti][vi] = val;
-            else smem_k[ti][vi] = val;
+            const void* src = static_cast<const void*>(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            uint32_t smem_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(is_v ? &smem_v[buf][ti][vi] : &smem_k[buf][ti][vi]));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            if (is_global && kv_idx < ctx_count) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_ptr), "l"(src));
+            } else {
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_ptr), "l"(src));
+            }
+#else
+            (void)smem_ptr;
+            if (is_v) smem_v[buf][ti][vi] = *reinterpret_cast<const uint4*>(src);
+            else smem_k[buf][ti][vi] = *reinterpret_cast<const uint4*>(src);
+#endif
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+    };
+
+    if (t_begin < t_end) {
+        issue_tile(0, t_begin);
+    }
+    int tile_idx = 0;
+    for (int t_tile = t_begin; t_tile < t_end; t_tile += 16, ++tile_idx) {
+        int buf = tile_idx & 1;
+        int next_tile = t_tile + 16;
+        if (next_tile < t_end) {
+            issue_tile(buf ^ 1, next_tile);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+        } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         }
         __syncthreads();
 
+        int tile_len = min(16, t_end - t_tile);
         for (int ti = 0; ti < tile_len; ++ti) {
             int pos_dist_base = ctx_len - (ctx_start + t_tile + ti);
-            uint2 kv = reinterpret_cast<const uint2*>(smem_k[ti])[lane];
-            uint2 vv = reinterpret_cast<const uint2*>(smem_v[ti])[lane];
+            uint2 kv = reinterpret_cast<const uint2*>(smem_k[buf][ti])[lane];
+            uint2 vv = reinterpret_cast<const uint2*>(smem_v[buf][ti])[lane];
             const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
             const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
             float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
@@ -4126,7 +4157,7 @@ __global__ void d5_attn_split_stage1_batch_kernel(
                 acc[tp][3] = fmaf(acc[tp][3], alpha, p * v1.y);
             }
         }
-        __syncthreads();
+        if (next_tile < t_end) __syncthreads();
     }
 
     #pragma unroll

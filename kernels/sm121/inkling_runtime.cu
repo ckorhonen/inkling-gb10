@@ -394,6 +394,13 @@ __global__ void multiseq_compute_rel_bias_kernel(
     const int32_t* __restrict__ d_seq_pos,
     float* __restrict__ rel_bias,
     int B);
+__global__ void multiseq_compute_rel_bias_fast_kernel(
+    const __nv_bfloat16* __restrict__ r_cur,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    const __nv_bfloat16* __restrict__ sinks,
+    const int32_t* __restrict__ d_seq_pos,
+    float* __restrict__ rel_bias,
+    int B);
 __global__ void multiseq_write_kv_bf16_kernel(
     const __nv_bfloat16* __restrict__ k_cur,
     const __nv_bfloat16* __restrict__ v_cur,
@@ -5648,7 +5655,7 @@ static void multiseq_run_visit(
         }();
         const float* rb_ptr = onthefly_ms_rb ? nullptr : rt->d_b_rel_bias;
         if (!onthefly_ms_rb) {
-            multiseq_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, B), 128, 0, rt->stream>>>(
+            multiseq_compute_rel_bias_fast_kernel<<<dim3(RT_Q_HEADS, B), 256, 0, rt->stream>>>(
                 rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_ms_seq_pos, rt->d_b_rel_bias, B);
         }
 
@@ -5705,7 +5712,7 @@ static void multiseq_run_visit(
         }();
         const float* rb_ptr = onthefly_ms_rb ? nullptr : rt->d_b_rel_bias;
         if (!onthefly_ms_rb) {
-            multiseq_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, B), 128, 0, rt->stream>>>(
+            multiseq_compute_rel_bias_fast_kernel<<<dim3(RT_Q_HEADS, B), 256, 0, rt->stream>>>(
                 rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_ms_seq_pos, rt->d_b_rel_bias, B);
         }
         multiseq_write_kv_bf16_kernel<<<dim3((RT_KV_DIM + 255) / 256, B), 256, 0, rt->stream>>>(
@@ -6161,7 +6168,7 @@ static int multiseq_spec_run_visit(
         }();
         const float* rb_ptr = onthefly_ms_rb ? nullptr : rt->d_b_rel_bias;
         if (!onthefly_ms_rb) {
-            multiseq_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, T), 128, 0, rt->stream>>>(
+            multiseq_compute_rel_bias_fast_kernel<<<dim3(RT_Q_HEADS, T), 256, 0, rt->stream>>>(
                 rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_ms_seq_pos, rt->d_b_rel_bias, T);
         }
 
@@ -6212,7 +6219,7 @@ static int multiseq_spec_run_visit(
         }();
         const float* rb_ptr = onthefly_ms_rb ? nullptr : rt->d_b_rel_bias;
         if (!onthefly_ms_rb) {
-            multiseq_compute_rel_bias_kernel<<<dim3((1025 + 127) / 128, RT_Q_HEADS, T), 128, 0, rt->stream>>>(
+            multiseq_compute_rel_bias_fast_kernel<<<dim3(RT_Q_HEADS, T), 256, 0, rt->stream>>>(
                 rt->d_b_r, L.rel_logits_proj, rt->d_b_sinks, rt->d_ms_seq_pos, rt->d_b_rel_bias, T);
         }
         launch_multiseq_spec_attn_bf16_stage1(

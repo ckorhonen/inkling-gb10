@@ -1910,50 +1910,64 @@ fn engine_worker(
                 let chosen_ls = if adaptive_spec && prefilling.is_empty() && b >= 1 {
                     let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
                     static LONG_DP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let long_dp = *LONG_DP.get_or_init(|| std::env::var("INKLING_MS_LONG_DP").ok().as_deref() == Some("1"));
+                    let long_dp = *LONG_DP.get_or_init(|| std::env::var("INKLING_MS_LONG_DP").ok().as_deref() != Some("0"));
                     if long_dp && step_items.iter().map(|it| it.pos).sum::<usize>() / b >= 4096 {
-                        // R234: Empirical B=4, ~15.5K context verify + draft model (measured via [MSPROF])
-                        // verify(T) ≈ 42.1 + 4.32 * T ms; draft ≈ 6.0 ms after 4x DFlash2 ctx read fusion.
-                        let d_eff = 6.0f64.max(draft_cost_ms);
-                        let mut best_ls = vec![1usize; b];
-                        let mut best_rate = 0.0f64;
+                        // R235a: Empirical 2-state (t, gt4) B=4 ~15.5K curve from r234b [MSKPROF]:
+                        // verify(T, gt4) ≈ 35.5 + 4.25 * T + 8.5 * gt4 ms; draft ≈ 12.75 ms.
+                        let d_eff = 12.75f64.max(draft_cost_ms);
                         let max_t = max_ls.iter().sum::<usize>().min(32);
-                        let mut dp = vec![f64::NEG_INFINITY; max_t + 1];
-                        let mut back = vec![vec![0usize; max_t + 1]; b];
-                        dp[0] = 0.0;
+                        let mut dp = vec![[f64::NEG_INFINITY; 2]; max_t + 1];
+                        let mut back = vec![vec![[0u8; 2]; max_t + 1]; b];
+                        let mut prev_g = vec![vec![[0u8; 2]; max_t + 1]; b];
+                        dp[0][0] = 0.0;
                         for i in 0..b {
-                            let mut ndp = vec![f64::NEG_INFINITY; max_t + 1];
+                            let mut ndp = vec![[f64::NEG_INFINITY; 2]; max_t + 1];
                             let hi = max_ls[i].min(8);
                             for t_prev in 0..=max_t {
-                                if !dp[t_prev].is_finite() { continue; }
-                                for l in 1..=hi {
-                                    let nt = t_prev + l;
-                                    if nt > max_t { break; }
-                                    let e_acc = 1.0 + surv_refs[i].iter().take(l - 1).sum::<f64>();
-                                    let cand_v = dp[t_prev] + e_acc;
-                                    if cand_v > ndp[nt] {
-                                        ndp[nt] = cand_v;
-                                        back[i][nt] = l;
+                                for gt4 in 0..2usize {
+                                    let cur = dp[t_prev][gt4];
+                                    if !cur.is_finite() { continue; }
+                                    for l in 1..=hi {
+                                        let nt = t_prev + l;
+                                        if nt > max_t { break; }
+                                        let ng = if gt4 != 0 || l > 4 { 1 } else { 0 };
+                                        let e_acc = 1.0 + surv_refs[i].iter().take(l - 1).sum::<f64>();
+                                        let cand_v = cur + e_acc;
+                                        if cand_v > ndp[nt][ng] {
+                                            ndp[nt][ng] = cand_v;
+                                            back[i][nt][ng] = l as u8;
+                                            prev_g[i][nt][ng] = gt4 as u8;
+                                        }
                                     }
                                 }
                             }
                             dp = ndp;
                         }
+                        let mut best_rate = 0.0f64;
                         let mut best_t = b;
+                        let mut best_g = 0usize;
                         for t_tot in b..=max_t {
-                            if !dp[t_tot].is_finite() { continue; }
-                            let step_ms = d_eff + 42.1 + 4.32 * (t_tot as f64);
-                            let rate = dp[t_tot] / step_ms;
-                            if rate > best_rate {
-                                best_rate = rate;
-                                best_t = t_tot;
+                            for gt4 in 0..2usize {
+                                if !dp[t_tot][gt4].is_finite() { continue; }
+                                let pen = if gt4 != 0 { 8.5 } else { 0.0 };
+                                let step_ms = d_eff + 35.5 + 4.25 * (t_tot as f64) + pen;
+                                let rate = dp[t_tot][gt4] / step_ms;
+                                if rate > best_rate {
+                                    best_rate = rate;
+                                    best_t = t_tot;
+                                    best_g = gt4;
+                                }
                             }
                         }
+                        let mut best_ls = vec![1usize; b];
                         let mut rem = best_t;
+                        let mut g = best_g;
                         for i in (0..b).rev() {
-                            let l = back[i][rem].max(1);
+                            let l = (back[i][rem][g] as usize).max(1);
+                            let pg = prev_g[i][rem][g] as usize;
                             best_ls[i] = l;
                             rem = rem.saturating_sub(l);
+                            g = pg;
                         }
                         best_ls
                     } else {
