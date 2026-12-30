@@ -27,8 +27,8 @@ for f in verification/smt/*.smt2; do
   queries=$((queries + q_count))
 done
 echo "  Verified ${proved}/${total} standalone Z3 SMT-LIB2 files (${queries} direct unsat queries QED)."
-if [[ "$total" -lt 10 ]]; then
-  echo "ERROR: expected at least 10 SMT theorems, found $total" >&2
+if [[ "$total" -lt 25 ]]; then
+  echo "ERROR: expected at least 25 SMT theorems, found $total" >&2
   exit 1
 fi
 
@@ -39,7 +39,7 @@ if command -v cargo-kani >/dev/null 2>&1; then
   echo "=== 4. Kani Bounded Model Checking ==="
   cargo kani -p inkling-core
 else
-  echo "=== 4. Kani note: cargo-kani not installed locally (harnesses compiled-checked in crates/inkling-core/src/kani_proofs.rs) ==="
+  echo "=== 4. [SKIP] cargo-kani not installed locally (kani_proofs.rs is cfg(kani)-gated and NOT compiled or checked by ordinary cargo test) ==="
 fi
 
 echo "=== ALL FORMAL VERIFICATION CHECKS PASSED ==="

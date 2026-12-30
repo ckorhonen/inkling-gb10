@@ -2158,7 +2158,20 @@ impl InklingEngineRuntime {
             t0.elapsed().as_secs_f64()
         );
 
-        let max_pages = (budget.allocated_global_kv_pages as i32).min(8192);
+        let mut budget = budget;
+        if budget.allocated_global_kv_pages > 8192 {
+            let max_loader_tokens = 8192u64 * (budget.page_size as u64);
+            if budget_req.min_global_kv_tokens > max_loader_tokens {
+                anyhow::bail!(
+                    "requested min_global_kv_tokens={} exceeds CUDA loader 8192-page cap ({} tokens)",
+                    budget_req.min_global_kv_tokens,
+                    max_loader_tokens
+                );
+            }
+            budget.allocated_global_kv_pages = 8192;
+            budget.allocated_global_kv_tokens = max_loader_tokens;
+        }
+        let max_pages = budget.allocated_global_kv_pages as i32;
         let max_loras = budget.max_resident_loras.max(2) as i32;
         let max_seqs = budget.max_concurrent_seqs.clamp(1, 16) as i32;
         let use_kv12s = budget.kv_dtype == KvDtype::Kv12S;

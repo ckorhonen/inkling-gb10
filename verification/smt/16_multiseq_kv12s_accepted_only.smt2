@@ -37,7 +37,7 @@
 
 (define-fun spills_total () Int (+ spills1 spills2))
 (define-fun cnt_after () Int (+ cnt_before spills_total))
-(define-fun sticky_ovf () Bool (> cnt_after max_spill_slots))
+(define-fun sticky_ovf () Bool (> cnt_after (- max_spill_slots 1)))
 
 ; NEGATION: try to commit rejected/OOB lanes, alias disjoint pages, break monotonicity, or hide overflow
 (assert (or
@@ -52,8 +52,8 @@
     ; (4) Shared spill counter decreases or changes when BOTH sequences accept 0 tokens
     (< cnt_after cnt_before)
     (and (= acc1 0) (= acc2 0) (not (= cnt_after cnt_before)))
-    ; (5) Spill pool capacity exceeded without sticky overflow firing
-    (and (> cnt_after max_spill_slots) (not sticky_ovf))
+    ; (5) Reserved-sink spill pool capacity exceeded without sticky overflow firing
+    (and (> cnt_after (- max_spill_slots 1)) (not sticky_ovf))
 ))
 
 (check-sat)

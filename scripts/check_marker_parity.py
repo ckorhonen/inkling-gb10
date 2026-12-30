@@ -101,22 +101,30 @@ def main() -> None:
             )
             in_path = Path(td) / f"{case['name']}.json"
             in_path.write_text(json.dumps(case))
-            rs_rendered = subprocess.check_output(
+            py_bytes = py_rendered.encode("utf-8")
+            rs_bytes = subprocess.check_output(
                 [str(bin_path), "render-template", "--input-json", str(in_path)],
-                text=True,
             )
-            if py_rendered != rs_rendered:
-                print(f"[FAIL] {case['name']} mismatch!")
-                print("  PY:", repr(py_rendered))
-                print("  RS:", repr(rs_rendered))
+            if py_bytes != rs_bytes:
+                first_diff = next(
+                    (i for i, (a, b) in enumerate(zip(py_bytes, rs_bytes)) if a != b),
+                    min(len(py_bytes), len(rs_bytes)),
+                )
+                print(
+                    f"[FAIL] {case['name']} mismatch at byte {first_diff} "
+                    f"(py={len(py_bytes)}B rs={len(rs_bytes)}B)!"
+                )
+                print("  PY:", repr(py_bytes))
+                print("  RS:", repr(rs_bytes))
                 raise SystemExit(1)
 
+            rs_rendered = rs_bytes.decode("utf-8")
             asst_turns = sum(1 for m in case["messages"] if m.get("role") == "assistant")
             errs = vm.validate_rendered_trajectory(rs_rendered, expected_assistant_turns=asst_turns)
             if errs:
                 print(f"[FAIL] {case['name']} marker validation errors: {errs}")
                 raise SystemExit(1)
-            print(f"  [PASS] {case['name']} ({len(rs_rendered)} bytes exact parity)")
+            print(f"  [PASS] {case['name']} ({len(rs_bytes)} bytes exact parity)")
 
     print(f"[DONE] All {len(TEST_CASES)} Inkling-2-Mini chat template & marker parity cases PASSED byte-for-byte.")
 

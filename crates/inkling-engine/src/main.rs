@@ -289,11 +289,23 @@ fn main() -> anyhow::Result<()> {
                     .output()
                     .context("failed to run z3 — is z3 installed in PATH?")?;
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-                if !out.status.success() || lines.is_empty() || !lines.iter().all(|&l| l == "unsat") {
-                    anyhow::bail!("SMT proof FAILED for {}: stdout={}", th.name, stdout);
+                if !out.status.success()
+                    || !stderr.is_empty()
+                    || lines.len() != th.expected_queries
+                    || !lines.iter().all(|&l| l == "unsat")
+                {
+                    anyhow::bail!(
+                        "SMT proof FAILED for {}: expected {}x unsat, got {} (stdout={}, stderr={})",
+                        th.name,
+                        th.expected_queries,
+                        lines.len(),
+                        stdout,
+                        stderr
+                    );
                 }
-                println!("  [PROVED QED / unsat] {} ({})", th.name, path.display());
+                println!("  [PROVED QED / {}x unsat] {} ({})", th.expected_queries, th.name, path.display());
             }
             println!("All {} formal invariants mathematically proved by Z3.", theorems.len());
         }
