@@ -250,6 +250,17 @@ fn ms_spec_batch_draft_enabled() -> bool {
     })
 }
 
+fn ms_spec_shared16_mode() -> usize {
+    static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("INKLING_MS_SHARED16")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(2)
+    })
+}
+
 fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
     static K_C2: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
     static K_C4: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
@@ -264,7 +275,12 @@ fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
     // R226e: Empirical win from Arm A (with short_pf_streak batch admission):
     // C>=6 routes directly to CUDA-graphed forward_multi_seq (BATCH C=8 199.1 tok/s),
     // lifting HTTP Conc C=8 from 136.6 -> 148.4 tok/s (+8.7%) with 0-ULP parity.
-    let def_hi = 0usize;
+    // R243: INKLING_MS_SHARED16=1/2 enables bounded T=16 unequal-width spec through C8 (adaptive only).
+    let def_hi = if ms_spec_shared16_mode() > 0 && ms_spec_adaptive_enabled() {
+        7usize
+    } else {
+        0usize
+    };
     if batch_size <= 2 {
         *K_C2.get_or_init(|| parse("INKLING_MS_SPEC_K_C2", 5))
     } else if batch_size <= 4 {
@@ -412,6 +428,173 @@ fn allocate_ms_spec_lengths_online(
         let l = choice[i][t][g] as usize;
         if l == 0 {
             return vec![1usize; b];
+        }
+        lens[i] = l;
+        let pg = prev_gt4[i][t][g] as usize;
+        t -= l;
+        g = pg;
+    }
+    lens
+}
+
+/// R243: Bounded T=16 shared-budget unequal-width verifier allocator for C2..=C8.
+/// Mode 1: top-survival marginal greedy fill up to `MAX_T=16` (Ferguson `compact_rows`-style)
+/// with `floor = 2` for `B <= 4` and `floor = 1` for `B >= 5`.
+/// Mode 2: exact DP constrained to `total <= 16` and same per-owner floor.
+fn allocate_ms_spec_lengths_shared16(
+    max_l: &[usize],
+    surv: &[&[f64]],
+    draft_cost_ms: f64,
+    lat_tracker: Option<&crate::online_budget::MultiSeqLatencyTracker>,
+    mode: usize,
+) -> Vec<usize> {
+    let b = max_l.len();
+    if b == 0 {
+        return Vec::new();
+    }
+    const MAX_T: usize = 16;
+    if b > MAX_T {
+        return vec![1usize; b];
+    }
+    let caps: Vec<usize> = max_l.iter().map(|&m| m.clamp(1, 8)).collect();
+    let min_floor = if b <= 4 { 2usize } else { 1usize };
+
+    if mode == 1 {
+        let mut lens: Vec<usize> = caps.iter().map(|&c| c.min(min_floor)).collect();
+        let mut used: usize = lens.iter().sum();
+        if used > MAX_T {
+            for l in lens.iter_mut().rev() {
+                while used > MAX_T && *l > 1 {
+                    *l -= 1;
+                    used -= 1;
+                }
+            }
+            return lens;
+        }
+        // R244 (Track C1 P2-2): Frontier max-heap avoids skipping higher non-monotone steps.
+        let mut any_valid = false;
+        let mut heap: std::collections::BinaryHeap<(u64, std::cmp::Reverse<usize>)> =
+            std::collections::BinaryHeap::with_capacity(b);
+        for i in 0..b {
+            if lens[i] < caps[i] {
+                let s = surv.get(i).and_then(|v| v.get(lens[i] - 1)).copied().unwrap_or(0.0);
+                if s.is_finite() && s > 0.0 {
+                    any_valid = true;
+                    heap.push((s.to_bits(), std::cmp::Reverse(i)));
+                }
+            }
+        }
+        if !any_valid {
+            let mut rem = MAX_T - used;
+            while rem > 0 {
+                let mut progressed = false;
+                for i in 0..b {
+                    if rem == 0 { break; }
+                    if lens[i] < caps[i] {
+                        lens[i] += 1;
+                        rem -= 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed { break; }
+            }
+            return lens;
+        }
+        while used < MAX_T {
+            let Some((_, std::cmp::Reverse(i))) = heap.pop() else {
+                break;
+            };
+            if lens[i] < caps[i] {
+                lens[i] += 1;
+                used += 1;
+                if lens[i] < caps[i] {
+                    let s = surv.get(i).and_then(|v| v.get(lens[i] - 1)).copied().unwrap_or(0.0);
+                    if s.is_finite() && s > 0.0 {
+                        heap.push((s.to_bits(), std::cmp::Reverse(i)));
+                    }
+                }
+            }
+        }
+        return lens;
+    }
+
+    let mins: Vec<usize> = caps.iter().map(|&c| c.min(min_floor)).collect();
+    let min_sum: usize = mins.iter().sum();
+    if min_sum > MAX_T {
+        return mins;
+    }
+    let mut dp = [[f64::NEG_INFINITY; 2]; MAX_T + 1];
+    dp[0][0] = 0.0;
+    let mut choice = vec![[[0u8; 2]; MAX_T + 1]; b];
+    let mut prev_gt4 = vec![[[0u8; 2]; MAX_T + 1]; b];
+    let mut rem_mins = vec![0usize; b];
+    for i in (0..b).rev() {
+        rem_mins[i] = if i + 1 < b { rem_mins[i + 1] + mins[i + 1] } else { 0 };
+    }
+
+    for i in 0..b {
+        let mut next = [[f64::NEG_INFINITY; 2]; MAX_T + 1];
+        let cap_i = caps[i];
+        let lo_i = mins[i];
+        let mut gain = [0.0f64; 9];
+        gain[1] = 1.0;
+        for l in 2..=cap_i {
+            let s = surv.get(i).and_then(|v| v.get(l - 2)).copied().unwrap_or(0.0);
+            let sv = if s.is_finite() && s > 0.0 { s } else { 0.0 };
+            gain[l] = gain[l - 1] + sv;
+        }
+        let rem_min = rem_mins[i];
+        for t in 0..=(MAX_T - rem_min) {
+            for gt4 in 0..2usize {
+                let cur = dp[t][gt4];
+                if !cur.is_finite() {
+                    continue;
+                }
+                let hi = cap_i.min(MAX_T - rem_min - t);
+                for l in lo_i..=hi {
+                    let nt = t + l;
+                    let ng = if gt4 != 0 || l > 4 { 1 } else { 0 };
+                    let nv = cur + gain[l];
+                    if nv > next[nt][ng] {
+                        next[nt][ng] = nv;
+                        choice[i][nt][ng] = l as u8;
+                        prev_gt4[i][nt][ng] = gt4 as u8;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+
+    let mut best_tps = f64::NEG_INFINITY;
+    let mut best_t = min_sum;
+    let mut best_g = 0usize;
+    for t in min_sum..=MAX_T {
+        for gt4 in 0..2usize {
+            let exp_acc = dp[t][gt4];
+            if !exp_acc.is_finite() {
+                continue;
+            }
+            let prior_v = ms_spec_est_verify_ms(t, gt4 != 0);
+            let est_v = lat_tracker
+                .map(|lt| lt.estimate(t, gt4 != 0, prior_v))
+                .unwrap_or(prior_v);
+            let tps = exp_acc / (draft_cost_ms + est_v);
+            if tps > best_tps {
+                best_tps = tps;
+                best_t = t;
+                best_g = gt4;
+            }
+        }
+    }
+
+    let mut lens = mins.clone();
+    let mut t = best_t;
+    let mut g = best_g;
+    for i in (0..b).rev() {
+        let l = choice[i][t][g] as usize;
+        if l == 0 {
+            return mins;
         }
         lens[i] = l;
         let pg = prev_gt4[i][t][g] as usize;
@@ -1856,7 +2039,7 @@ fn engine_worker(
                     let reserve_rest = b - 1 - i;
                     let max_t_here = 64usize.saturating_sub(i + reserve_rest).max(1);
                     let max_k_cap = if adaptive_spec && prefilling.is_empty() && !k_is_explicit {
-                        base_k.max(if b <= 4 { 7 } else { base_k })
+                        base_k.max(if b <= 4 || ms_spec_shared16_mode() > 0 { 7 } else { base_k })
                     } else {
                         base_k
                     };
@@ -1982,11 +2165,20 @@ fn engine_worker(
                     continue;
                 }
 
+                let shared16 = ms_spec_shared16_mode();
                 let chosen_ls = if adaptive_spec && prefilling.is_empty() && b >= 1 {
                     let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
                     static LONG_DP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let long_dp = *LONG_DP.get_or_init(|| std::env::var("INKLING_MS_LONG_DP").ok().as_deref() != Some("0"));
-                    if long_dp && step_items.iter().map(|it| it.pos).sum::<usize>() / b >= 4096 {
+                    if shared16 > 0 && b >= 2 {
+                        allocate_ms_spec_lengths_shared16(
+                            &max_ls,
+                            &surv_refs,
+                            draft_cost_ms,
+                            ms_lat_tracker.as_ref(),
+                            shared16,
+                        )
+                    } else if long_dp && step_items.iter().map(|it| it.pos).sum::<usize>() / b >= 4096 {
                         // R235a: Empirical 2-state (t, gt4) B=4 ~15.5K curve from r234b [MSKPROF]:
                         // verify(T, gt4) ≈ 35.5 + 4.25 * T + 8.5 * gt4 ms; draft ≈ 12.75 ms.
                         // R239 (INKLING_MS_LONG_DP_FIX=1): do not charge 12.75 ms when no neural draft ran.
@@ -4277,5 +4469,34 @@ mod tests {
         assert_eq!(lp2.len(), 1);
         assert_eq!(bytes_from_entries(&lp2), vis2.as_bytes());
         assert!((lp2[0]["logprob"].as_f64().unwrap() - (-0.4)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shared16_allocates_bounded_unequal_widths_c4_and_c8() {
+        let max8 = [8usize; 8];
+        let hi: [f64; 7] = [0.95, 0.90, 0.80, 0.60, 0.40, 0.20, 0.10];
+        let lo: [f64; 7] = [0.10, 0.05, 0.02, 0.01, 0.0, 0.0, 0.0];
+        let surv8: Vec<&[f64]> = vec![&hi, &hi, &lo, &lo, &lo, &lo, &lo, &lo];
+        let l8 = super::allocate_ms_spec_lengths_shared16(&max8, &surv8, 5.75, None, 1);
+        assert_eq!(l8.iter().sum::<usize>(), 16);
+        assert!(l8.iter().all(|&x| (1..=8).contains(&x)));
+        assert!(l8[0] >= 4 && l8[1] >= 4 && l8[2] == 1);
+
+        let max4 = [8usize; 4];
+        let surv4: Vec<&[f64]> = vec![&hi, &lo, &lo, &lo];
+        let l4 = super::allocate_ms_spec_lengths_shared16(&max4, &surv4, 3.95, None, 1);
+        assert_eq!(l4.iter().sum::<usize>(), 16);
+        assert!(l4.iter().all(|&x| (2..=8).contains(&x)));
+        assert!(l4[0] > l4[1]);
+
+        let l8_dp = super::allocate_ms_spec_lengths_shared16(&max8, &surv8, 5.75, None, 2);
+        assert!(l8_dp.iter().sum::<usize>() <= 16);
+        assert!(l8_dp.iter().all(|&x| (1..=8).contains(&x)));
+        assert!(l8_dp[0] >= l8_dp[2]);
+
+        let zeros: [f64; 7] = [0.0; 7];
+        let zsurv: Vec<&[f64]> = vec![&zeros; 8];
+        let lz = super::allocate_ms_spec_lengths_shared16(&max8, &zsurv, 5.75, None, 1);
+        assert_eq!(lz, vec![2usize; 8]);
     }
 }

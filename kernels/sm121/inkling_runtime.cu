@@ -2204,8 +2204,14 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     rt->tc_moe_scratch = inkling::tc_moe_small_scratch_create();
     {
         const char* env = getenv("INKLING_TC_MOE_MIN_M");
-        int min_m = (env && env[0]) ? atoi(env) : 48;
-        if (min_m < 1) min_m = 1;
+        int min_m = 48;
+        if (env && env[0]) {
+            char* end = nullptr;
+            long v = strtol(env, &end, 10);
+            if (end != env && *end == '\0' && v >= 1 && v <= 256) {
+                min_m = static_cast<int>(v);
+            }
+        }
         rt->tc_moe_min_m = min_m;
     }
     {
@@ -3640,13 +3646,18 @@ extern "C" int inkling_runtime_forward_batch(
     }
 
     if (compute_logits && out_argmax_host) {
-        cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
-            cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        }
+        cudaError_t ce = cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
+    }
+    if (rt->use_kv12s) {
+        if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
+        cudaError_t ce = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
+    }
+    if ((compute_logits && out_argmax_host) || rt->use_kv12s) {
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
         if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
-        if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
+        if (rt->use_kv12s && *rt->h_kv12_any_ovf != 0) return -20;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -4202,13 +4213,18 @@ extern "C" int inkling_runtime_forward_tree(
     }
 
     if (compute_logits && out_argmax_host) {
-        cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
-            cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-        }
+        cudaError_t ce = cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
+    }
+    if (rt->use_kv12s) {
+        if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
+        cudaError_t ce = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
+    }
+    if ((compute_logits && out_argmax_host) || rt->use_kv12s) {
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
         if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
-        if (rt->use_kv12s && rt->h_kv12_any_ovf && *rt->h_kv12_any_ovf != 0) return -20;
+        if (rt->use_kv12s && *rt->h_kv12_any_ovf != 0) return -20;
     }
     cudaError_t last_err = cudaGetLastError();
     if (last_err != cudaSuccess) return static_cast<int>(last_err);
@@ -4604,10 +4620,23 @@ struct RtScopedEv {
     }
 };
 
+static int pf_ctrl_window_rows() {
+    static const int w = []() {
+        const char* env = getenv("INKLING_PF_CTRL_WINDOW");
+        if (!env || !env[0]) return 0;
+        char* end = nullptr;
+        long v = strtol(env, &end, 10);
+        if (end == env || *end != '\0' || v <= 0) return 0;
+        return (v >= 32 && v <= 1024) ? static_cast<int>(v) : 96;
+    }();
+    return w;
+}
+
 static int pf_run_visit(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int pos_base, int visit, int phys, int pass_idx,
-    int active_slot, int seq_slot, int use_seq_bt, int& num_blocks
+    int active_slot, int seq_slot, int use_seq_bt, int& num_blocks,
+    int pass_bank_n = -1
 ) {
     const bool _prof = pf_prof_enabled();
     const auto& L = rt->layers[phys];
@@ -4648,6 +4677,57 @@ static int pf_run_visit(
             bx_k = pf->d_norm_k;
             bx_v = pf->d_norm_v;
         } else {
+            const int ctrl_win = pf_ctrl_window_rows();
+            const bool use_ctrl_win = (pass_idx > 0 && ctrl_win > 0 && pass_bank_n >= 0 && pass_bank_n <= 4 &&
+                                       phys > 0 && num_blocks <= 8 && !(ls && ls->loaded) &&
+                                       L.ctrl_down[0] && L.ctrl_down[1] && L.ctrl_down[2] &&
+                                       L.ctrl_fg[0] && L.ctrl_fg[1] && L.ctrl_fg[2] &&
+                                       pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg &&
+                                       !pf_legacy_dm_ctrl_enabled());
+            if (use_ctrl_win) {
+                // R243: End-to-end L2-resident loop controller window (msg[0..2] + dest + ctrl{K,V,Q} + norm).
+                // Working set at W=96: 5.0-6.75 MiB (100% resident in 24 MiB L2 vs ~576 MiB full-chunk!).
+                const int q_cnt = is_global ? 3 : 1;
+                const int c_ids[3] = {1, 2, 0};
+                const __nv_bfloat16* gammas[3] = {
+                    is_global ? L.k_input_norm : L.attn_norm,
+                    is_global ? L.v_input_norm : L.attn_norm,
+                    is_global ? L.q_input_norm : L.attn_norm,
+                };
+                for (int m0 = 0; m0 < M; m0 += ctrl_win) {
+                    int sm = (m0 + ctrl_win <= M) ? ctrl_win : (M - m0);
+                    launch_pf_depth_mix_multi_q_window(
+                        pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
+                        pass_bank_n, 0, 3, M, sm, m0, sm, rt->stream);
+                    launch_pf_depth_mix_multi_q_window(
+                        pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
+                        num_blocks, 0, q_cnt, M, sm, m0, sm, rt->stream);
+                    __nv_bfloat16* outs[3] = {
+                        pf->d_norm_k + (size_t)m0 * RT_HIDDEN,
+                        pf->d_norm_v + (size_t)m0 * RT_HIDDEN,
+                        pf->d_norm_q + (size_t)m0 * RT_HIDDEN,
+                    };
+                    for (int wi = 0; wi < 3; ++wi) {
+                        int ci = c_ids[wi];
+                        const float* cf = is_global
+                            ? (pf->d_mixed + (size_t)ci * sm * RT_HIDDEN)
+                            : pf->d_mixed;
+                        const float* mf = pf->d_msgs + (size_t)ci * sm * RT_HIDDEN;
+                        if (wi == 0 || is_global) {
+                            batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_in, sm);
+                        } else {
+                            pf_concat_norm_reuse_a_bf16_kernel<<<sm, 256, 0, rt->stream>>>(mf, pf->d_ctrl_in, sm);
+                        }
+                        rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                        if (rc != 0) return rc;
+                        rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                        if (rc != 0) return rc;
+                        apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gammas[wi], outs[wi], sm);
+                    }
+                }
+                bx_k = pf->d_norm_k;
+                bx_v = pf->d_norm_v;
+            } else {
             float* inp_q = pf->d_cur;
             float* inp_k = pf->d_cur;
             float* inp_v = pf->d_cur;
@@ -4734,6 +4814,7 @@ static int pf_run_visit(
                 batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(inp_v, L.v_input_norm, pf->d_norm_v, M, RT_HIDDEN);
                 bx_k = pf->d_norm_k;
                 bx_v = pf->d_norm_v;
+            }
             }
         }
     }
@@ -4911,17 +4992,41 @@ static int pf_run_visit(
                     pf->d_norm_q, num_blocks, M, RT_HIDDEN);
             }
         } else {
-            if (use_fast_dm) {
-                launch_pf_depth_mix_multi_q(
-                    pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
-                    num_blocks, 1, M, rt->stream);
+            const int ctrl_win = pf_ctrl_window_rows();
+            const int mlp_win = ctrl_win * 2;
+            if (ctrl_win > 0 && pass_bank_n >= 0 && pass_bank_n <= 4 && num_blocks <= 8 &&
+                !(ls && ls->loaded) && L.ctrl_down[3] && L.ctrl_fg[3] &&
+                pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg && !pf_legacy_dm_ctrl_enabled()) {
+                for (int m0 = 0; m0 < M; m0 += mlp_win) {
+                    int sm = (m0 + mlp_win <= M) ? mlp_win : (M - m0);
+                    launch_pf_depth_mix_multi_q_window(
+                        pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
+                        pass_bank_n, 3, 1, M, sm, m0, sm, rt->stream);
+                    launch_pf_depth_mix_multi_q_window(
+                        pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                        num_blocks, 0, 1, M, sm, m0, sm, rt->stream);
+                    batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(
+                        pf->d_mixed, pf->d_msgs, pf->d_ctrl_in, sm);
+                    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[3], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                    if (rc != 0) return rc;
+                    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[3], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                    if (rc != 0) return rc;
+                    apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(
+                        pf->d_mixed, pf->d_msgs, pf->d_ctrl_fg, L.mlp_norm, pf->d_norm_q + (size_t)m0 * RT_HIDDEN, sm);
+                }
             } else {
-                batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
-                    pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
-                    num_blocks, 1, M, RT_HIDDEN);
+                if (use_fast_dm) {
+                    launch_pf_depth_mix_multi_q(
+                        pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                        num_blocks, 1, M, rt->stream);
+                } else {
+                    batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
+                        pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                        num_blocks, 1, M, RT_HIDDEN);
+                }
+                rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 3, active_slot, pf->d_mixed, pf->d_msgs + (size_t)3 * M * RT_HIDDEN, L.mlp_norm, pf->d_norm_q, pf->d_mixed + (size_t)M * RT_HIDDEN);
+                if (rc != 0) return rc;
             }
-            rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 3, active_slot, pf->d_mixed, pf->d_msgs + (size_t)3 * M * RT_HIDDEN, L.mlp_norm, pf->d_norm_q, pf->d_mixed + (size_t)M * RT_HIDDEN);
-            if (rc != 0) return rc;
         }
     }
 
@@ -5036,10 +5141,18 @@ static int prefill_chunk_impl(
             cudaMemcpyAsync(pf->d_blocks, pf->d_prelude_blk, (size_t)prelude_nblk * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
             num_blocks = prelude_nblk;
         }
+        const int ctrl_win_outer = pf_ctrl_window_rows();
+        const LoraSlotGpu* ls_outer = (adapter_slot >= 0) ? &rt->lora_slots[adapter_slot] : nullptr;
         for (int ip = 6; ip < 18; ++ip) {
-            if (pass > 0) {
+            const auto& L_ip = rt->layers[ip];
+            const bool skip_outer_msgs = (pass > 0 && ctrl_win_outer > 0 && bank_n >= 0 && bank_n <= 4 &&
+                                          num_blocks <= 7 && !(ls_outer && ls_outer->loaded) &&
+                                          L_ip.ctrl_down[0] && L_ip.ctrl_down[1] && L_ip.ctrl_down[2] && L_ip.ctrl_down[3] &&
+                                          L_ip.ctrl_fg[0] && L_ip.ctrl_fg[1] && L_ip.ctrl_fg[2] && L_ip.ctrl_fg[3] &&
+                                          pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg && !pf_legacy_dm_ctrl_enabled());
+            if (pass > 0 && !skip_outer_msgs) {
                 RtScopedEv _t(_prof, rt->stream, PFP_DM_CTRL_NORM_ATTN);
-                if (!pf_legacy_dm_ctrl_enabled() && bank_n <= 8) {
+                if (!pf_legacy_dm_ctrl_enabled() && bank_n <= 4) {
                     launch_pf_depth_mix_multi_q(
                         pf->d_bank, pf->d_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
                         bank_n, 4, M, rt->stream);
@@ -5049,7 +5162,8 @@ static int prefill_chunk_impl(
                         bank_n, 4, M, RT_HIDDEN);
                 }
             }
-            rc = pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, seq_slot, use_seq_bt, num_blocks);
+            rc = pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, seq_slot, use_seq_bt, num_blocks,
+                              skip_outer_msgs ? bank_n : -1);
             if (rc != 0) return rc;
         }
     }
@@ -5123,7 +5237,8 @@ static int prefill_chunk_impl(
             cudaGetLastError();
         }
     }
-    if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf && (out_logprobs_host || use_seq_bt)) {
+    if (rt->use_kv12s) {
+        if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
         cudaError_t cpy_e = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
         if (cpy_e != cudaSuccess) return static_cast<int>(cpy_e);
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
@@ -5518,7 +5633,8 @@ extern "C" int inkling_runtime_prefill_short_batch(
             cudaGetLastError();
         }
     }
-    if (rt->use_kv12s && rt->d_kv12_any_ovf && rt->h_kv12_any_ovf) {
+    if (rt->use_kv12s) {
+        if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
         cudaError_t cpy_e = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
         if (cpy_e != cudaSuccess) return static_cast<int>(cpy_e);
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
@@ -6077,11 +6193,13 @@ extern "C" int inkling_runtime_forward_multi_seq(
     if (do_logits) {
         cudaError_t d2h_err = cudaMemcpyAsync(out_argmax_host, rt->d_b_argmax_out, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
         if (d2h_err != cudaSuccess) return static_cast<int>(d2h_err);
-        if (rt->use_kv12s) {
-            if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
-            d2h_err = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
-            if (d2h_err != cudaSuccess) return static_cast<int>(d2h_err);
-        }
+    }
+    if (rt->use_kv12s) {
+        if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
+        cudaError_t d2h_err = cudaMemcpyAsync(rt->h_kv12_any_ovf, rt->d_kv12_any_ovf, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (d2h_err != cudaSuccess) return static_cast<int>(d2h_err);
+    }
+    if (do_logits || rt->use_kv12s) {
         cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
         if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
         if (rt->use_kv12s && *rt->h_kv12_any_ovf != 0) return -20;

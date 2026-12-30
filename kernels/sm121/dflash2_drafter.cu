@@ -2371,7 +2371,8 @@ __device__ __forceinline__ void d5_select_step_f32_body(
     const __nv_bfloat16* __restrict__ succ_cb, // [201024, 256] BF16
     float softcap,
     int anchor_tok,
-    int M, int vocab_valid
+    int M, int vocab_valid,
+    float sel_scale = 1.0f
 ) {
     int tid = threadIdx.x; // 256
     int warp = tid >> 5;
@@ -2407,13 +2408,15 @@ __device__ __forceinline__ void d5_select_step_f32_body(
                 continue;
             }
             float dot = 0.0f;
-            const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int r = lane + k * 32;
-                dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+            if (sel_scale != 0.0f) {
+                const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int r = lane + k * 32;
+                    dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+                }
+                dot = d_warp_sum(dot) * sel_scale;
             }
-            dot = d_warp_sum(dot);
             if (lane == 0) {
                 float score = top_vals[p * 16 + j] + dot;
                 if (softcap > 0.0f && isfinite(score)) {
@@ -2472,6 +2475,18 @@ __global__ void d5_select_step_f32_kernel(
         top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap, anchor_tok, M, vocab_valid);
 }
 
+static float d5_sel_scale() {
+    static const float s = []() {
+        const char* ev = getenv("INKLING_DFLASH2_SEL_SCALE");
+        if (!ev || !ev[0]) return 1.0f;
+        char* end = nullptr;
+        float v = strtof(ev, &end);
+        if (end == ev || *end != '\0' || !isfinite(v)) return 1.0f;
+        return (v < 0.0f) ? 0.0f : ((v > 2.0f) ? 2.0f : v);
+    }();
+    return s;
+}
+
 __global__ void d5_select_step_f32_dyn_kernel(
     D5DraftOutput* __restrict__ out,
     const int32_t* __restrict__ top_ids,       // [M, 16]
@@ -2481,11 +2496,12 @@ __global__ void d5_select_step_f32_dyn_kernel(
     const __nv_bfloat16* __restrict__ succ_cb, // [201024, 256] BF16
     float softcap,
     const D5DraftDynState* __restrict__ d_state,
-    int M, int vocab_valid
+    int M, int vocab_valid,
+    float sel_scale
 ) {
     d5_select_step_f32_body(
         out->tokens, &out->mean_margin, out->pos_probs, out->pos_margins,
-        top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap, d_state->anchor_tok, M, vocab_valid);
+        top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap, d_state->anchor_tok, M, vocab_valid, sel_scale);
 }
 
 // ---------------------------------------------------------------------------
@@ -3433,7 +3449,7 @@ static void d5_emit_draft_graph_body(
         df->d_v5_out,
         df->v5_topk_ids, df->v5_topk_vals,
         df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
-        df->v5_softcap, df->d_v5_state, D5_DRAFT_POS, D_FULL_VOCAB);
+        df->v5_softcap, df->d_v5_state, D5_DRAFT_POS, D_FULL_VOCAB, d5_sel_scale());
 }
 
 // R222: Draft 7 speculative tokens for sequence `seq_slot` (ms_mode=0 for solo, 1 for multi-seq partitioned)
@@ -4364,7 +4380,8 @@ __global__ void d5_select_step_f32_batch_kernel(
     const __nv_bfloat16* __restrict__ succ_cb,
     float softcap,
     const D5DraftDynState* __restrict__ d_b_state,
-    int M, int vocab_valid
+    int M, int vocab_valid,
+    float sel_scale
 ) {
     int b = blockIdx.x;
     D5DraftOutput* out = outs + b;
@@ -4373,7 +4390,7 @@ __global__ void d5_select_step_f32_batch_kernel(
         top_ids + (size_t)b * M * D5_SEL_TOPK,
         top_vals + (size_t)b * M * D5_SEL_TOPK,
         h_proj + (size_t)b * M * D5_SEL_RANK,
-        pred_cb, succ_cb, softcap, d_b_state[b].anchor_tok, M, vocab_valid);
+        pred_cb, succ_cb, softcap, d_b_state[b].anchor_tok, M, vocab_valid, sel_scale);
 }
 
 static void d5_emit_draft_batch_graph_body(
@@ -4530,7 +4547,7 @@ static void d5_emit_draft_batch_graph_body(
     launch_dense_gemm_bf16(df->b_h_draft, df->v5_sel_hidden_proj, df->b_h_proj, MD_tot, D5_SEL_RANK, D5_HIDDEN, 1, stream);
     d5_select_step_f32_batch_kernel<<<B, 256, 0, stream>>>(
         df->d_b_out, df->b_topk_ids, df->b_topk_vals, df->b_h_proj,
-        df->v5_sel_pred_cb, df->v5_sel_succ_cb, df->v5_softcap, df->d_b_state, D5_DRAFT_POS, D_FULL_VOCAB);
+        df->v5_sel_pred_cb, df->v5_sel_succ_cb, df->v5_softcap, df->d_b_state, D5_DRAFT_POS, D_FULL_VOCAB, d5_sel_scale());
     if (do_kprof) {
         cudaEventRecord(ev[3], stream);
         cudaEventSynchronize(ev[3]);

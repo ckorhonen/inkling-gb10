@@ -1,0 +1,18 @@
+; Theorem 28 Premise Satisfiability Check (expected result: sat)
+(set-logic QF_LIA)
+
+(define-const PF_MAX Int 8192)
+(declare-const raw_w Int)
+(declare-const M Int)
+(declare-const m0 Int)
+(declare-const phys Int)
+(declare-const num_blocks_in Int)
+(declare-const is_global Bool)
+(declare-const is_mlp Bool)
+
+(assert (> raw_w 0))
+(assert (and (>= M 1) (<= M PF_MAX)))
+(assert (and (>= m0 0) (< m0 M)))
+(assert (and (>= phys 6) (<= phys 17)))
+(assert (and (>= num_blocks_in 0) (<= num_blocks_in 7)))
+(check-sat)

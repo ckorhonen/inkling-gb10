@@ -1312,6 +1312,9 @@ impl RollingSuffixMatcher {
         use_depth: bool,
         use_relax: bool,
     ) -> Option<([u32; MAX_SAM_VERIFY_M], usize)> {
+        if max_cont == 0 {
+            return None;
+        }
         let hlen = history.len();
         let min_cont = if use_relax && max_cont < 7 {
             2.min(max_cont)

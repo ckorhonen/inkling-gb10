@@ -5612,7 +5612,7 @@ __device__ __forceinline__ float pf_ex2f(float x) {
     return r;
 }
 
-template <bool IS_SWA, bool SKIP_ONE = false>
+template <bool IS_SWA, bool SKIP_ONE = false, bool FORCE_FAR = false>
 __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     const uint32_t (&q_reg)[8][4],
     const __nv_bfloat16 (*s_k)[PF_FA2_STRIDE],
@@ -5674,6 +5674,20 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
         // 2. Log2-scaled scores + rel_bias + causal/SWA-1024 masking (no valid[] bool arrays!)
         float tile_m0 = -INFINITY;
         float tile_m1 = -INFINITY;
+        if constexpr (FORCE_FAR) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float sc0 = fmaf(s_acc[c][j], inv_sqrt_d_log2, neg_sink0_log2);
+                    float sc1 = fmaf(s_acc[c][2 + j], inv_sqrt_d_log2, neg_sink1_log2);
+                    s_acc[c][j] = sc0;
+                    s_acc[c][2 + j] = sc1;
+                    tile_m0 = fmaxf(tile_m0, sc0);
+                    tile_m1 = fmaxf(tile_m1, sc1);
+                }
+            }
+        } else {
         bool all_far = (!IS_SWA) && (sub_len == 32) && (m_base + 15 < M)
                     && ((pos_base + m_base) - (sub_t_base + 31) >= 1024);
         if (all_far) {
@@ -5720,6 +5734,7 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
                     }
                 }
             }
+        }
         }
 
         tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xFFFFFFFFu, tile_m0, 1));
@@ -5801,7 +5816,7 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     }
 }
 
-template <bool IS_SWA, bool TILED, bool SKIP_ONE = false, bool ONE_BAR = false>
+template <bool IS_SWA, bool TILED, bool SKIP_ONE = false, bool ONE_BAR = false, bool SPLIT_FAR = false>
 __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ r_cur,
@@ -5931,6 +5946,62 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
         pf_fa2_cp_async_commit();
 
         if constexpr (ONE_BAR) {
+            if constexpr (!IS_SWA && SPLIT_FAR) {
+                // R243: Compile-time ALL_FAR loop for distant full 64-key tiles (exact forward order!).
+                const bool cta_full_q = (blk_q_start + PF_FA_Q_BLK <= M);
+                bool finished_all = false;
+                while (cta_full_q) {
+                    int t_base = TILED ? (k_start + cur_tb) : cur_tb;
+                    if (cur_tl != PF_FA2_KV_BLK || ((pos_base + blk_q_start) - (t_base + 63) < 1024)) {
+                        break;
+                    }
+                    pf_fa2_cp_async_wait<0>();
+                    __syncthreads();
+                    int nxt_pg = cur_pg, nxt_tb = cur_tb, nxt_tl = 0;
+                    bool has_nxt = pf_fa2_advance_tile(nxt_pg, nxt_tb, nxt_tl, loop_start, local_end_max, p_last);
+                    if (has_nxt) {
+                        pf_fa2_load_kv_async<false>(s_k[buf ^ 1], s_v[buf ^ 1], k_cache, v_cache, TILED ? nullptr : block_table, kvh, nxt_pg, nxt_tb, nxt_tl);
+                        pf_fa2_cp_async_commit();
+                    }
+                    if (warp_active) {
+                        pf_fa2_compute_tile_tc<false, SKIP_ONE, true>(
+                            q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                            m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                            cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                            m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                    }
+                    if (!has_nxt) { finished_all = true; break; }
+                    cur_pg = nxt_pg;
+                    cur_tb = nxt_tb;
+                    cur_tl = nxt_tl;
+                    buf ^= 1;
+                }
+                while (!finished_all) {
+                    pf_fa2_cp_async_wait<0>();
+                    __syncthreads();
+                    int nxt_pg = cur_pg, nxt_tb = cur_tb, nxt_tl = 0;
+                    bool has_nxt = pf_fa2_advance_tile(nxt_pg, nxt_tb, nxt_tl, loop_start, local_end_max, p_last);
+                    if (has_nxt) {
+                        pf_fa2_load_kv_async<false>(s_k[buf ^ 1], s_v[buf ^ 1], k_cache, v_cache, TILED ? nullptr : block_table, kvh, nxt_pg, nxt_tb, nxt_tl);
+                        pf_fa2_cp_async_commit();
+                    }
+                    if (warp_active) {
+                        int t_base = TILED ? (k_start + cur_tb) : cur_tb;
+                        if (t_base <= (pos_base + min(M - 1, m_base + 15))) {
+                            pf_fa2_compute_tile_tc<false, SKIP_ONE, false>(
+                                q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                                m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                                cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        }
+                    }
+                    if (!has_nxt) break;
+                    cur_pg = nxt_pg;
+                    cur_tb = nxt_tb;
+                    cur_tl = nxt_tl;
+                    buf ^= 1;
+                }
+            } else {
             while (true) {
                 pf_fa2_cp_async_wait<0>();
                 __syncthreads();
@@ -5956,6 +6027,7 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
                 cur_tb = nxt_tb;
                 cur_tl = nxt_tl;
                 buf ^= 1;
+            }
             }
         } else {
             while (true) {
@@ -6031,6 +6103,14 @@ static bool pf_fa2_1bar_enabled() {
     return enabled;
 }
 
+static bool pf_fa2_split_far_enabled() {
+    static const bool enabled = []() {
+        const char* ev = getenv("INKLING_PF_FA2_SPLIT_FAR");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    return enabled;
+}
+
 static void pf_fa2_ensure_smem() {
     static std::atomic<int> state{0};
     if (state.load(std::memory_order_acquire) == 1) return;
@@ -6046,6 +6126,8 @@ static void pf_fa2_ensure_smem() {
         reg(pf_causal_attn_bf16_tc_fast_kernel<false, true, true, false>),
         reg(pf_causal_attn_bf16_tc_fast_kernel<false, false, true, true>),
         reg(pf_causal_attn_bf16_tc_fast_kernel<false, true, true, true>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, false, true, true, true>),
+        reg(pf_causal_attn_bf16_tc_fast_kernel<false, true, true, true, true>),
     };
     bool ok = true;
     for (cudaError_t e : errs) if (e != cudaSuccess) ok = false;
@@ -6081,7 +6163,11 @@ void launch_pf_attn_bf16(
                     pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
             }
         } else if (pf_fa2_skip_one_enabled()) {
-            if (one_bar) {
+            if (one_bar && pf_fa2_split_far_enabled()) {
+                pf_causal_attn_bf16_tc_fast_kernel<false, false, true, true, true><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                    q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
+                    pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            } else if (one_bar) {
                 pf_causal_attn_bf16_tc_fast_kernel<false, false, true, true><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
                     q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
                     pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
@@ -6372,7 +6458,13 @@ void launch_pf_attn_kv12s_gathered(
                     if (!pf_fa_legacy_enabled()) {
                         pf_fa2_ensure_smem();
                         if (pf_fa2_skip_one_enabled()) {
-                            if (pf_fa2_1bar_enabled()) {
+                            if (pf_fa2_1bar_enabled() && pf_fa2_split_far_enabled()) {
+                                pf_causal_attn_bf16_tc_fast_kernel<false, true, true, true, true><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
+                                    q, r_cur, rel_proj_t, sinks,
+                                    pf->d_g_kv_k, pf->d_g_kv_v, nullptr,
+                                    pos_base, M, k_start, k_len, is_first, is_last,
+                                    pf->d_g_fa_o, pf->d_g_fa_m, pf->d_g_fa_l, out, gate);
+                            } else if (pf_fa2_1bar_enabled()) {
                                 pf_causal_attn_bf16_tc_fast_kernel<false, true, true, true><<<qgrid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
                                     q, r_cur, rel_proj_t, sinks,
                                     pf->d_g_kv_k, pf->d_g_kv_v, nullptr,
@@ -6883,6 +6975,135 @@ void launch_pf_depth_mix_multi_q_rmsnorm_bf16(
         default: break;
     }
     #undef DISPATCH_DMR
+}
+
+// R243: Strided windowed multi-Q DepthMix (keeps msg/mixed planes inside 24 MiB L2!).
+template <int B_CONST>
+__global__ __launch_bounds__(576, 2) void pf_depth_mix_multi_q_window_kernel(
+    const float* __restrict__ block_stack, // [B_CONST, src_stride_M, 2304]
+    const float* __restrict__ cur,         // [src_stride_M, 2304]
+    const float* __restrict__ queries,     // [q_start + Q, 2304]
+    float* __restrict__ dst_f32,           // [Q, dst_stride_M, 2304]
+    int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows
+) {
+    int local_m = blockIdx.x;
+    if (local_m >= rows) return;
+    int m = row_off + local_m;
+    int tid = threadIdx.x; // 0..575
+    int wid = tid >> 5;    // 0..17
+    int lane = tid & 31;
+    constexpr int H = PF_HIDDEN;      // 2304
+    constexpr int H4 = PF_HIDDEN / 4; // 576
+    constexpr float RMS_EPS = 1e-6f;
+    constexpr int BV_N = (B_CONST > 0) ? B_CONST : 1;
+
+    const float4* cur4 = reinterpret_cast<const float4*>(cur + (size_t)m * H);
+    const float4* stack4 = reinterpret_cast<const float4*>(block_stack);
+    size_t m_off4 = (size_t)m * (size_t)H4;
+    size_t b_stride4 = (size_t)src_stride_M * (size_t)H4;
+
+    float4 cv = cur4[tid];
+    float cur_sq = cv.x * cv.x + cv.y * cv.y + cv.z * cv.z + cv.w * cv.w;
+    float4 bv[BV_N];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) {
+        bv[b] = stack4[(size_t)b * b_stride4 + m_off4 + (size_t)tid];
+    }
+
+    __shared__ float s_warp[18][B_CONST + 2];
+    __shared__ float s_w[B_CONST + 1];
+    __shared__ float s_inv_rms;
+
+    float sq_w = pf_dm_warp_sum(cur_sq);
+    if (lane == 0) s_warp[wid][B_CONST + 1] = sq_w;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 18; ++w) tot += s_warp[w][B_CONST + 1];
+        s_inv_rms = rsqrtf(tot / (float)H + RMS_EPS);
+    }
+    __syncthreads();
+    float inv_rms = s_inv_rms;
+    float inv_sqrt_d = rsqrtf((float)H);
+
+    for (int q = 0; q < Q; ++q) {
+        float4 qv = __ldg(reinterpret_cast<const float4*>(queries + (size_t)(q_start + q) * H) + tid);
+        float d_cur = cv.x * qv.x + cv.y * qv.y + cv.z * qv.z + cv.w * qv.w;
+        float dw = pf_dm_warp_sum(d_cur);
+        if (lane == 0) s_warp[wid][B_CONST] = dw;
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            float db = bv[b].x * qv.x + bv[b].y * qv.y + bv[b].z * qv.z + bv[b].w * qv.w;
+            float bw = pf_dm_warp_sum(db);
+            if (lane == 0) s_warp[wid][b] = bw;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float max_s = -INFINITY;
+            #pragma unroll
+            for (int b = 0; b < B_CONST; ++b) {
+                float acc = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 18; ++w) acc += s_warp[w][b];
+                s_w[b] = acc * inv_sqrt_d;
+                max_s = fmaxf(max_s, s_w[b]);
+            }
+            float acc_c = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 18; ++w) acc_c += s_warp[w][B_CONST];
+            s_w[B_CONST] = acc_c * inv_rms * inv_sqrt_d;
+            max_s = fmaxf(max_s, s_w[B_CONST]);
+            float sum_e = 0.0f;
+            #pragma unroll
+            for (int b = 0; b <= B_CONST; ++b) {
+                s_w[b] = expf(s_w[b] - max_s);
+                sum_e += s_w[b];
+            }
+            float inv_e = 1.0f / sum_e;
+            #pragma unroll
+            for (int b = 0; b <= B_CONST; ++b) s_w[b] *= inv_e;
+        }
+        __syncthreads();
+
+        float w_cur = inv_rms * s_w[B_CONST];
+        float4 acc = make_float4(cv.x * w_cur, cv.y * w_cur, cv.z * w_cur, cv.w * w_cur);
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            float wb = s_w[b];
+            acc.x = fmaf(bv[b].x, wb, acc.x);
+            acc.y = fmaf(bv[b].y, wb, acc.y);
+            acc.z = fmaf(bv[b].z, wb, acc.z);
+            acc.w = fmaf(bv[b].w, wb, acc.w);
+        }
+        reinterpret_cast<float4*>(dst_f32 + ((size_t)q * dst_stride_M + local_m) * H)[tid] = acc;
+        if (q + 1 < Q) __syncthreads();
+    }
+}
+
+void launch_pf_depth_mix_multi_q_window(
+    const float* block_stack, const float* cur, const float* queries,
+    float* dst_f32, int B, int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || Q <= 0 || B < 0 || B > 8) return;
+    #define DISPATCH_DMW(BC) pf_depth_mix_multi_q_window_kernel<BC><<<rows, 576, 0, stream>>>( \
+        block_stack, cur, queries, dst_f32, q_start, Q, src_stride_M, dst_stride_M, row_off, rows)
+    switch (B) {
+        case 0: DISPATCH_DMW(0); break;
+        case 1: DISPATCH_DMW(1); break;
+        case 2: DISPATCH_DMW(2); break;
+        case 3: DISPATCH_DMW(3); break;
+        case 4: DISPATCH_DMW(4); break;
+        case 5: DISPATCH_DMW(5); break;
+        case 6: DISPATCH_DMW(6); break;
+        case 7: DISPATCH_DMW(7); break;
+        case 8: DISPATCH_DMW(8); break;
+        default: break;
+    }
+    #undef DISPATCH_DMW
 }
 
 void launch_pf_fused_ctrl_full_rmsnorm_bf16(

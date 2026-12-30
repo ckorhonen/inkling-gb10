@@ -1,0 +1,20 @@
+; Theorem 29 Premise Satisfiability Check (expected result: sat)
+(set-logic QF_LIA)
+
+(define-const PF_FA_Q_BLK Int 64)
+(define-const PF_FA2_KV_BLK Int 64)
+
+(declare-const M Int)
+(declare-const pos_base Int)
+(declare-const q_blk Int)
+(declare-const t_base Int)
+(declare-const cur_tl Int)
+
+(assert (and (>= M 64) (<= M 8192)))
+(assert (and (>= pos_base 0) (<= pos_base 1048576)))
+(assert (and (>= q_blk 0) (< (* q_blk PF_FA_Q_BLK) M)))
+(assert (and (>= t_base 0) (<= t_base 1048576)))
+(assert (= cur_tl PF_FA2_KV_BLK))
+(assert (<= (+ (* q_blk PF_FA_Q_BLK) PF_FA_Q_BLK) M))
+(assert (>= (- (+ pos_base (* q_blk PF_FA_Q_BLK)) (+ t_base 63)) 1024))
+(check-sat)

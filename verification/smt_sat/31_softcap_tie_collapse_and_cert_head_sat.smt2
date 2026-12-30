@@ -1,0 +1,13 @@
+; Theorem 31 Premise Satisfiability Check (expected result: sat)
+(set-logic QF_LIRA)
+
+(declare-const s_a Real)
+(declare-const s_b Real)
+(declare-const ia Int)
+(declare-const ib Int)
+(assert (not (= ia ib)))
+(assert (>= s_a (- 30.0)))
+(assert (<= s_a 30.0))
+(assert (>= s_b (- 30.0)))
+(assert (<= s_b 30.0))
+(check-sat)

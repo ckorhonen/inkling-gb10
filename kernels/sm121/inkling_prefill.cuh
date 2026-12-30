@@ -257,6 +257,12 @@ void launch_pf_depth_mix_multi_q_rmsnorm_bf16(
     __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2,
     int B, int Q, int M, cudaStream_t stream);
 
+void launch_pf_depth_mix_multi_q_window(
+    const float* block_stack, const float* cur, const float* queries,
+    float* dst_f32, int B, int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows,
+    cudaStream_t stream);
+
 void launch_pf_fused_ctrl_full_rmsnorm_bf16(
     const float* cur_f32, const float* msg_f32,
     const __nv_bfloat16* w_down, const __nv_bfloat16* w_fg,

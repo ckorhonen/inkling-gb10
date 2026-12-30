@@ -1,0 +1,11 @@
+; Theorem 32 Premise Satisfiability Check (expected result: sat)
+(set-logic QF_NRA)
+
+(declare-const rm Real)
+(declare-const bmax Real)
+(declare-const mae4 Real)
+(declare-const mae6 Real)
+(assert (> rm 0.0))
+(assert (and (>= bmax 0.0) (<= bmax rm)))
+(assert (and (>= mae4 0.0) (>= mae6 0.0)))
+(check-sat)
