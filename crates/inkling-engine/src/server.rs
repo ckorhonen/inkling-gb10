@@ -1619,16 +1619,19 @@ fn engine_worker(
                     eprintln!("[WORKER] FATAL: reset_kv failed: {}", e);
                     return;
                 }
+                clean_after_reset = [false; 16];
                 sched.reset_if_empty();
                 ran_multiseq = false;
             }
             if !coalesce_deadline.is_some_and(|d| !pending_gen.is_empty() && Instant::now() >= d) {
                 if let Some((pids, slot, reply_tx)) = pending_lp.pop_front() {
+                    clean_after_reset[0] = false;
                     let res = rt.score_prompt_logprobs(&pids, slot);
                     let _ = reply_tx.send(res);
                     continue;
                 }
                 if let Some((pids, max_toks, slot, ignore_eos, top_k, reply_tx)) = pending_chat_lp.pop_front() {
+                    clean_after_reset[0] = false;
                     let res = rt.generate_chat_greedy_with_logprobs(&pids, max_toks, slot, ignore_eos, top_k);
                     let _ = reply_tx.send(res);
                     continue;
@@ -1680,6 +1683,8 @@ fn engine_worker(
             && pending_gen.front().is_some_and(|j| j.vision.is_none())
         {
             let job = pending_gen.pop_front().unwrap();
+            // Solo path owns slot 0 directly; invalidate its clean bit so promotion/reuse resets cleanly.
+            clean_after_reset[0] = false;
             let event_tx = job.event_tx.clone();
             let closed_tok = Arc::clone(&job.client_closed);
             let mut client_ok = true;
@@ -2632,12 +2637,12 @@ fn engine_worker(
                 let last_pos: Vec<usize> = batch_pfs.iter().map(|pf| pf.prompt_ids.len() - 1).collect();
                 let last_aslots: Vec<i32> = vec![-1; batch_cnt];
                 let mut first_argmax = vec![0u32; batch_cnt];
-                let final_res = if want_short_dflash {
+                let final_res = if use_ms_spec {
                     let s0: Vec<usize> = (0..batch_cnt).collect();
                     let l1: Vec<usize> = vec![1; batch_cnt];
                     rt.gpu
                         .forward_multi_seq_spec(&last_toks, &sslots, &s0, &l1, &last_pos, &last_aslots, true, Some(&mut first_argmax))
-                        .and_then(|_| rt.gpu.commit_multi_seq_spec(&l1, true))
+                        .and_then(|_| rt.gpu.commit_multi_seq_spec(&l1, want_short_dflash))
                 } else {
                     rt.gpu.forward_multi_seq(&last_toks, &sslots, &last_pos, &last_aslots, true, Some(&mut first_argmax))
                 };
@@ -3219,8 +3224,12 @@ where
             }
         } else if saw_reasoning {
             pending_vis.clear();
-        } else {
+        } else if td.is_empty() || !parser.pending.is_empty() {
+            // Retain only tokens whose bytes remain buffered (split UTF-8 in decoder or literal '<' prefix in parser).
             pending_vis.push_back(tr);
+        } else {
+            // Fully consumed control/tool marker produced no visible bytes; never steal the next visible token's bytes.
+            pending_vis.clear();
         }
     }
     let stopped_marker = parser.hit_stop_marker();
@@ -4644,6 +4653,28 @@ mod tests {
         assert_eq!(bytes_from_entries(&lp5), vis5.as_bytes());
         assert!((lp5[0]["logprob"].as_f64().unwrap() - (-0.35)).abs() < 1e-12);
         assert!((lp5[1]["logprob"].as_f64().unwrap() - (-0.45)).abs() < 1e-12);
+
+        // Case 6: standalone <|content_text|> marker must NOT steal the next visible token's bytes
+        let traces6 = vec![mk_tr(30, -0.55), mk_tr(31, -0.10)];
+        let (_rc6, vis6, lp6, _s6) = super::assemble_chat_logprobs_with(
+            &traces6,
+            |opt_tid| match opt_tid {
+                Some(30) => "<|content_text|>".to_string(),
+                Some(31) => "Hi".to_string(),
+                _ => String::new(),
+            },
+            super::InklingStreamParser::new_in_text(false),
+            |tid| match tid {
+                30 => ("<|content_text|>".to_string(), b"<|content_text|>".to_vec()),
+                31 => ("Hi".to_string(), b"Hi".to_vec()),
+                _ => (String::new(), Vec::new()),
+            },
+        );
+        assert_eq!(vis6, "Hi");
+        assert_eq!(lp6.len(), 1);
+        assert_eq!(lp6[0]["token"].as_str().unwrap(), "Hi");
+        assert_eq!(bytes_from_entries(&lp6), vis6.as_bytes());
+        assert!((lp6[0]["logprob"].as_f64().unwrap() - (-0.10)).abs() < 1e-12);
     }
 
     #[test]

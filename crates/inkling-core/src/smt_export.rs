@@ -1877,7 +1877,7 @@ const SMT_LONG_DP_AND_ROUTE_PROF: &str = r#"; Theorem 25: 2-State (t, gt4) LONG_
 (assert (and (>= l 1) (<= l 8)))
 (assert (<= (+ t l) 32))
 (assert (and (>= M 1) (<= M 64)))
-(assert (and (>= k 0) (<= k 12)))
+(assert (and (>= k 0) (<= k 13)))
 
 (define-fun t_next () Int (+ t l))
 (define-fun g_next () Bool (or g (> l 4)))

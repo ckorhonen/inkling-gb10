@@ -2259,20 +2259,29 @@ extern "C" int inkling_runtime_reset_kv(void* handle) {
         if (bt_err != cudaSuccess) return static_cast<int>(bt_err);
     }
     for (int v = 0; v < RT_VISITS; ++v) {
-        cudaMemsetAsync(rt->sconv_state[v], 0, (size_t)rt->max_seqs * RT_SCONV_CH * 3 * sizeof(float), rt->stream);
+        cudaError_t me = cudaMemsetAsync(rt->sconv_state[v], 0, (size_t)rt->max_seqs * RT_SCONV_CH * 3 * sizeof(float), rt->stream);
+        if (me != cudaSuccess) return static_cast<int>(me);
     }
     if (rt->use_kv12s) {
         for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
-            cudaMemsetAsync(rt->global_k_kv12_spill_cnt[g], 0, sizeof(int32_t), rt->stream);
-            cudaMemsetAsync(rt->global_k_kv12_spill_cnt_snap[g], 0, sizeof(int32_t), rt->stream);
-            cudaMemsetAsync(rt->global_k_kv12_spill_ovf[g], 0, sizeof(int32_t), rt->stream);
-            cudaMemsetAsync(rt->global_v_kv12_spill_cnt[g], 0, sizeof(int32_t), rt->stream);
-            cudaMemsetAsync(rt->global_v_kv12_spill_cnt_snap[g], 0, sizeof(int32_t), rt->stream);
-            cudaMemsetAsync(rt->global_v_kv12_spill_ovf[g], 0, sizeof(int32_t), rt->stream);
+            cudaError_t me;
+            me = cudaMemsetAsync(rt->global_k_kv12_spill_cnt[g], 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
+            me = cudaMemsetAsync(rt->global_k_kv12_spill_cnt_snap[g], 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
+            me = cudaMemsetAsync(rt->global_k_kv12_spill_ovf[g], 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
+            me = cudaMemsetAsync(rt->global_v_kv12_spill_cnt[g], 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
+            me = cudaMemsetAsync(rt->global_v_kv12_spill_cnt_snap[g], 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
+            me = cudaMemsetAsync(rt->global_v_kv12_spill_ovf[g], 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
         }
     }
     if (rt->d_kv12_any_ovf) {
-        cudaMemsetAsync(rt->d_kv12_any_ovf, 0, sizeof(int32_t), rt->stream);
+        cudaError_t me = cudaMemsetAsync(rt->d_kv12_any_ovf, 0, sizeof(int32_t), rt->stream);
+        if (me != cudaSuccess) return static_cast<int>(me);
     }
     if (rt->h_kv12_any_ovf) {
         *rt->h_kv12_any_ovf = 0;
@@ -2291,7 +2300,8 @@ extern "C" int inkling_runtime_reset_seq_state(void* handle, int seq_slot) {
     rt->last_tree_pos_base = -1;
     size_t st_stride = (size_t)RT_SCONV_CH * 3;
     for (int v = 0; v < RT_VISITS; ++v) {
-        cudaMemsetAsync(rt->sconv_state[v] + (size_t)seq_slot * st_stride, 0, st_stride * sizeof(float), rt->stream);
+        cudaError_t me = cudaMemsetAsync(rt->sconv_state[v] + (size_t)seq_slot * st_stride, 0, st_stride * sizeof(float), rt->stream);
+        if (me != cudaSuccess) return static_cast<int>(me);
     }
     cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
     return (sync_err == cudaSuccess) ? 0 : static_cast<int>(sync_err);

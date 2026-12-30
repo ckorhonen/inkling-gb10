@@ -22,9 +22,9 @@
 (declare-const is_global Bool)
 (declare-const is_mlp Bool)
 
-; pf_ctrl_window_rows() clamping when enabled (> 0)
+; pf_ctrl_window_rows() clamping when enabled (> 0): default 192, max 1024
 (assert (> raw_w 0))
-(define-fun ctrl_win () Int (ite (and (>= raw_w 32) (<= raw_w 512)) raw_w 96))
+(define-fun ctrl_win () Int (ite (and (>= raw_w 32) (<= raw_w 1024)) raw_w 192))
 (define-fun mlp_win () Int (* 2 ctrl_win))
 (define-fun win () Int (ite is_mlp mlp_win ctrl_win))
 
@@ -40,11 +40,11 @@
 (assert (and (>= num_blocks_in 0) (<= num_blocks_in 7)))
 (define-fun num_blocks_mlp () Int (ite (= (mod phys 6) 0) (+ num_blocks_in 1) num_blocks_in))
 
-; L2 working set bytes at W=96 (FP32 msgs+mixed, BF16 ctrl_in + ctrl_fg + ctrl_mid)
-; Attn worst case (global, q_cnt=3, msg_q_cnt=3): (3 + 3)*4*W*H + (2 + 2)*2*W*H + 64*2*W
-(define-fun W96_ws_attn_global () Int (+ (* 6 4 96 H) (+ (* 4 2 96 H) (* 64 2 96))))
-; MLP worst case (mlp_win=192, q_cnt=1, msg_q_cnt=1): (1 + 1)*4*192*H + (2 + 2)*2*192*H + 64*2*192
-(define-fun W96_ws_mlp () Int (+ (* 2 4 192 H) (+ (* 4 2 192 H) (* 64 2 192))))
+; L2 working set bytes at default W=192 (FP32 msgs+mixed, BF16 ctrl_in + ctrl_fg + ctrl_mid)
+; Attn worst case (global, q_cnt=3, msg_q_cnt=3): (3 + 3)*4*W*H + (2 + 2)*2*W*H + 64*2*W = 14,180,352 B
+(define-fun W192_ws_attn_global () Int (+ (* 6 4 192 H) (+ (* 4 2 192 H) (* 64 2 192))))
+; MLP worst case (mlp_win=384, q_cnt=1, msg_q_cnt=1): (1 + 1)*4*384*H + (2 + 2)*2*384*H + 64*2*384 = 14,204,928 B
+(define-fun W192_ws_mlp () Int (+ (* 2 4 384 H) (+ (* 4 2 384 H) (* 64 2 384))))
 
 ; Scratch buffer capacities (elements)
 (define-fun cap_msgs () Int (* 4 PF_MAX H))
@@ -56,8 +56,8 @@
 ; NEGATION of invariants
 (assert (or
     ; (1) Window size bounds
-    (< ctrl_win 32) (> ctrl_win 512)
-    (> mlp_win 1024) (> mlp_win PF_MAX)
+    (< ctrl_win 32) (> ctrl_win 1024)
+    (> mlp_win 2048) (> mlp_win PF_MAX)
     (<= sm 0) (> sm win) (> (+ m0 sm) M)
     ; (2) num_blocks post-increment bound for MLP window
     (> num_blocks_mlp 8) (< num_blocks_mlp 0)
@@ -69,9 +69,9 @@
     (> (* sm 64) cap_ctrl_mid)
     ; (4) Window slice overlap with next iteration [m0, m0+sm) vs [m0_next, ...)
     (< m0_next (+ m0 sm))
-    ; (5) L2 resident working set bound at W=96 <= 24 MiB
-    (> W96_ws_attn_global L2_BYTES)
-    (> W96_ws_mlp L2_BYTES)
+    ; (5) L2 resident working set bound at default W=192 <= 24 MiB
+    (> W192_ws_attn_global L2_BYTES)
+    (> W192_ws_mlp L2_BYTES)
 ))
 
 (check-sat)

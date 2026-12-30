@@ -3961,7 +3961,6 @@ int pf_run_moe_layer_pal4(
                     if (bm128 && !use_bn256 && pf_band_tiles > 0 && (pf_band_tiles * 128) <= n_pairs) {
                         ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W13);
                         const int bt = pf_band_tiles;
-                        const int band_rows = bt * 128;
                         dim3 gb_w13((2 * PF_INTER) / PF_BIG_BN, bt);
                         dim3 gb_w2(PF_HIDDEN / PF_BIG_BN, bt);
                         for (int tb = 0; tb < max_tiles; tb += bt) {
@@ -4012,7 +4011,6 @@ int pf_run_moe_layer_pal4(
                                     w2_amax, w2_outer_denom, pf->d_y_slots, tb);
                             }
                         }
-                        (void)band_rows;
                     } else {
                     {
                         ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W13);

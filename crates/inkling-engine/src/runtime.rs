@@ -83,7 +83,7 @@ fn ddtree_max_nodes() -> usize {
         std::env::var("INKLING_DDTREE_MAX_NODES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(12)
+            .unwrap_or(8)
             .clamp(1, 16)
     })
 }
@@ -3251,7 +3251,23 @@ impl InklingEngineRuntime {
         let is_v5 = self.drafter_kind == "dflash2-v5-fp8";
         let sam_cap_m = if is_v5 { sam_max_m_env() } else { MAX_VERIFY_M };
         let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
-        let ddtree_active = enable_ddtree && is_v5;
+        let ddtree_auto_margin: Option<f32> = match std::env::var("INKLING_DDTREE_AUTO_MARGIN") {
+            Ok(v) => v
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|&x| x.is_finite() && x > 0.0),
+            Err(_) => {
+                if enable_ddtree {
+                    None
+                } else {
+                    Some(2.0)
+                }
+            }
+        };
+        let ddtree_active = (enable_ddtree || ddtree_auto_margin.is_some()) && is_v5;
+        let mut margin_ema = 3.0f32;
+        let mut auto_tree_on = false;
         let mut yielded_state: Option<(usize, u32)> = None;
 
         let t_dec = Instant::now();
@@ -3305,10 +3321,27 @@ impl InklingEngineRuntime {
                         self.gpu.dflash_set_recent_vocab(&history[tail_start..]);
                     }
                 }
-                if ddtree_active {
+                let use_tree_step = ddtree_active && match ddtree_auto_margin {
+                    Some(_thr) => auto_tree_on,
+                    None => true,
+                };
+                if use_tree_step {
                     match self.gpu.dflash_draft_tree(anchor_tok, pos, ddtree_max_nodes()) {
                         Ok(tree) => {
                             mean_margin = tree.mean_margin;
+                            if mean_margin.is_finite() {
+                                margin_ema = 0.7 * margin_ema + 0.3 * mean_margin;
+                                if let Some(thr) = ddtree_auto_margin {
+                                    auto_tree_on = if auto_tree_on {
+                                        margin_ema <= thr + 0.15
+                                    } else {
+                                        margin_ema < thr - 0.15
+                                    };
+                                }
+                            } else {
+                                margin_ema = 3.0;
+                                auto_tree_on = false;
+                            }
                             tree_opt = Some(tree);
                         }
                         Err(e) => {
@@ -3321,6 +3354,19 @@ impl InklingEngineRuntime {
                         Ok((toks, margin)) => {
                             draft_block[..8].copy_from_slice(&toks);
                             mean_margin = margin;
+                            if mean_margin.is_finite() {
+                                margin_ema = 0.7 * margin_ema + 0.3 * mean_margin;
+                                if let Some(thr) = ddtree_auto_margin {
+                                    auto_tree_on = if auto_tree_on {
+                                        margin_ema <= thr + 0.15
+                                    } else {
+                                        margin_ema < thr - 0.15
+                                    };
+                                }
+                            } else {
+                                margin_ema = 3.0;
+                                auto_tree_on = false;
+                            }
                         }
                         Err(e) => {
                             self.prefix_cache.invalidate_all();

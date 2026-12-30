@@ -6220,7 +6220,7 @@ __global__ void multiseq_spec_sconv4_residual_add_kernel(
     }
 }
 
-template <int MR_SUB>
+template <int MR_SUB, bool SWA_INT = false>
 __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
     const float* __restrict__ rel_bias,               // [T, 24, 1025] or nullptr (on-the-fly)
@@ -6292,6 +6292,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     float m_run[MR_SUB], l_run[MR_SUB];
     float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
     int cur_pos[MR_SUB];
+    const float* rb_row[MR_SUB];
     #pragma unroll
     for (int t = 0; t < MR_SUB; ++t) {
         int l = m_base + t;
@@ -6301,6 +6302,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
         if (l < seg_len) {
             int tok = seg_start + l;
             cur_pos[t] = pos_base + l;
+            rb_row[t] = (SWA_INT && rel_bias) ? (rel_bias + ((size_t)tok * B_Q_HEADS + qh) * 1025) : nullptr;
             uint2 qp = *reinterpret_cast<const uint2*>(q + ((size_t)tok * B_Q_HEADS + qh) * B_HEAD_DIM + lane * 4);
             const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qp);
             float2 qa = __bfloat1622float2(qb[0]), qc = __bfloat1622float2(qb[1]);
@@ -6308,6 +6310,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
             q2[t] = qc.x * inv_sqrt_d; q3[t] = qc.y * inv_sqrt_d;
         } else {
             cur_pos[t] = pos_base;
+            rb_row[t] = nullptr;
             q0[t] = q1[t] = q2[t] = q3[t] = 0.0f;
         }
     }
@@ -6346,6 +6349,68 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
             if (warp_active) {
                 const int ti_start = collab_seq ? w_grp : 0;
                 const int ti_step  = collab_seq ? 2 : 1;
+                const bool all_in_win = SWA_INT && is_swa && rel_bias && ((pos_base + seg_len - 1 - t_base) < 1024);
+                if constexpr (SWA_INT) {
+                    if (all_in_win) {
+                        for (int ti = ti_start; ti < tile_len; ti += ti_step) {
+                            int pos = t_base + ti;
+                            uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                            uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                            float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                            float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+                            #pragma unroll
+                            for (int t = 0; t < MR_SUB; ++t) {
+                                int l = m_base + t;
+                                if (l < seg_len) {
+                                    int dist = cur_pos[t] - pos;
+                                    float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                                    float score = b_warp_allreduce(dot) + __ldg(rb_row[t] + dist);
+                                    float new_m = fmaxf(m_run[t], score);
+                                    float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                                    float exp_cur = __expf(score - new_m);
+                                    o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                                    o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                                    o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                                    o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                                    l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                                    m_run[t] = new_m;
+                                }
+                            }
+                        }
+                    } else {
+                        for (int ti = ti_start; ti < tile_len; ti += ti_step) {
+                            int pos = t_base + ti;
+                            uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                            uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                            const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                            float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                            float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+                            #pragma unroll
+                            for (int t = 0; t < MR_SUB; ++t) {
+                                int l = m_base + t;
+                                if (l < seg_len) {
+                                    int dist = cur_pos[t] - pos;
+                                    if (!is_swa || dist < 1024) {
+                                        float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
+                                        float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, dist);
+                                        float new_m = fmaxf(m_run[t], score);
+                                        float exp_old = (m_run[t] == -INFINITY) ? 0.0f : __expf(m_run[t] - new_m);
+                                        float exp_cur = __expf(score - new_m);
+                                        o0[t] = fmaf(o0[t], exp_old, exp_cur * va.x);
+                                        o1[t] = fmaf(o1[t], exp_old, exp_cur * va.y);
+                                        o2[t] = fmaf(o2[t], exp_old, exp_cur * vc.x);
+                                        o3[t] = fmaf(o3[t], exp_old, exp_cur * vc.y);
+                                        l_run[t] = fmaf(l_run[t], exp_old, exp_cur);
+                                        m_run[t] = new_m;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else
                 for (int ti = ti_start; ti < tile_len; ti += ti_step) {
                     int pos = t_base + ti;
                     uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
@@ -6500,7 +6565,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     }
 }
 
-template <int MR_SUB, bool MAX_L_GT4 = true, bool PIPE_KV12S = false>
+template <int MR_SUB, bool MAX_L_GT4 = true, bool PIPE_KV12S = false, bool FAR2 = false, bool PINGPONG = false>
 __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [T, 24, 128]
     const float* __restrict__ rel_bias,               // [T, 24, 1025] or nullptr (on-the-fly)
@@ -6564,6 +6629,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     int num_pages = (win_end + 127) >> 7;
     float inv_sqrt_d = rsqrtf((float)B_HEAD_DIM);
     float q0[MR_SUB], q1[MR_SUB], q2[MR_SUB], q3[MR_SUB];
+    float neg_sink_hoist[MR_SUB];
     float m_run[MR_SUB], l_run[MR_SUB];
     float o0[MR_SUB], o1[MR_SUB], o2[MR_SUB], o3[MR_SUB];
     int cur_pos[MR_SUB];
@@ -6584,39 +6650,98 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
             float2 qa = __bfloat1622float2(qb[0]), qc = __bfloat1622float2(qb[1]);
             q0[t] = qa.x * inv_sqrt_d; q1[t] = qa.y * inv_sqrt_d;
             q2[t] = qc.x * inv_sqrt_d; q3[t] = qc.y * inv_sqrt_d;
+            if constexpr (FAR2) {
+                neg_sink_hoist[t] = -__bfloat162float(__ldg(sinks + (size_t)tok * B_Q_HEADS + qh));
+            } else {
+                neg_sink_hoist[t] = 0.0f;
+            }
         } else {
             cur_pos[t] = pos_base;
             q0[t] = q1[t] = q2[t] = q3[t] = 0.0f;
+            neg_sink_hoist[t] = 0.0f;
         }
     }
 
     const int32_t* bt = d_seq_block_tables + (size_t)seq * max_global_pages;
-    __shared__ uint4 s_k[16][16];
-    __shared__ uint4 s_v[16][16];
+    __shared__ uint4 s_k_buf[PINGPONG ? 2 : 1][16][16];
+    __shared__ uint4 s_v_buf[PINGPONG ? 2 : 1][16][16];
+    auto& s_k = s_k_buf[0];
+    auto& s_v = s_v_buf[0];
     const uint64_t l2_pol = l2_policy_evict_first();
     const int num_subwarps = blockDim.x >> 4; // 16 half-warps -> 2 rounds for 32 K+V heads
 
     // Phase 1: Live KV12S prefix pages (pos < pos_base), zero spill mutation
-    auto compute_tile = [&](int t_base, int tile_len) {
+    auto compute_tile_buf = [&](const uint4 (&sk)[16][16], const uint4 (&sv)[16][16], int t_base, int tile_len) {
         if (warp_active) {
             // Bit-exact: multiseq_compute_rel_bias_kernel sets rel_bias[..., 1024] == -sinks[tok, qh].
             const bool tile_all_far = (pos_base - (t_base + tile_len - 1)) >= 1024;
             float neg_sink[MR_SUB];
-            if (tile_all_far) {
-                #pragma unroll
-                for (int t = 0; t < MR_SUB; ++t) {
-                    int l = m_base + t;
-                    neg_sink[t] = (l < seg_len)
-                        ? -__bfloat162float(__ldg(sinks + (size_t)(seg_start + l) * B_Q_HEADS + qh))
-                        : 0.0f;
+            if constexpr (!FAR2) {
+                if (tile_all_far) {
+                    #pragma unroll
+                    for (int t = 0; t < MR_SUB; ++t) {
+                        int l = m_base + t;
+                        neg_sink[t] = (l < seg_len)
+                            ? -__bfloat162float(__ldg(sinks + (size_t)(seg_start + l) * B_Q_HEADS + qh))
+                            : 0.0f;
+                    }
                 }
             }
             const int ti_start = collab_seq ? w_grp : 0;
             const int ti_step  = collab_seq ? 2 : 1;
+            if constexpr (FAR2) {
+                if (tile_all_far) {
+                    for (int ti = ti_start; ti < tile_len; ti += ti_step) {
+                        uint2 kp = reinterpret_cast<const uint2*>(sk[ti])[lane];
+                        uint2 vp = reinterpret_cast<const uint2*>(sv[ti])[lane];
+                        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                        float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                        float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+                        #pragma unroll
+                        for (int t0 = 0; t0 < MR_SUB; t0 += 2) {
+                            bool v0 = (m_base + t0) < seg_len;
+                            bool v1 = (t0 + 1 < MR_SUB) && ((m_base + t0 + 1) < seg_len);
+                            float d0 = v0 ? fmaf(q0[t0], ka.x, fmaf(q1[t0], ka.y, fmaf(q2[t0], kc.x, q3[t0] * kc.y))) : 0.0f;
+                            float d1 = v1 ? fmaf(q0[t0 + 1], ka.x, fmaf(q1[t0 + 1], ka.y, fmaf(q2[t0 + 1], kc.x, q3[t0 + 1] * kc.y))) : 0.0f;
+                            #pragma unroll
+                            for (int mask = 16; mask > 0; mask >>= 1) {
+                                d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, mask);
+                                d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, mask);
+                            }
+                            if (v0) {
+                                float score = d0 + neg_sink_hoist[t0];
+                                float new_m = fmaxf(m_run[t0], score);
+                                float exp_old = (m_run[t0] == -INFINITY) ? 0.0f : __expf(m_run[t0] - new_m);
+                                float exp_cur = __expf(score - new_m);
+                                o0[t0] = fmaf(o0[t0], exp_old, exp_cur * va.x);
+                                o1[t0] = fmaf(o1[t0], exp_old, exp_cur * va.y);
+                                o2[t0] = fmaf(o2[t0], exp_old, exp_cur * vc.x);
+                                o3[t0] = fmaf(o3[t0], exp_old, exp_cur * vc.y);
+                                l_run[t0] = fmaf(l_run[t0], exp_old, exp_cur);
+                                m_run[t0] = new_m;
+                            }
+                            if (v1) {
+                                float score = d1 + neg_sink_hoist[t0 + 1];
+                                float new_m = fmaxf(m_run[t0 + 1], score);
+                                float exp_old = (m_run[t0 + 1] == -INFINITY) ? 0.0f : __expf(m_run[t0 + 1] - new_m);
+                                float exp_cur = __expf(score - new_m);
+                                o0[t0 + 1] = fmaf(o0[t0 + 1], exp_old, exp_cur * va.x);
+                                o1[t0 + 1] = fmaf(o1[t0 + 1], exp_old, exp_cur * va.y);
+                                o2[t0 + 1] = fmaf(o2[t0 + 1], exp_old, exp_cur * vc.x);
+                                o3[t0 + 1] = fmaf(o3[t0 + 1], exp_old, exp_cur * vc.y);
+                                l_run[t0 + 1] = fmaf(l_run[t0 + 1], exp_old, exp_cur);
+                                m_run[t0 + 1] = new_m;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             for (int ti = ti_start; ti < tile_len; ti += ti_step) {
                 int pos = t_base + ti;
-                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
-                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                uint2 kp = reinterpret_cast<const uint2*>(sk[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(sv[ti])[lane];
                 const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
                 const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
                 float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
@@ -6628,7 +6753,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
                     if (l < seg_len) {
                         float dot = fmaf(q0[t], ka.x, fmaf(q1[t], ka.y, fmaf(q2[t], kc.x, q3[t] * kc.y)));
                         float rb = tile_all_far
-                            ? neg_sink[t]
+                            ? (FAR2 ? neg_sink_hoist[t] : neg_sink[t])
                             : b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, seg_start + l, qh, cur_pos[t] - pos);
                         float score = b_warp_allreduce(dot) + rb;
                         float new_m = fmaxf(m_run[t], score);
@@ -6645,15 +6770,71 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
             }
         }
     };
+    auto compute_tile = [&](int t_base, int tile_len) {
+        compute_tile_buf(s_k_buf[0], s_v_buf[0], t_base, tile_len);
+    };
 
     for (int page = split; page < num_pages; page += seq_splits) {
         int p_start = page << 7;
         int p_end = min(win_end, (page + 1) << 7);
-        if constexpr (PIPE_KV12S) {
+        const size_t phys_page_base = FAR2 ? ((size_t)bt[page] << 7) : 0;
+        if constexpr (PIPE_KV12S && PINGPONG) {
             int full_end = p_start + (((p_end - p_start) >> 4) << 4);
             if (full_end > p_start) {
                 int p0 = p_start + subwarp_id;
-                size_t slot0 = ((size_t)bt[p0 >> 7] << 7) | (size_t)(p0 & 127);
+                size_t slot0 = phys_page_base | (size_t)(p0 & 127);
+                size_t h0 = slot0 * B_KV_HEADS + kvh;
+                uint4 raw_k = kv12s_fetch_raw16(k_heads, h0, l2_pol);
+                uint4 raw_v = kv12s_fetch_raw16(v_heads, h0, l2_pol);
+                s_k_buf[0][subwarp_id][lane16] = kv12s_decode_raw16(raw_k, k_spills, l2_pol);
+                s_v_buf[0][subwarp_id][lane16] = kv12s_decode_raw16(raw_v, v_spills, l2_pol);
+                int buf = 0;
+                for (int t_base = p_start; t_base < full_end; t_base += 16) {
+                    __syncthreads();
+                    uint4 next_raw_k, next_raw_v;
+                    bool has_next = (t_base + 16 < full_end);
+                    if (has_next) {
+                        int pn = (t_base + 16) + subwarp_id;
+                        size_t slotn = phys_page_base | (size_t)(pn & 127);
+                        size_t hn = slotn * B_KV_HEADS + kvh;
+                        next_raw_k = kv12s_fetch_raw16(k_heads, hn, l2_pol);
+                        next_raw_v = kv12s_fetch_raw16(v_heads, hn, l2_pol);
+                    }
+                    compute_tile_buf(s_k_buf[buf], s_v_buf[buf], t_base, 16);
+                    if (has_next) {
+                        int nbuf = buf ^ 1;
+                        s_k_buf[nbuf][subwarp_id][lane16] = kv12s_decode_raw16(next_raw_k, k_spills, l2_pol);
+                        s_v_buf[nbuf][subwarp_id][lane16] = kv12s_decode_raw16(next_raw_v, v_spills, l2_pol);
+                        buf = nbuf;
+                    }
+                }
+                __syncthreads();
+            }
+            if (full_end < p_end) {
+                int t_base = full_end;
+                int tile_len = p_end - t_base;
+                int total_heads = 2 * tile_len;
+                for (int h_idx = subwarp_id; h_idx < total_heads; h_idx += num_subwarps) {
+                    bool is_v = h_idx >= tile_len;
+                    int ti = is_v ? (h_idx - tile_len) : h_idx;
+                    int pos = t_base + ti;
+                    size_t slot = phys_page_base | (size_t)(pos & 127);
+                    size_t head_idx = slot * B_KV_HEADS + kvh;
+                    uint4 dec = is_v
+                        ? kv12s_load8_subwarp16_stream(v_heads, v_spills, head_idx, l2_pol)
+                        : kv12s_load8_subwarp16_stream(k_heads, k_spills, head_idx, l2_pol);
+                    if (is_v) s_v[ti][lane16] = dec;
+                    else s_k[ti][lane16] = dec;
+                }
+                __syncthreads();
+                compute_tile(t_base, tile_len);
+                __syncthreads();
+            }
+        } else if constexpr (PIPE_KV12S) {
+            int full_end = p_start + (((p_end - p_start) >> 4) << 4);
+            if (full_end > p_start) {
+                int p0 = p_start + subwarp_id;
+                size_t slot0 = FAR2 ? (phys_page_base | (size_t)(p0 & 127)) : (((size_t)bt[p0 >> 7] << 7) | (size_t)(p0 & 127));
                 size_t h0 = slot0 * B_KV_HEADS + kvh;
                 uint4 raw_k = kv12s_fetch_raw16(k_heads, h0, l2_pol);
                 uint4 raw_v = kv12s_fetch_raw16(v_heads, h0, l2_pol);
@@ -6666,7 +6847,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
                     bool has_next = (t_base + 16 < full_end);
                     if (has_next) {
                         int pn = (t_base + 16) + subwarp_id;
-                        size_t slotn = ((size_t)bt[pn >> 7] << 7) | (size_t)(pn & 127);
+                        size_t slotn = FAR2 ? (phys_page_base | (size_t)(pn & 127)) : (((size_t)bt[pn >> 7] << 7) | (size_t)(pn & 127));
                         size_t hn = slotn * B_KV_HEADS + kvh;
                         next_raw_k = kv12s_fetch_raw16(k_heads, hn, l2_pol);
                         next_raw_v = kv12s_fetch_raw16(v_heads, hn, l2_pol);
@@ -6855,13 +7036,24 @@ void launch_multiseq_spec_attn_bf16_stage1(
     float* partial_out, float* partial_m, float* partial_l,
     cudaStream_t stream
 ) {
+    static const bool swa_int = []() {
+        const char* ev = getenv("INKLING_SWA_INT");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
     dim3 grid(B_KV_HEADS, max_splits, B);
     (void)max_l_gt4;
     // R235a: Always launch 192 threads so seqs with seg_len <= 4 warp-collaborate even when max_l_gt4 == 1!
-    multiseq_spec_attn_bf16_stage1_kernel<4><<<grid, 192, 0, stream>>>(
-        q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
-        swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
-        is_swa, max_splits, B, partial_out, partial_m, partial_l);
+    if (swa_int) {
+        multiseq_spec_attn_bf16_stage1_kernel<4, true><<<grid, 192, 0, stream>>>(
+            q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
+            swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+            is_swa, max_splits, B, partial_out, partial_m, partial_l);
+    } else {
+        multiseq_spec_attn_bf16_stage1_kernel<4, false><<<grid, 192, 0, stream>>>(
+            q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
+            swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+            is_swa, max_splits, B, partial_out, partial_m, partial_l);
+    }
 }
 
 void launch_multiseq_spec_attn_kv12s_stage1(
@@ -6881,8 +7073,44 @@ void launch_multiseq_spec_attn_kv12s_stage1(
         const char* ev = getenv("INKLING_KV12S_PIPE");
         return !(ev && ev[0] == '0' && ev[1] == '\0');
     }();
+    static const bool far2_kv12s = []() {
+        const char* ev = getenv("INKLING_KV12S_FAR2");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    static const bool pingpong_kv12s = []() {
+        const char* ev = getenv("INKLING_KV12S_PINGPONG");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
     dim3 grid(B_KV_HEADS, max_splits, B);
-    if (pipe_kv12s) {
+    if (pipe_kv12s && far2_kv12s && pingpong_kv12s) {
+        if (max_l_gt4) {
+            multiseq_spec_attn_kv12s_stage1_kernel<4, true, true, true, true><<<grid, 256, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+                d_seq_block_tables, max_global_pages,
+                d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                max_splits, B, partial_out, partial_m, partial_l);
+        } else {
+            multiseq_spec_attn_kv12s_stage1_kernel<4, false, true, true, true><<<grid, 256, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+                d_seq_block_tables, max_global_pages,
+                d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                max_splits, B, partial_out, partial_m, partial_l);
+        }
+    } else if (pipe_kv12s && far2_kv12s) {
+        if (max_l_gt4) {
+            multiseq_spec_attn_kv12s_stage1_kernel<4, true, true, true><<<grid, 256, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+                d_seq_block_tables, max_global_pages,
+                d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                max_splits, B, partial_out, partial_m, partial_l);
+        } else {
+            multiseq_spec_attn_kv12s_stage1_kernel<4, false, true, true><<<grid, 256, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+                d_seq_block_tables, max_global_pages,
+                d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                max_splits, B, partial_out, partial_m, partial_l);
+        }
+    } else if (pipe_kv12s) {
         if (max_l_gt4) {
             multiseq_spec_attn_kv12s_stage1_kernel<4, true, true><<<grid, 256, 0, stream>>>(
                 q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,

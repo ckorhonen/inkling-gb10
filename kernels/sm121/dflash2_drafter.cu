@@ -744,6 +744,7 @@ struct DFlashDrafterGpu {
     bool recent_vocab_enabled;
     const __nv_bfloat16* target_unembed_bf16;
     uint8_t* hot_vocab_mask;         // host [D_FULL_VOCAB]
+    uint8_t* recent_seen_mask;       // host [D_FULL_VOCAB] O(n) dedup scratch
     int32_t* h_recent_ids;           // pinned host [D5_RECENT_CAP]
     int32_t* d_recent_ids;           // device [D5_RECENT_CAP]
     int32_t* h_recent_n;             // pinned host [1]
@@ -1045,8 +1046,8 @@ __global__ void d5_bf16_to_fp16_kernel(
     if (i < n) dst[i] = __float2half(__bfloat162float(src[i]));
 }
 
-template <int MAX_M>
-__global__ __launch_bounds__(128, 4) void d5_linear_nvfp4_batched_kernel(
+template <int MAX_M, int MIN_BLOCKS = 4>
+__global__ __launch_bounds__(128, MIN_BLOCKS) void d5_linear_nvfp4_batched_kernel(
     const __half* __restrict__ x_h,        // [M, K] FP16 (100% L1/L2 resident!)
     const uint8_t* __restrict__ w_fp4,     // [N, K / 2]
     const uint8_t* __restrict__ w_scale,   // [N, K / 16]
@@ -1105,26 +1106,64 @@ __global__ __launch_bounds__(128, 4) void d5_linear_nvfp4_batched_kernel(
     }
 }
 
+// R247a: Fused SwiGLU BF16 -> FP16 for M>16 single-pass drafter MLP (saves 2x weight DRAM read!).
+__global__ void d5_swiglu_bf16_to_fp16_kernel(
+    const __nv_bfloat16* __restrict__ g,
+    const __nv_bfloat16* __restrict__ u,
+    __half* __restrict__ out_h,
+    int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = __bfloat162float(g[i]);
+    if (!isfinite(gv)) gv = 0.0f;
+    float uv = __bfloat162float(u[i]);
+    if (!isfinite(uv)) uv = 0.0f;
+    float sw = __bfloat162float(__float2bfloat16((gv / (1.0f + expf(-gv))) * uv));
+    if (!isfinite(sw)) sw = 0.0f;
+    sw = fminf(fmaxf(sw, -65504.0f), 65504.0f);
+    out_h[i] = __float2half(sw);
+}
+
 static void d5_launch_nvfp4_bf16(
     const __half* x_h, const DFlashNvfp4Linear& W, __nv_bfloat16* out, int M, cudaStream_t stream
 ) {
     dim3 grid((W.N + 3) / 4);
     if (M <= 1) {
-        d5_linear_nvfp4_batched_kernel<1><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
+        d5_linear_nvfp4_batched_kernel<1, 4><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
     } else if (M <= 4) {
-        d5_linear_nvfp4_batched_kernel<4><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
+        d5_linear_nvfp4_batched_kernel<4, 4><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
     } else if (M <= 8) {
-        d5_linear_nvfp4_batched_kernel<8><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
+        d5_linear_nvfp4_batched_kernel<8, 4><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
+    } else if (M <= 16) {
+        d5_linear_nvfp4_batched_kernel<16, 4><<<grid, 128, 0, stream>>>(x_h, W.w_fp4, W.w_scale, W.row_outer, M, W.N, W.K, out);
     } else {
-        // R225: Slice >8 rows into 16-row tiles (halves weight DRAM reads vs 8-row loops with 0 B spills!).
-        for (int m0 = 0; m0 < M; m0 += 16) {
-            int ch = (M - m0 < 16) ? (M - m0) : 16;
-            const __half* xp = x_h + (size_t)m0 * W.K;
-            __nv_bfloat16* op = out + (size_t)m0 * W.N;
-            if (ch <= 8) {
-                d5_linear_nvfp4_batched_kernel<8><<<grid, 128, 0, stream>>>(xp, W.w_fp4, W.w_scale, W.row_outer, ch, W.N, W.K, op);
-            } else {
-                d5_linear_nvfp4_batched_kernel<16><<<grid, 128, 0, stream>>>(xp, W.w_fp4, W.w_scale, W.row_outer, ch, W.N, W.K, op);
+        // R247a: Single-pass 32-row tile halves DRAM reads vs 16-row loops (critical for B=4 C4 draft!).
+        static const bool batch32_en = []() {
+            const char* ev = getenv("INKLING_D5_BATCH32");
+            return !(ev && ev[0] == '0' && ev[1] == '\0');
+        }();
+        if (batch32_en) {
+            for (int m0 = 0; m0 < M; m0 += 32) {
+                int ch = (M - m0 < 32) ? (M - m0) : 32;
+                const __half* xp = x_h + (size_t)m0 * W.K;
+                __nv_bfloat16* op = out + (size_t)m0 * W.N;
+                if (ch <= 16) {
+                    d5_linear_nvfp4_batched_kernel<16, 4><<<grid, 128, 0, stream>>>(xp, W.w_fp4, W.w_scale, W.row_outer, ch, W.N, W.K, op);
+                } else {
+                    d5_linear_nvfp4_batched_kernel<32, 2><<<grid, 128, 0, stream>>>(xp, W.w_fp4, W.w_scale, W.row_outer, ch, W.N, W.K, op);
+                }
+            }
+        } else {
+            for (int m0 = 0; m0 < M; m0 += 16) {
+                int ch = (M - m0 < 16) ? (M - m0) : 16;
+                const __half* xp = x_h + (size_t)m0 * W.K;
+                __nv_bfloat16* op = out + (size_t)m0 * W.N;
+                if (ch <= 8) {
+                    d5_linear_nvfp4_batched_kernel<8, 4><<<grid, 128, 0, stream>>>(xp, W.w_fp4, W.w_scale, W.row_outer, ch, W.N, W.K, op);
+                } else {
+                    d5_linear_nvfp4_batched_kernel<16, 4><<<grid, 128, 0, stream>>>(xp, W.w_fp4, W.w_scale, W.row_outer, ch, W.N, W.K, op);
+                }
             }
         }
     }
@@ -1401,7 +1440,7 @@ __global__ __launch_bounds__(256, 2) void d5_hot_vocab_nvfp4_topk16_stage1_kerne
             }
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                if (li[c] == wi) lv[c] = -INFINITY;
+                if (li[c] == wi) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
             }
         }
     }
@@ -1960,6 +1999,7 @@ __device__ __forceinline__ void d5_attn_split_stage1_body(
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     int ctx_start = (window_size > 0 && ctx_len > window_size) ? (ctx_len - window_size) : 0;
+    int ctx_start_mod = (kv_cap > 0) ? (ctx_start % kv_cap) : 0;
     int ctx_count = is_global ? min(ctx_len, kv_cap) : (ctx_len - ctx_start);
     int total_kv = ctx_count + D_BLOCK;
     int chunk = (total_kv + num_splits - 1) / num_splits;
@@ -1983,7 +2023,8 @@ __device__ __forceinline__ void d5_attn_split_stage1_body(
             const __nv_bfloat16* base_ptr;
             uint4 val;
             if (kv_idx < ctx_count) {
-                int t = (ctx_start + kv_idx) % kv_cap;
+                int t = ctx_start_mod + kv_idx;
+                if (t >= kv_cap) t -= kv_cap;
                 base_ptr = (is_v ? v_ctx : k_ctx) + (size_t)t * D5_KV_DIM + kvh * D5_HEAD_DIM;
                 const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
                 val = is_global ? ld_stream_evict_first_u4(src, l2_pol) : __ldg(src);
@@ -2252,7 +2293,7 @@ __global__ void d5_hot_vocab_fp8_topk16_stage1_kernel(
             }
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                if (li[c] == wi) lv[c] = -INFINITY;
+                if (li[c] == wi) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
             }
         }
     }
@@ -2314,7 +2355,7 @@ __global__ void d5_topk16_stage1_kernel(
         }
         __syncthreads();
         int32_t tgt = chosen_id;
-        for (int c = 0; c < count; ++c) if (li[c] == tgt) lv[c] = -INFINITY;
+        for (int c = 0; c < count; ++c) if (li[c] == tgt) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
     }
 }
 
@@ -2332,13 +2373,14 @@ __global__ void d5_recent_vocab_bf16_score_kernel(
     const __nv_bfloat16* __restrict__ target_unembed, // [D_FULL_VOCAB, D5_HIDDEN]
     const int32_t* __restrict__ recent_ids,           // [D5_RECENT_CAP]
     const int32_t* __restrict__ recent_n,             // [1]
+    const D5DraftDynState* __restrict__ state,        // gate off in ms_mode inside captured graph!
     float* __restrict__ out_vals                      // [D5_DRAFT_POS, D5_RECENT_CAP]
 ) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row_idx = blockIdx.x * 8 + warp;
     if (row_idx >= D5_RECENT_CAP) return;
-    int n = __ldg(recent_n);
+    int n = (state && state->ms_mode) ? 0 : __ldg(recent_n);
     int32_t tok = (row_idx < n) ? __ldg(recent_ids + row_idx) : -1;
     if (tok < 0 || tok >= D_FULL_VOCAB) {
         if (lane == 0) {
@@ -2385,7 +2427,9 @@ __global__ void d5_topk16_stage2_kernel(
     int num_cands,
     const float* __restrict__ cold_vals = nullptr,
     const int32_t* __restrict__ cold_ids = nullptr,
-    int cold_n = 0
+    int cold_n = 0,
+    const int32_t* __restrict__ cold_n_ptr = nullptr,
+    const D5DraftDynState* __restrict__ state = nullptr
 ) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
@@ -2400,7 +2444,18 @@ __global__ void d5_topk16_stage2_kernel(
     for (int idx = tid; idx < num_cands && count < MAX_LOCAL; idx += blockDim.x) {
         lv[count] = iv[idx]; li[count] = ii[idx]; count++;
     }
-    if (cold_vals && cold_ids && tid < cold_n && count < MAX_LOCAL) {
+    int live_cold = 0;
+    if (cold_vals && cold_ids && cold_n > 0) {
+        if (state && state->ms_mode) {
+            live_cold = 0;
+        } else if (cold_n_ptr) {
+            int raw_n = __ldg(cold_n_ptr);
+            live_cold = (raw_n > 0) ? ((raw_n < cold_n) ? raw_n : cold_n) : 0;
+        } else {
+            live_cold = cold_n;
+        }
+    }
+    if (tid < live_cold && count < MAX_LOCAL) {
         int32_t cid = cold_ids[tid];
         float cv = cold_vals[(size_t)row * cold_n + tid];
         if (cid >= 0 && cid < D_FULL_VOCAB && isfinite(cv)) {
@@ -2436,7 +2491,7 @@ __global__ void d5_topk16_stage2_kernel(
         }
         __syncthreads();
         int32_t tgt = chosen_id;
-        for (int c = 0; c < count; ++c) if (li[c] == tgt) lv[c] = -INFINITY;
+        for (int c = 0; c < count; ++c) if (li[c] == tgt) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
     }
 }
 
@@ -3218,12 +3273,13 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     df->last_recent_n = -1;
     if (df->recent_vocab_enabled) {
         df->hot_vocab_mask = static_cast<uint8_t*>(calloc(D_FULL_VOCAB, 1));
+        df->recent_seen_mask = static_cast<uint8_t*>(calloc(D_FULL_VOCAB, 1));
         if (df->hot_vocab_mask) {
             for (int32_t tid : h_hot) {
                 if (tid >= 0 && tid < D_FULL_VOCAB) df->hot_vocab_mask[tid] = 1u;
             }
         }
-        if (!df->hot_vocab_mask ||
+        if (!df->hot_vocab_mask || !df->recent_seen_mask ||
             cudaMallocHost(&df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&df->d_recent_ids, D5_RECENT_CAP * sizeof(int32_t)) != cudaSuccess ||
             cudaMallocHost(&df->h_recent_n, sizeof(int32_t)) != cudaSuccess ||
@@ -3232,6 +3288,7 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
             fprintf(stderr, "[WARN] recent-256 cold vocab alloc failed; disabling\n");
             df->recent_vocab_enabled = false;
             if (df->hot_vocab_mask) { free(df->hot_vocab_mask); df->hot_vocab_mask = nullptr; }
+            if (df->recent_seen_mask) { free(df->recent_seen_mask); df->recent_seen_mask = nullptr; }
             cudaGetLastError();
         } else {
             for (int i = 0; i < D5_RECENT_CAP; ++i) {
@@ -3240,6 +3297,7 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
             }
             *df->h_recent_n = 0;
             df->last_recent_n = 0;
+            cudaMemsetAsync(df->d_recent_ids, 0xFF, D5_RECENT_CAP * sizeof(int32_t), stream);
             cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
             fprintf(stderr, "[DFLASH2-V5] Enabled request-local recent-%d cold vocab (hot=%d, full=%d)\n",
                     D5_RECENT_CAP, df->hot_vocab_n, D_FULL_VOCAB);
@@ -3556,14 +3614,15 @@ static void d5_emit_draft_graph_body(
             df->hot_vocab_n, D5_HIDDEN, df->v5_topk_s1_vals, df->v5_topk_s1_ids);
     }
 
-    // 5. Stage-2 Top-16 merge -> [7, 16] (optionally merging request-local recent-256 cold vocab!)
+    // 5. Stage-2 Top-16 merge -> [7, 16] (optionally merging request-local recent-256 cold vocab;
+    //    gated off dynamically in ms_mode inside the captured graph for strict request isolation!)
     if (df->recent_vocab_enabled && df->d_recent_vals && df->d_recent_ids && df->d_recent_n && df->target_unembed_bf16) {
         d5_recent_vocab_bf16_score_kernel<<<(D5_RECENT_CAP + 7) / 8, 256, 0, stream>>>(
-            h_draft, df->target_unembed_bf16, df->d_recent_ids, df->d_recent_n, df->d_recent_vals);
+            h_draft, df->target_unembed_bf16, df->d_recent_ids, df->d_recent_n, df->d_v5_state, df->d_recent_vals);
         d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
             df->v5_topk_vals, df->v5_topk_ids,
             df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK,
-            df->d_recent_vals, df->d_recent_ids, D5_RECENT_CAP);
+            df->d_recent_vals, df->d_recent_ids, D5_RECENT_CAP, df->d_recent_n, df->d_v5_state);
     } else {
         d5_topk16_stage2_kernel<<<D5_DRAFT_POS, 256, 0, stream>>>(
             df->v5_topk_vals, df->v5_topk_ids,
@@ -4133,7 +4192,8 @@ __global__ void d5_head_rmsnorm_rope_batch_kernel(
     row[tid + 64] = __float2bfloat16(v1 * c + v0 * s);
 }
 
-__global__ void d5_attn_split_stage1_batch_kernel(
+template <bool IS_GLOBAL = false>
+__global__ void d5_attn_split_stage1_batch_kernel_impl(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_ctx,
     const __nv_bfloat16* __restrict__ v_ctx,
@@ -4280,28 +4340,57 @@ __global__ void d5_attn_split_stage1_batch_kernel(
 
         int tile_len = min(16, t_end - t_tile);
         for (int ti = 0; ti < tile_len; ++ti) {
-            int pos_dist_base = ctx_len - (ctx_start + t_tile + ti);
+            int pos_dist_base = IS_GLOBAL ? 0 : (ctx_len - (ctx_start + t_tile + ti));
             uint2 kv = reinterpret_cast<const uint2*>(smem_k[buf][ti])[lane];
             uint2 vv = reinterpret_cast<const uint2*>(smem_v[buf][ti])[lane];
             const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
             const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
             float2 k0 = __bfloat1622float2(kp[0]), k1 = __bfloat1622float2(kp[1]);
             float2 v0 = __bfloat1622float2(vp[0]), v1 = __bfloat1622float2(vp[1]);
-            #pragma unroll
-            for (int tp = 0; tp < 4; ++tp) {
-                int t_tok = tp * 2 + w_tok;
-                if (window_size > 0 && (pos_dist_base + t_tok) >= window_size) continue;
-                float dot = fmaf(qr[tp][0], k0.x, fmaf(qr[tp][1], k0.y, fmaf(qr[tp][2], k1.x, qr[tp][3] * k1.y)));
-                float sc = d_warp_allreduce(dot);
-                float m_new = fmaxf(m_run[tp], sc);
-                float alpha = (l_run[tp] > 0.0f) ? __expf(m_run[tp] - m_new) : 0.0f;
-                float p = __expf(sc - m_new);
-                l_run[tp] = l_run[tp] * alpha + p;
-                m_run[tp] = m_new;
-                acc[tp][0] = fmaf(acc[tp][0], alpha, p * v0.x);
-                acc[tp][1] = fmaf(acc[tp][1], alpha, p * v0.y);
-                acc[tp][2] = fmaf(acc[tp][2], alpha, p * v1.x);
-                acc[tp][3] = fmaf(acc[tp][3], alpha, p * v1.y);
+            if constexpr (IS_GLOBAL) {
+                // R247a: Interleaved 4-dot warp butterfly cuts shuffle latency 4x vs 4 serialized calls!
+                float d0 = fmaf(qr[0][0], k0.x, fmaf(qr[0][1], k0.y, fmaf(qr[0][2], k1.x, qr[0][3] * k1.y)));
+                float d1 = fmaf(qr[1][0], k0.x, fmaf(qr[1][1], k0.y, fmaf(qr[1][2], k1.x, qr[1][3] * k1.y)));
+                float d2 = fmaf(qr[2][0], k0.x, fmaf(qr[2][1], k0.y, fmaf(qr[2][2], k1.x, qr[2][3] * k1.y)));
+                float d3 = fmaf(qr[3][0], k0.x, fmaf(qr[3][1], k0.y, fmaf(qr[3][2], k1.x, qr[3][3] * k1.y)));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, off);
+                    d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, off);
+                    d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, off);
+                    d3 += __shfl_xor_sync(0xFFFFFFFFu, d3, off);
+                }
+                float ds[4] = {d0, d1, d2, d3};
+                #pragma unroll
+                for (int tp = 0; tp < 4; ++tp) {
+                    float sc = ds[tp];
+                    float m_new = fmaxf(m_run[tp], sc);
+                    float alpha = (l_run[tp] > 0.0f) ? __expf(m_run[tp] - m_new) : 0.0f;
+                    float p = __expf(sc - m_new);
+                    l_run[tp] = l_run[tp] * alpha + p;
+                    m_run[tp] = m_new;
+                    acc[tp][0] = fmaf(acc[tp][0], alpha, p * v0.x);
+                    acc[tp][1] = fmaf(acc[tp][1], alpha, p * v0.y);
+                    acc[tp][2] = fmaf(acc[tp][2], alpha, p * v1.x);
+                    acc[tp][3] = fmaf(acc[tp][3], alpha, p * v1.y);
+                }
+            } else {
+                #pragma unroll
+                for (int tp = 0; tp < 4; ++tp) {
+                    int t_tok = tp * 2 + w_tok;
+                    if (window_size > 0 && (pos_dist_base + t_tok) >= window_size) continue;
+                    float dot = fmaf(qr[tp][0], k0.x, fmaf(qr[tp][1], k0.y, fmaf(qr[tp][2], k1.x, qr[tp][3] * k1.y)));
+                    float sc = d_warp_allreduce(dot);
+                    float m_new = fmaxf(m_run[tp], sc);
+                    float alpha = (l_run[tp] > 0.0f) ? __expf(m_run[tp] - m_new) : 0.0f;
+                    float p = __expf(sc - m_new);
+                    l_run[tp] = l_run[tp] * alpha + p;
+                    m_run[tp] = m_new;
+                    acc[tp][0] = fmaf(acc[tp][0], alpha, p * v0.x);
+                    acc[tp][1] = fmaf(acc[tp][1], alpha, p * v0.y);
+                    acc[tp][2] = fmaf(acc[tp][2], alpha, p * v1.x);
+                    acc[tp][3] = fmaf(acc[tp][3], alpha, p * v1.y);
+                }
             }
         }
         if (next_tile < t_end) __syncthreads();
@@ -4337,7 +4426,7 @@ __global__ void d5_gather_draft_hidden_batch_kernel(
 }
 
 template <int B_TILE>
-__global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel(
+__global__ __launch_bounds__(256, 2) void d5_hot_vocab_nvfp4_topk16_batch_stage1_kernel(
     const __half* __restrict__ x_h,
     int B_act,
     const uint8_t* __restrict__ hot_fp4,
@@ -4359,6 +4448,10 @@ __global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4
 
     __shared__ float s_wv[B_TILE][D5_DRAFT_POS][WARPS * D5_SEL_TOPK];
     __shared__ int32_t s_wi[B_TILE][D5_DRAFT_POS][WARPS * D5_SEL_TOPK];
+    // R247a: Move per-warp min trackers out of registers (drops B_TILE=4 from REG:210 -> ~120, 1->2 CTAs/SM!).
+    __shared__ float s_min_v[B_TILE][D5_DRAFT_POS][WARPS];
+    __shared__ int32_t s_min_id[B_TILE][D5_DRAFT_POS][WARPS];
+    __shared__ int32_t s_min_s[B_TILE][D5_DRAFT_POS][WARPS];
 
     if (lane < D5_SEL_TOPK) {
         #pragma unroll
@@ -4370,20 +4463,18 @@ __global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4
             }
         }
     }
-    __syncwarp();
-
-    float min_v[B_TILE][D5_DRAFT_POS];
-    int32_t min_id[B_TILE][D5_DRAFT_POS];
-    int min_s[B_TILE][D5_DRAFT_POS];
-    #pragma unroll
-    for (int bi = 0; bi < B_TILE; ++bi) {
+    if (lane == 0) {
         #pragma unroll
-        for (int m = 0; m < D5_DRAFT_POS; ++m) {
-            min_v[bi][m] = -INFINITY;
-            min_id[bi][m] = INT32_MAX;
-            min_s[bi][m] = 0;
+        for (int bi = 0; bi < B_TILE; ++bi) {
+            #pragma unroll
+            for (int m = 0; m < D5_DRAFT_POS; ++m) {
+                s_min_v[bi][m][warp_id] = -INFINITY;
+                s_min_id[bi][m][warp_id] = INT32_MAX;
+                s_min_s[bi][m][warp_id] = 0;
+            }
         }
     }
+    __syncwarp();
 
     const uint64_t l2_pol = l2_policy_evict_first();
     const int n_blks = K >> 4;
@@ -4437,8 +4528,8 @@ __global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4
                 }
                 if (lane == 0) {
                     v = isfinite(v) ? v : (v > 0.0f ? INFINITY : -INFINITY);
-                    if (v > min_v[bi][m] || (v == min_v[bi][m] && gid < min_id[bi][m])) {
-                        int slot = warp_base + min_s[bi][m];
+                    if (v > s_min_v[bi][m][warp_id] || (v == s_min_v[bi][m][warp_id] && gid < s_min_id[bi][m][warp_id])) {
+                        int slot = warp_base + s_min_s[bi][m][warp_id];
                         s_wv[bi][m][slot] = v;
                         s_wi[bi][m][slot] = gid;
                         float nv = s_wv[bi][m][warp_base];
@@ -4452,9 +4543,9 @@ __global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4
                                 nv = cv; ni = ci; ns = s;
                             }
                         }
-                        min_v[bi][m] = nv;
-                        min_id[bi][m] = ni;
-                        min_s[bi][m] = ns;
+                        s_min_v[bi][m][warp_id] = nv;
+                        s_min_id[bi][m][warp_id] = ni;
+                        s_min_s[bi][m][warp_id] = ns;
                     }
                 }
             }
@@ -4492,7 +4583,7 @@ __global__ __launch_bounds__(256, (B_TILE <= 2) ? 2 : 1) void d5_hot_vocab_nvfp4
                 }
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    if (li[c] == wi) lv[c] = -INFINITY;
+                    if (li[c] == wi) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
                 }
             }
         }
@@ -4568,10 +4659,17 @@ static void d5_emit_draft_batch_graph_body(
         int win = L.is_global ? 0 : D5_SWA_WIN;
         int splits = L.is_global ? g_splits : s_splits;
         if (do_kprof) cudaEventRecord(ev[4], stream);
-        d5_attn_split_stage1_batch_kernel<<<dim3(D5_KV_HEADS, splits, B), 256, 0, stream>>>(
-            df->b_q, L.ctx_k, L.ctx_v, df->b_k, df->b_v,
-            df->d_b_state, win, splits, L.kv_cap, df->ms_global_cap, L.is_global ? 1 : 0,
-            df->b_part_out, df->b_part_m, df->b_part_l);
+        if (L.is_global) {
+            d5_attn_split_stage1_batch_kernel_impl<true><<<dim3(D5_KV_HEADS, splits, B), 256, 0, stream>>>(
+                df->b_q, L.ctx_k, L.ctx_v, df->b_k, df->b_v,
+                df->d_b_state, win, splits, L.kv_cap, df->ms_global_cap, 1,
+                df->b_part_out, df->b_part_m, df->b_part_l);
+        } else {
+            d5_attn_split_stage1_batch_kernel_impl<false><<<dim3(D5_KV_HEADS, splits, B), 256, 0, stream>>>(
+                df->b_q, L.ctx_k, L.ctx_v, df->b_k, df->b_v,
+                df->d_b_state, win, splits, L.kv_cap, df->ms_global_cap, 0,
+                df->b_part_out, df->b_part_m, df->b_part_l);
+        }
         if (do_kprof) {
             cudaEventRecord(ev[5], stream);
             cudaEventSynchronize(ev[5]);
@@ -4607,7 +4705,20 @@ static void d5_emit_draft_batch_graph_body(
         }
         if (df->use_nvfp4) {
             __half* inter_h = reinterpret_cast<__half*>(df->b_gate);
-            d5_launch_mlp_gate_up_swiglu_nvfp4(df->b_x_h, L.gate_fp4, L.up_fp4, inter_h, M_tot, stream);
+            static const bool mlp32_en = []() {
+                const char* ev = getenv("INKLING_D5_BATCH32");
+                return !(ev && ev[0] == '0' && ev[1] == '\0');
+            }();
+            if (mlp32_en && M_tot > 16) {
+                d5_launch_nvfp4_bf16(df->b_x_h, L.gate_fp4, df->b_gate, M_tot, stream);
+                d5_launch_nvfp4_bf16(df->b_x_h, L.up_fp4, df->b_up, M_tot, stream);
+                // Input b_x_h is dead after gate+up; avoids __restrict__ aliasing with b_gate.
+                inter_h = df->b_x_h;
+                d5_swiglu_bf16_to_fp16_kernel<<<(M_tot * D5_INTER + 255) / 256, 256, 0, stream>>>(
+                    df->b_gate, df->b_up, inter_h, M_tot * D5_INTER);
+            } else {
+                d5_launch_mlp_gate_up_swiglu_nvfp4(df->b_x_h, L.gate_fp4, L.up_fp4, inter_h, M_tot, stream);
+            }
             d5_launch_nvfp4_bf16(inter_h, L.down_fp4, df->b_mlp, M_tot, stream);
         } else {
             d5_launch_fp8_bf16(df->b_conv_out, L.gate_proj, df->b_gate, M_tot, stream);
@@ -4988,15 +5099,27 @@ int dflash_set_recent_vocab(DFlashDrafterGpu* df, const int32_t* tokens_host, in
     for (int i = 0; i < D5_RECENT_CAP; ++i) buf[i] = INT32_MAX;
     if (tokens_host && count > 0) {
         int lim = (count > 2048) ? (count - 2048) : 0;
-        for (int idx = count - 1; idx >= lim && out_n < D5_RECENT_CAP; --idx) {
-            int32_t t = tokens_host[idx];
-            if (t < 0 || t >= D_FULL_VOCAB) continue;
-            if (df->hot_vocab_mask[t]) continue;
-            bool dup = false;
-            for (int j = 0; j < out_n; ++j) {
-                if (buf[j] == t) { dup = true; break; }
+        uint8_t* seen = df->recent_seen_mask;
+        if (seen) {
+            for (int idx = count - 1; idx >= lim && out_n < D5_RECENT_CAP; --idx) {
+                int32_t t = tokens_host[idx];
+                if (t < 0 || t >= D_FULL_VOCAB) continue;
+                if (df->hot_vocab_mask[t] || seen[t]) continue;
+                seen[t] = 1u;
+                buf[out_n++] = t;
             }
-            if (!dup) buf[out_n++] = t;
+            for (int i = 0; i < out_n; ++i) seen[buf[i]] = 0u;
+        } else {
+            for (int idx = count - 1; idx >= lim && out_n < D5_RECENT_CAP; --idx) {
+                int32_t t = tokens_host[idx];
+                if (t < 0 || t >= D_FULL_VOCAB) continue;
+                if (df->hot_vocab_mask[t]) continue;
+                bool dup = false;
+                for (int j = 0; j < out_n; ++j) {
+                    if (buf[j] == t) { dup = true; break; }
+                }
+                if (!dup) buf[out_n++] = t;
+            }
         }
     }
     bool changed = (out_n != df->last_recent_n);
@@ -5007,11 +5130,15 @@ int dflash_set_recent_vocab(DFlashDrafterGpu* df, const int32_t* tokens_host, in
     }
     if (!changed) return out_n;
     memcpy(df->h_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
-    memcpy(df->last_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
     *df->h_recent_n = out_n;
+    cudaError_t e1 = cudaMemcpyAsync(df->d_recent_ids, df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaError_t e2 = cudaMemcpyAsync(df->d_recent_n, df->h_recent_n, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    if (e1 != cudaSuccess || e2 != cudaSuccess) {
+        df->last_recent_n = -1;
+        return -1;
+    }
+    memcpy(df->last_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
     df->last_recent_n = out_n;
-    cudaMemcpyAsync(df->d_recent_ids, df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(df->d_recent_n, df->h_recent_n, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     return out_n;
 }
 
