@@ -1874,19 +1874,15 @@ static void run_visit(
             rt->d_moe_out, 1, rt->stream);
     } else {
         if (L.has_pal4) {
-            if (L.w2_pal4.d_nibbles_t) {
-                inkling_cuda_nvfp4_moe_layer_pal4_w2t(
-                    rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles_t, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_moe_out, 1, rt->stream);
-            } else {
-                inkling_cuda_nvfp4_moe_layer_pal4(
-                    rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_moe_out, 1, rt->stream);
-            }
+            const int w13t = L.w13_pal4.d_nibbles_t ? 1 : 0;
+            const int w2t = L.w2_pal4.d_nibbles_t ? 1 : 0;
+            inkling_cuda_nvfp4_moe_layer_pal4_wt(
+                rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, w13t ? L.w13_pal4.d_nibbles_t : L.w13_pal4.d_nibbles,
+                L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, w2t ? L.w2_pal4.d_nibbles_t : L.w2_pal4.d_nibbles,
+                L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_moe_out, 1, w13t, w2t, rt->stream);
         } else {
             inkling_cuda_nvfp4_moe_layer(
                 rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
@@ -2243,6 +2239,12 @@ extern "C" int inkling_runtime_reset_kv(void* handle) {
     rt->last_tree_pos_base = -1;
     rt->h_seq_block_tables.assign((size_t)rt->max_seqs * rt->max_global_pages, -1);
     for (int i = 0; i < rt->max_global_pages; ++i) rt->h_seq_block_tables[i] = i;
+    if (rt->d_seq_block_tables) {
+        cudaError_t bt_err = cudaMemcpyAsync(
+            rt->d_seq_block_tables, rt->h_seq_block_tables.data(),
+            rt->h_seq_block_tables.size() * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+        if (bt_err != cudaSuccess) return static_cast<int>(bt_err);
+    }
     for (int v = 0; v < RT_VISITS; ++v) {
         cudaMemsetAsync(rt->sconv_state[v], 0, (size_t)rt->max_seqs * RT_SCONV_CH * 3 * sizeof(float), rt->stream);
     }
@@ -2649,8 +2651,12 @@ extern "C" int inkling_runtime_upload_layer(
                 const char* ev = getenv("INKLING_SCALEPAL4_T_W2");
                 return !(ev && ev[0] == '0' && ev[1] == '\0');
             }();
+            static const bool want_w13_t = []() {
+                const char* ev = getenv("INKLING_SCALEPAL4_T_W13");
+                return !(ev && ev[0] == '0' && ev[1] == '\0');
+            }();
             int rc1 = scalepal4_pack_and_upload(
-                static_cast<const uint8_t*>(up->w13_scale), RT_NUM_EXPERTS, 2304, 144, &L.w13_pal4, rt->stream, false);
+                static_cast<const uint8_t*>(up->w13_scale), RT_NUM_EXPERTS, 2304, 144, &L.w13_pal4, rt->stream, want_w13_t);
             int rc2 = (rc1 == 0)
                 ? scalepal4_pack_and_upload(
                     static_cast<const uint8_t*>(up->w2_scale), RT_NUM_EXPERTS, 2304, 72, &L.w2_pal4, rt->stream, want_w2_t)
@@ -3342,19 +3348,15 @@ static void batch_run_visit(
         }
     } else {
         if (L.has_pal4) {
-            if (L.w2_pal4.d_nibbles_t) {
-                inkling_cuda_nvfp4_moe_layer_pal4_w2t(
-                    rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles_t, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_b_moe_out, M, rt->stream);
-            } else {
-                inkling_cuda_nvfp4_moe_layer_pal4(
-                    rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_b_moe_out, M, rt->stream);
-            }
+            const int w13t = L.w13_pal4.d_nibbles_t ? 1 : 0;
+            const int w2t = L.w2_pal4.d_nibbles_t ? 1 : 0;
+            inkling_cuda_nvfp4_moe_layer_pal4_wt(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, w13t ? L.w13_pal4.d_nibbles_t : L.w13_pal4.d_nibbles,
+                L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, w2t ? L.w2_pal4.d_nibbles_t : L.w2_pal4.d_nibbles,
+                L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, M, w13t, w2t, rt->stream);
         } else {
             inkling_cuda_nvfp4_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
@@ -3988,19 +3990,15 @@ static void batch_run_visit_tree(
                 rt->d_b_moe_out, M, rt->stream);
         }
     } else if (L.has_pal4) {
-        if (L.w2_pal4.d_nibbles_t) {
-            inkling_cuda_nvfp4_moe_layer_pal4_w2t(
-                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles_t, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                rt->d_b_moe_out, M, rt->stream);
-        } else {
-            inkling_cuda_nvfp4_moe_layer_pal4(
-                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                rt->d_b_moe_out, M, rt->stream);
-        }
+        const int w13t = L.w13_pal4.d_nibbles_t ? 1 : 0;
+        const int w2t = L.w2_pal4.d_nibbles_t ? 1 : 0;
+        inkling_cuda_nvfp4_moe_layer_pal4_wt(
+            rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+            L.w13_fp4, L.w13_pal4.d_pal, w13t ? L.w13_pal4.d_nibbles_t : L.w13_pal4.d_nibbles,
+            L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+            L.w2_fp4, L.w2_pal4.d_pal, w2t ? L.w2_pal4.d_nibbles_t : L.w2_pal4.d_nibbles,
+            L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+            rt->d_b_moe_out, M, w13t, w2t, rt->stream);
     } else {
         inkling_cuda_nvfp4_moe_layer(
             rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
@@ -4533,9 +4531,12 @@ static int pf_run_loop_control_rmsnorm_bf16(
                 size_t out_n = (size_t)M * RT_HIDDEN;
                 size_t fg_n = (size_t)M * 2 * RT_HIDDEN;
                 std::vector<uint16_t> ref_out(out_n), ref_fg(fg_n), got_out(out_n);
-                cudaMemcpyAsync(ref_out.data(), out_bf16, out_n * 2, cudaMemcpyDeviceToHost, rt->stream);
-                cudaMemcpyAsync(ref_fg.data(), pf->d_ctrl_fg, fg_n * 2, cudaMemcpyDeviceToHost, rt->stream);
-                cudaStreamSynchronize(rt->stream);
+                cudaError_t ce = cudaMemcpyAsync(ref_out.data(), out_bf16, out_n * 2, cudaMemcpyDeviceToHost, rt->stream);
+                if (ce != cudaSuccess) return static_cast<int>(ce);
+                ce = cudaMemcpyAsync(ref_fg.data(), pf->d_ctrl_fg, fg_n * 2, cudaMemcpyDeviceToHost, rt->stream);
+                if (ce != cudaSuccess) return static_cast<int>(ce);
+                ce = cudaStreamSynchronize(rt->stream);
+                if (ce != cudaSuccess) return static_cast<int>(ce);
                 size_t fg_diff = 0, out_diff = 0;
                 for (int m0 = 0; m0 < M; m0 += fg_strip) {
                     int sm = (m0 + fg_strip <= M) ? fg_strip : (M - m0);
@@ -4543,19 +4544,24 @@ static int pf_run_loop_control_rmsnorm_bf16(
                     if (rc != 0) return rc;
                     size_t sfg_n = (size_t)sm * 2 * RT_HIDDEN;
                     std::vector<uint16_t> got_fg(sfg_n);
-                    cudaMemcpyAsync(got_fg.data(), pf->d_ctrl_fg, sfg_n * 2, cudaMemcpyDeviceToHost, rt->stream);
-                    cudaStreamSynchronize(rt->stream);
+                    ce = cudaMemcpyAsync(got_fg.data(), pf->d_ctrl_fg, sfg_n * 2, cudaMemcpyDeviceToHost, rt->stream);
+                    if (ce != cudaSuccess) return static_cast<int>(ce);
+                    ce = cudaStreamSynchronize(rt->stream);
+                    if (ce != cudaSuccess) return static_cast<int>(ce);
                     const uint16_t* rfg = ref_fg.data() + (size_t)m0 * 2 * RT_HIDDEN;
                     for (size_t i = 0; i < sfg_n; ++i) if (got_fg[i] != rfg[i]) fg_diff++;
                     apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(
                         cur_f32 + (size_t)m0 * RT_HIDDEN, msg_f32 + (size_t)m0 * RT_HIDDEN,
                         pf->d_ctrl_fg, gamma, out_bf16 + (size_t)m0 * RT_HIDDEN, sm);
                 }
-                cudaMemcpyAsync(got_out.data(), out_bf16, out_n * 2, cudaMemcpyDeviceToHost, rt->stream);
-                cudaStreamSynchronize(rt->stream);
+                ce = cudaMemcpyAsync(got_out.data(), out_bf16, out_n * 2, cudaMemcpyDeviceToHost, rt->stream);
+                if (ce != cudaSuccess) return static_cast<int>(ce);
+                ce = cudaStreamSynchronize(rt->stream);
+                if (ce != cudaSuccess) return static_cast<int>(ce);
                 for (size_t i = 0; i < out_n; ++i) if (got_out[i] != ref_out[i]) out_diff++;
                 fprintf(stderr, "[FG_STRIP_VERIFY] call=%d L%d c%d M=%d strip=%d fg_diff=%zu out_diff=%zu\n",
                         fg_verify_calls, phys_layer, ctrl_idx, M, fg_strip, fg_diff, out_diff);
+                if (fg_diff != 0 || out_diff != 0) return -1;
                 return 0;
             }
             for (int m0 = 0; m0 < M; m0 += fg_strip) {
@@ -5882,19 +5888,15 @@ static void multiseq_run_visit(
         }
     } else {
         if (L.has_pal4) {
-            if (L.w2_pal4.d_nibbles_t) {
-                inkling_cuda_nvfp4_moe_layer_pal4_w2t(
-                    rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles_t, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_b_moe_out, B, rt->stream);
-            } else {
-                inkling_cuda_nvfp4_moe_layer_pal4(
-                    rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_b_moe_out, B, rt->stream);
-            }
+            const int w13t = L.w13_pal4.d_nibbles_t ? 1 : 0;
+            const int w2t = L.w2_pal4.d_nibbles_t ? 1 : 0;
+            inkling_cuda_nvfp4_moe_layer_pal4_wt(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, w13t ? L.w13_pal4.d_nibbles_t : L.w13_pal4.d_nibbles,
+                L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, w2t ? L.w2_pal4.d_nibbles_t : L.w2_pal4.d_nibbles,
+                L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, B, w13t, w2t, rt->stream);
         } else {
             inkling_cuda_nvfp4_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
@@ -6421,19 +6423,15 @@ static int multiseq_spec_run_visit(
         }
     } else {
         if (L.has_pal4) {
-            if (L.w2_pal4.d_nibbles_t) {
-                moe_rc = inkling_cuda_nvfp4_moe_layer_pal4_w2t(
-                    rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles_t, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_b_moe_out, T, rt->stream);
-            } else {
-                moe_rc = inkling_cuda_nvfp4_moe_layer_pal4(
-                    rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                    L.w13_fp4, L.w13_pal4.d_pal, L.w13_pal4.d_nibbles, L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
-                    L.w2_fp4, L.w2_pal4.d_pal, L.w2_pal4.d_nibbles, L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
-                    rt->d_b_moe_out, T, rt->stream);
-            }
+            const int w13t = L.w13_pal4.d_nibbles_t ? 1 : 0;
+            const int w2t = L.w2_pal4.d_nibbles_t ? 1 : 0;
+            moe_rc = inkling_cuda_nvfp4_moe_layer_pal4_wt(
+                rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
+                L.w13_fp4, L.w13_pal4.d_pal, w13t ? L.w13_pal4.d_nibbles_t : L.w13_pal4.d_nibbles,
+                L.w13_pal4.d_row_esc_off, L.w13_pal4.d_esc_pairs, L.w13_amax, L.w13_outer_denom,
+                L.w2_fp4, L.w2_pal4.d_pal, w2t ? L.w2_pal4.d_nibbles_t : L.w2_pal4.d_nibbles,
+                L.w2_pal4.d_row_esc_off, L.w2_pal4.d_esc_pairs, L.w2_amax, L.w2_outer_denom,
+                rt->d_b_moe_out, T, w13t, w2t, rt->stream);
         } else {
             moe_rc = inkling_cuda_nvfp4_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,

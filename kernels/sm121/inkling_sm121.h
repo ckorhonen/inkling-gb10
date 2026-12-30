@@ -139,6 +139,31 @@ int inkling_cuda_nvfp4_moe_layer_pal4_w2t(
     void* cuda_stream
 );
 
+int inkling_cuda_nvfp4_moe_layer_pal4_wt(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    int w13_transposed,
+    int w2_transposed,
+    void* cuda_stream
+);
+
 void inkling_cuda_moe_route_prof_dump(void* cuda_stream);
 
 int inkling_cuda_mxfp8_moe_layer(

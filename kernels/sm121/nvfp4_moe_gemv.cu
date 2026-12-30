@@ -283,7 +283,7 @@ __device__ __forceinline__ void nvfp4_accum_half16(
     }
 }
 
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4, bool PERSISTENT = false>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_PAL4 = false, int MIN_BLOCKS = 4, bool PERSISTENT = false, bool TRANSPOSED_NIB = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     const __half* __restrict__ x_h,            // [M, 2304] in FP16 (100% L1/L2 resident!)
     const int32_t* __restrict__ uniq_experts,  // [num_unique]
@@ -349,9 +349,27 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
     // 32-element pair of block-16 chunks = 16 bytes (uint4) FP4 + 2 bytes (uchar2) FP8 scales
     // (or 1 byte ScalePal4 nibble pair).
     constexpr int W4_STRIDE = HIDDEN / 32; // 72 uint4s = 1152 bytes (also 72 nibble bytes!)
+    static_assert(!TRANSPOSED_NIB || (HIDDEN % 128 == 0), "HIDDEN must be a multiple of 128 for transposed nibbles");
     const uint4* g_w4 = reinterpret_cast<const uint4*>(w13_fp4 + gate_row * (HIDDEN / 2));
     const uchar2* g_s2 = USE_PAL4 ? nullptr : reinterpret_cast<const uchar2*>(w13_scale + gate_row * (HIDDEN / 16));
-    const uint8_t* g_nib = USE_PAL4 ? (w13_nibbles + gate_row * W4_STRIDE) : nullptr;
+    const uint8_t* g_nib = (USE_PAL4 && !TRANSPOSED_NIB) ? (w13_nibbles + gate_row * W4_STRIDE) : nullptr;
+    const uint8_t* nib_t_gate = (USE_PAL4 && TRANSPOSED_NIB)
+        ? (w13_nibbles + (size_t)exp_id * (HIDDEN / 128) * (2 * INTER * 4) + (size_t)(2 * out_idx) * 4 + (lane & 3))
+        : nullptr;
+    auto load_w13_nib_g = [&](int c) -> uint8_t {
+        if constexpr (TRANSPOSED_NIB) {
+            return __ldg(nib_t_gate + (size_t)(c >> 2) * (2 * INTER * 4));
+        } else {
+            return __ldg(g_nib + c);
+        }
+    };
+    auto load_w13_nib_u = [&](int c) -> uint8_t {
+        if constexpr (TRANSPOSED_NIB) {
+            return __ldg(nib_t_gate + (size_t)(c >> 2) * (2 * INTER * 4) + 4);
+        } else {
+            return __ldg(g_nib + W4_STRIDE + c);
+        }
+    };
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_pair_h2 = [](uint2 gw, uint2 uw, const uint4* xv) -> float2 {
@@ -403,8 +421,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                 float2 gs, us;
                 if constexpr (USE_PAL4) {
                     uint8_t col_even = static_cast<uint8_t>(c << 1);
-                    gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                    us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                    gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                    us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                 } else {
                     uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                     gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -433,8 +451,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                     float2 gs, us;
                     if constexpr (USE_PAL4) {
                         uint8_t col_even = static_cast<uint8_t>(c << 1);
-                        gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                        us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                        gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                        us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                     } else {
                         uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                         gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -473,8 +491,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                         float2 gs, us;
                         if constexpr (USE_PAL4) {
                             uint8_t col_even = static_cast<uint8_t>(c << 1);
-                            gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                            us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                            gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                            us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                         } else {
                             uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                             gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -521,8 +539,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                         float2 gs, us;
                         if constexpr (USE_PAL4) {
                             uint8_t col_even = static_cast<uint8_t>(c << 1);
-                            gs = scalepal4_decode_pair_f32(__ldg(g_nib + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                            us = scalepal4_decode_pair_f32(__ldg(g_nib + W4_STRIDE + c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                            gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                            us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
                         } else {
                             uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
                             gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
@@ -1070,7 +1088,7 @@ inline Nvfp4MoeScratch& ensure_nvfp4_moe_scratch(int M) {
     return s;
 }
 
-template <bool USE_PAL4, bool W2_T = false>
+template <bool USE_PAL4, bool W2_T = false, bool W13_T = false>
 inline void launch_nvfp4_moe_r4_h2(
     Nvfp4MoeScratch& s,
     const __nv_bfloat16* x,
@@ -1111,7 +1129,7 @@ inline void launch_nvfp4_moe_r4_h2(
         constexpr bool CHUNK = decltype(chunk_tag)::value;
         constexpr int MB13 = decltype(mb13_tag)::value;
         constexpr int MB2 = decltype(mb2_tag)::value;
-        moe_w13_situ_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4, MB13><<<g1, 256, 0, stream>>>(
+        moe_w13_situ_r4_h2_kernel<MAX_G, CHUNK, USE_PAL4, MB13, false, W13_T><<<g1, 256, 0, stream>>>(
             s.d_x_h, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
             w13_fp4, w13_scale_fp8, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
             w13_amax, w13_outer_denom, s.d_hidden_act_h);
@@ -1134,7 +1152,7 @@ inline void launch_nvfp4_moe_r4_h2(
     } else if (M <= 16 && d1_persist) {
         // D1_PERSIST (R232, arXiv:2501.16103v1): Zero-atomic compacted persistent grid (96 CTAs = 2 CTAs/SM x 48 SMs).
         constexpr int kPersistGrid = 96;
-        moe_w13_situ_r4_h2_kernel<4, true, USE_PAL4, 2, true><<<kPersistGrid, 256, 0, stream>>>(
+        moe_w13_situ_r4_h2_kernel<4, true, USE_PAL4, 2, true, W13_T><<<kPersistGrid, 256, 0, stream>>>(
             s.d_x_h, s.d_uniq, s.d_goff, s.d_gslots, s.d_nuniq,
             w13_fp4, w13_scale_fp8, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
             w13_amax, w13_outer_denom, s.d_hidden_act_h);
@@ -1213,7 +1231,7 @@ extern "C" void inkling_cuda_moe_route_prof_dump(void* cuda_stream) {
     if (!inkling::moe_route_prof_enabled()) return;
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
         return;
     }
     inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(1);
@@ -1229,6 +1247,67 @@ extern "C" void inkling_cuda_moe_route_prof_dump(void* cuda_stream) {
                 bkt, (bkt == 24 ? "+" : ""), st[0], st[2] / n, st[3] / n,
                 st[4]/n, st[5]/n, st[6]/n, st[7]/n, st[8]/n, st[9]/n, st[10]/n, st[11]/n, st[12]/n);
     }
+}
+
+extern "C" int inkling_cuda_nvfp4_moe_layer_pal4_wt(
+    const void* x_bf16,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint8_t* w13_fp4,
+    const uint8_t* w13_pal,
+    const uint8_t* w13_nibbles,
+    const uint32_t* w13_row_esc_off,
+    const uint16_t* w13_esc_pairs,
+    const float* w13_amax,
+    float w13_outer_denom,
+    const uint8_t* w2_fp4,
+    const uint8_t* w2_pal,
+    const uint8_t* w2_nibbles,
+    const uint32_t* w2_row_esc_off,
+    const uint16_t* w2_esc_pairs,
+    const float* w2_amax,
+    float w2_outer_denom,
+    void* out_bf16,
+    int M,
+    int w13_transposed,
+    int w2_transposed,
+    void* cuda_stream
+) {
+    if (M <= 0 || !x_bf16 || !expert_ids || !expert_weights || !out_bf16 ||
+        !w13_fp4 || !w13_pal || !w13_nibbles || !w13_row_esc_off || !w13_amax ||
+        !w2_fp4 || !w2_pal || !w2_nibbles || !w2_row_esc_off || !w2_amax) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(M);
+    const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
+    auto* out = static_cast<__nv_bfloat16*>(out_bf16);
+    if (w13_transposed && w2_transposed) {
+        inkling::launch_nvfp4_moe_r4_h2<true, true, true>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    } else if (w2_transposed) {
+        inkling::launch_nvfp4_moe_r4_h2<true, true, false>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    } else if (w13_transposed) {
+        inkling::launch_nvfp4_moe_r4_h2<true, false, true>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    } else {
+        inkling::launch_nvfp4_moe_r4_h2<true, false, false>(
+            s, x, expert_ids, expert_weights,
+            w13_fp4, nullptr, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs, w13_amax, w13_outer_denom,
+            w2_fp4, nullptr, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs, w2_amax, w2_outer_denom,
+            out, M, stream);
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int inkling_cuda_nvfp4_moe_layer_pal4_w2t(

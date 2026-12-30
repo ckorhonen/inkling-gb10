@@ -5870,6 +5870,7 @@ __global__ __launch_bounds__(96, 4) void multiseq_attn_bf16_stage1_kernel(
     }
 }
 
+template <bool PIPE_KV12S = false>
 __global__ __launch_bounds__(256, 2) void multiseq_attn_kv12s_stage1_kernel(
     const __nv_bfloat16* __restrict__ q,              // [B, 24, 128]
     const float* __restrict__ rel_bias,               // [B, 24, 1025] or nullptr (on-the-fly)
@@ -5939,53 +5940,106 @@ __global__ __launch_bounds__(256, 2) void multiseq_attn_kv12s_stage1_kernel(
     const int num_subwarps = blockDim.x >> 4; // 16 half-warps -> 2 rounds for 32 K+V heads
 
     // Fixed 128-token page-strided splits + 32-lane warp allreduce: 0-ULP exact match to batch_causal_attn_kv12s_stage1!
+    auto compute_greedy_tile = [&](int t_base, int tile_len) {
+        if (warp_id < 3) {
+            for (int ti = 0; ti < tile_len; ++ti) {
+                int pos = t_base + ti;
+                int dist = cur_pos - pos;
+                uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
+                uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
+                const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
+                float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
+                float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
+
+                float dot = fmaf(q0, ka.x, fmaf(q1, ka.y, fmaf(q2, kc.x, q3 * kc.y)));
+                float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, b, qh, dist);
+
+                float new_m = fmaxf(m_run, score);
+                float exp_old = (m_run == -INFINITY) ? 0.0f : __expf(m_run - new_m);
+                float exp_cur = __expf(score - new_m);
+                o0 = fmaf(o0, exp_old, exp_cur * va.x);
+                o1 = fmaf(o1, exp_old, exp_cur * va.y);
+                o2 = fmaf(o2, exp_old, exp_cur * vc.x);
+                o3 = fmaf(o3, exp_old, exp_cur * vc.y);
+                l_run = fmaf(l_run, exp_old, exp_cur);
+                m_run = new_m;
+            }
+        }
+    };
     for (int page = p0; page < num_pages; page += seq_splits) {
         int p_start = page << 7;
         int p_end = min(win_end, (page + 1) << 7);
-        for (int t_base = p_start; t_base < p_end; t_base += 16) {
-            int tile_len = min(16, p_end - t_base);
-            int total_heads = 2 * tile_len;
-            for (int h_idx = subwarp_id; h_idx < total_heads; h_idx += num_subwarps) {
-                bool is_v = h_idx >= tile_len;
-                int ti = is_v ? (h_idx - tile_len) : h_idx;
-                int pos = t_base + ti;
-                size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
-                size_t head_idx = slot * B_KV_HEADS + kvh;
-                uint4 dec = is_v
-                    ? kv12s_load8_subwarp16_stream(v_heads, v_spills, head_idx, l2_pol)
-                    : kv12s_load8_subwarp16_stream(k_heads, k_spills, head_idx, l2_pol);
-                if (is_v) s_v[ti][lane16] = dec;
-                else s_k[ti][lane16] = dec;
-            }
-            __syncthreads();
+        if constexpr (PIPE_KV12S) {
+            int full_end = p_start + (((p_end - p_start) >> 4) << 4);
+            if (full_end > p_start) {
+                int p_i = p_start + subwarp_id;
+                size_t slot0 = ((size_t)bt[p_i >> 7] << 7) | (size_t)(p_i & 127);
+                size_t h0 = slot0 * B_KV_HEADS + kvh;
+                uint4 raw_k = kv12s_fetch_raw16(k_heads, h0, l2_pol);
+                uint4 raw_v = kv12s_fetch_raw16(v_heads, h0, l2_pol);
+                for (int t_base = p_start; t_base < full_end; t_base += 16) {
+                    s_k[subwarp_id][lane16] = kv12s_decode_raw16(raw_k, k_spills, l2_pol);
+                    s_v[subwarp_id][lane16] = kv12s_decode_raw16(raw_v, v_spills, l2_pol);
+                    __syncthreads();
 
-            if (warp_id < 3) {
-                for (int ti = 0; ti < tile_len; ++ti) {
-                    int pos = t_base + ti;
-                    int dist = cur_pos - pos;
-                    int r_idx = (dist < 1024) ? dist : 1024;
-                    uint2 kp = reinterpret_cast<const uint2*>(s_k[ti])[lane];
-                    uint2 vp = reinterpret_cast<const uint2*>(s_v[ti])[lane];
-                    const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kp);
-                    const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vp);
-                    float2 ka = __bfloat1622float2(k2[0]), kc = __bfloat1622float2(k2[1]);
-                    float2 va = __bfloat1622float2(v2[0]), vc = __bfloat1622float2(v2[1]);
-
-                    float dot = fmaf(q0, ka.x, fmaf(q1, ka.y, fmaf(q2, kc.x, q3 * kc.y)));
-                    float score = b_warp_allreduce(dot) + b_eval_rel_bias(rel_bias, r_cur, rel_proj_t, sinks, b, qh, dist);
-
-                    float new_m = fmaxf(m_run, score);
-                    float exp_old = (m_run == -INFINITY) ? 0.0f : __expf(m_run - new_m);
-                    float exp_cur = __expf(score - new_m);
-                    o0 = fmaf(o0, exp_old, exp_cur * va.x);
-                    o1 = fmaf(o1, exp_old, exp_cur * va.y);
-                    o2 = fmaf(o2, exp_old, exp_cur * vc.x);
-                    o3 = fmaf(o3, exp_old, exp_cur * vc.y);
-                    l_run = fmaf(l_run, exp_old, exp_cur);
-                    m_run = new_m;
+                    uint4 next_raw_k, next_raw_v;
+                    bool has_next = (t_base + 16 < full_end);
+                    if (has_next) {
+                        int pn = (t_base + 16) + subwarp_id;
+                        size_t slotn = ((size_t)bt[pn >> 7] << 7) | (size_t)(pn & 127);
+                        size_t hn = slotn * B_KV_HEADS + kvh;
+                        next_raw_k = kv12s_fetch_raw16(k_heads, hn, l2_pol);
+                        next_raw_v = kv12s_fetch_raw16(v_heads, hn, l2_pol);
+                    }
+                    compute_greedy_tile(t_base, 16);
+                    __syncthreads();
+                    if (has_next) {
+                        raw_k = next_raw_k;
+                        raw_v = next_raw_v;
+                    }
                 }
             }
-            __syncthreads();
+            if (full_end < p_end) {
+                int t_base = full_end;
+                int tile_len = p_end - t_base;
+                int total_heads = 2 * tile_len;
+                for (int h_idx = subwarp_id; h_idx < total_heads; h_idx += num_subwarps) {
+                    bool is_v = h_idx >= tile_len;
+                    int ti = is_v ? (h_idx - tile_len) : h_idx;
+                    int pos = t_base + ti;
+                    size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+                    size_t head_idx = slot * B_KV_HEADS + kvh;
+                    uint4 dec = is_v
+                        ? kv12s_load8_subwarp16_stream(v_heads, v_spills, head_idx, l2_pol)
+                        : kv12s_load8_subwarp16_stream(k_heads, k_spills, head_idx, l2_pol);
+                    if (is_v) s_v[ti][lane16] = dec;
+                    else s_k[ti][lane16] = dec;
+                }
+                __syncthreads();
+                compute_greedy_tile(t_base, tile_len);
+                __syncthreads();
+            }
+        } else {
+            for (int t_base = p_start; t_base < p_end; t_base += 16) {
+                int tile_len = min(16, p_end - t_base);
+                int total_heads = 2 * tile_len;
+                for (int h_idx = subwarp_id; h_idx < total_heads; h_idx += num_subwarps) {
+                    bool is_v = h_idx >= tile_len;
+                    int ti = is_v ? (h_idx - tile_len) : h_idx;
+                    int pos = t_base + ti;
+                    size_t slot = ((size_t)bt[pos >> 7] << 7) | (size_t)(pos & 127);
+                    size_t head_idx = slot * B_KV_HEADS + kvh;
+                    uint4 dec = is_v
+                        ? kv12s_load8_subwarp16_stream(v_heads, v_spills, head_idx, l2_pol)
+                        : kv12s_load8_subwarp16_stream(k_heads, k_spills, head_idx, l2_pol);
+                    if (is_v) s_v[ti][lane16] = dec;
+                    else s_k[ti][lane16] = dec;
+                }
+                __syncthreads();
+                compute_greedy_tile(t_base, tile_len);
+                __syncthreads();
+            }
         }
     }
 
@@ -6026,10 +6080,20 @@ void launch_multiseq_attn_kv12s_stage1(
     float* partial_out, float* partial_m, float* partial_l,
     cudaStream_t stream
 ) {
+    static const bool pipe_greedy = []() {
+        const char* ev = getenv("INKLING_KV12S_PIPE_GREEDY");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
     dim3 grid(B_KV_HEADS, max_splits, B);
-    multiseq_attn_kv12s_stage1_kernel<<<grid, 256, 0, stream>>>(
-        q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, d_seq_block_tables, max_global_pages,
-        d_seq_slots, d_seq_pos, max_splits, B, partial_out, partial_m, partial_l);
+    if (pipe_greedy) {
+        multiseq_attn_kv12s_stage1_kernel<true><<<grid, 256, 0, stream>>>(
+            q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, d_seq_block_tables, max_global_pages,
+            d_seq_slots, d_seq_pos, max_splits, B, partial_out, partial_m, partial_l);
+    } else {
+        multiseq_attn_kv12s_stage1_kernel<false><<<grid, 256, 0, stream>>>(
+            q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, d_seq_block_tables, max_global_pages,
+            d_seq_slots, d_seq_pos, max_splits, B, partial_out, partial_m, partial_l);
+    }
 }
 
 // ===========================================================================
