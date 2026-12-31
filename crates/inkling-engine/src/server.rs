@@ -425,6 +425,19 @@ fn parse_ms_spec_prefill_k(raw: Option<&str>) -> usize {
 
 const MS_DP_R253D: usize = 4;
 
+fn ms_r257_curve_mode() -> usize {
+    static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("INKLING_MS_VERIFY_CURVE").ok().as_deref() {
+        Some("r257g8") => 2,
+        Some("r257") => 1,
+        _ => 0,
+    })
+}
+
+fn ms_r257_curve_enabled() -> bool {
+    ms_r257_curve_mode() > 0
+}
+
 fn ms_r253d_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -456,10 +469,31 @@ fn ms_zero_alloc_cd_mode() -> usize {
     })
 }
 
-/// R255 (Astra C3 W3): Short-context C6-C8 measured MT4+MB2+G4 verify+commit curve (eliminates fake 22->23 & 31->32 cliffs).
+/// R255/R257: Short-context C6-C8 verify+commit curve (r257 adds exact Astra gt4=1 MR_SUB=2->4 surcharge).
 #[inline]
-fn ms_r253d_verify_commit_ms(t: usize) -> f64 {
+fn ms_r253d_verify_commit_ms(t: usize, gt4: bool) -> f64 {
     let x = t.clamp(1, 64) as f64;
+    let cm = ms_r257_curve_mode();
+    if cm == 2 {
+        // Fitted on 539 live bellatrix g8_g8 B=8 MSPROF observations (slope -30..38% vs g4_g4!).
+        let base = match t {
+            0..=8 => ms_spec_est_verify_ms(t, false) + 0.50 + 0.042 * x,
+            9..=13 => 48.5 + (x - 8.0) * 2.2 + 0.50 + 0.042 * x,
+            14..=24 => 68.459 + 1.754 * (x - 16.0),
+            _ => 82.491 + 1.339 * (x - 24.0),
+        };
+        return base + if gt4 { 6.215 } else { 0.0 };
+    }
+    if cm == 1 {
+        let base = match t {
+            0..=8 => ms_spec_est_verify_ms(t, false) + 0.50 + 0.042 * x,
+            9..=13 => 48.5 + (x - 8.0) * 2.5 + 0.50 + 0.042 * x,
+            14..=24 => 70.25065 + 2.84452 * (x - 16.0),
+            25..=42 => 93.00681 + 1.87934 * (x - 24.0),
+            _ => 126.83493 + (30.5 / 14.0 + 0.042) * (x - 42.0),
+        };
+        return base + if gt4 { 4.77122 } else { 0.0 };
+    }
     let verify = match t {
         0..=8 => ms_spec_est_verify_ms(t, false),
         9..=15 => 48.5 + (x - 8.0) * 2.5,
@@ -773,7 +807,7 @@ fn allocate_ms_spec_lengths_bounded(
                 continue;
             }
             let prior_v = if mode == MS_DP_R253D {
-                ms_r253d_verify_commit_ms(t)
+                ms_r253d_verify_commit_ms(t, gt4 != 0)
             } else {
                 ms_spec_est_verify_ms(t, gt4 != 0)
             };
@@ -2446,7 +2480,11 @@ fn engine_worker(
                 let measured_draft_cost = if neural_calls == 0 {
                     0.0
                 } else if batch_draft && (4..=8).contains(&neural_calls) {
-                    let prior = [0.0, 2.6, 3.9, 4.8, 5.74, 6.79, 7.52, 8.31, 8.60][neural_calls];
+                    let w4a4_on = matches!(std::env::var("INKLING_D5_W4A4_MLP").ok().as_deref(), Some("1" | "2"));
+                    let head_a4 = std::env::var("INKLING_D5_HEAD_W4A4").ok().as_deref() == Some("1");
+                    let attn_a4 = std::env::var("INKLING_D5_W4A4_ATTN").ok().as_deref() == Some("1");
+                    let p8 = if w4a4_on && head_a4 && attn_a4 { 5.24 } else if w4a4_on && head_a4 { 6.80 } else if w4a4_on { 7.94 } else if ms_r257_curve_enabled() { 10.02 } else { 8.60 };
+                    let prior = [0.0, 2.6, 3.9, 4.8, 5.74, 6.79, 7.52, 8.31, p8][neural_calls];
                     if ms_prof_draft_ms.is_finite() && ms_prof_draft_ms > 0.0 {
                         ms_prof_draft_ms.clamp(prior * 0.75, prior * 1.35)
                     } else {
@@ -2838,7 +2876,11 @@ fn engine_worker(
 
                 let ms_prof_commit_ms = t_ms_commit.elapsed().as_secs_f64() * 1000.0;
                 if let Some(lt) = ms_lat_tracker.as_mut() {
-                    let prior_ms = ms_spec_est_verify_ms(t_total, max_l_gt4);
+                    let prior_ms = if short_fit {
+                        ms_r253d_verify_commit_ms(t_total, max_l_gt4)
+                    } else {
+                        ms_spec_est_verify_ms(t_total, max_l_gt4)
+                    };
                     lt.observe(t_total, max_l_gt4, ms_prof_verify_ms + ms_prof_commit_ms, prior_ms);
                 }
                 {

@@ -27,6 +27,10 @@
 #include <cuda_fp4.h>
 #include <cuda_fp16.h>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <type_traits>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1367,6 +1371,17 @@ struct LoraSlotGpu {
     __nv_bfloat16* ctrl_b[12][4][3];
 };
 
+struct alignas(64) MsMeta {
+    int32_t toks[64], slots[64], pos[64], adapters[64];
+    int32_t seq[16], start[16], len[16], base[16];
+};
+static_assert(std::is_standard_layout_v<MsMeta> && std::is_trivially_copyable_v<MsMeta>);
+static_assert(sizeof(int32_t) == 4 && sizeof(MsMeta) == 1280 && alignof(MsMeta) == 64);
+static_assert(offsetof(MsMeta, toks) == 0 && offsetof(MsMeta, slots) == 256);
+static_assert(offsetof(MsMeta, pos) == 512 && offsetof(MsMeta, adapters) == 768);
+static_assert(offsetof(MsMeta, seq) == 1024 && offsetof(MsMeta, start) == 1088);
+static_assert(offsetof(MsMeta, len) == 1152 && offsetof(MsMeta, base) == 1216);
+
 struct InklingRuntimeHandle {
     cudaStream_t stream;
     cublasHandle_t cublas;
@@ -1431,6 +1446,9 @@ struct InklingRuntimeHandle {
     int32_t* d_ms_b_seg_len;          // [16]
     int32_t* d_ms_b_pos_base;         // [16]
     int32_t* d_ms_b_accepted;         // [16]
+    MsMeta* h_ms_meta;
+    MsMeta* d_ms_meta;
+    bool ms_meta_pending;
     __nv_bfloat16** d_swa_k_ptrs;         // [40]
     __nv_bfloat16** d_swa_v_ptrs;         // [40]
     __nv_bfloat16** d_tree_k_local_ptrs;  // [40]
@@ -2037,13 +2055,29 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     for (int i = 0; i < max_global_pages; ++i) rt->h_seq_block_tables[i] = i;
     cudaMemcpyAsync(rt->d_seq_block_tables, h_bt.data(),
         (size_t)max_global_pages * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    rt->d_ms_seq_slots = static_cast<int32_t*>(gpu_alloc_copy(nullptr, InklingRuntimeHandle::MAX_MS_SPEC_T * sizeof(int32_t), rt->stream));
-    rt->d_ms_seq_pos = static_cast<int32_t*>(gpu_alloc_copy(nullptr, InklingRuntimeHandle::MAX_MS_SPEC_T * sizeof(int32_t), rt->stream));
-    rt->d_ms_token_slots = static_cast<int32_t*>(gpu_alloc_copy(nullptr, InklingRuntimeHandle::MAX_MS_SPEC_T * sizeof(int32_t), rt->stream));
-    rt->d_ms_b_seq_slots = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
-    rt->d_ms_b_seg_start = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
-    rt->d_ms_b_seg_len = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
-    rt->d_ms_b_pos_base = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
+    if (cudaMallocHost(&rt->h_ms_meta, sizeof(MsMeta)) != cudaSuccess ||
+        cudaMalloc(&rt->d_ms_meta, sizeof(MsMeta)) != cudaSuccess ||
+        !rt->h_ms_meta || !rt->d_ms_meta ||
+        (reinterpret_cast<uintptr_t>(rt->h_ms_meta) & 63u) ||
+        (reinterpret_cast<uintptr_t>(rt->d_ms_meta) & 63u)) {
+        inkling_runtime_destroy(rt);
+        return nullptr;
+    }
+    ::new (static_cast<void*>(rt->h_ms_meta)) MsMeta{};
+    rt->ms_meta_pending = false;
+    {
+        auto* meta_bytes = reinterpret_cast<unsigned char*>(rt->d_ms_meta);
+        auto meta_view = [meta_bytes](size_t off) {
+            return reinterpret_cast<int32_t*>(meta_bytes + off);
+        };
+        rt->d_ms_seq_slots   = meta_view(offsetof(MsMeta, slots));
+        rt->d_ms_seq_pos     = meta_view(offsetof(MsMeta, pos));
+        rt->d_ms_token_slots = meta_view(offsetof(MsMeta, adapters));
+        rt->d_ms_b_seq_slots = meta_view(offsetof(MsMeta, seq));
+        rt->d_ms_b_seg_start = meta_view(offsetof(MsMeta, start));
+        rt->d_ms_b_seg_len   = meta_view(offsetof(MsMeta, len));
+        rt->d_ms_b_pos_base  = meta_view(offsetof(MsMeta, base));
+    }
     rt->d_ms_b_accepted = static_cast<int32_t*>(gpu_alloc_copy(nullptr, 16 * sizeof(int32_t), rt->stream));
     rt->d_swa_k_ptrs = nullptr;
     rt->d_swa_v_ptrs = nullptr;
@@ -3031,13 +3065,8 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     if (rt->d_kv12_any_ovf) cudaFree(rt->d_kv12_any_ovf);
     if (rt->h_kv12_any_ovf) cudaFreeHost(rt->h_kv12_any_ovf);
     if (rt->d_seq_block_tables) cudaFree(rt->d_seq_block_tables);
-    if (rt->d_ms_seq_slots) cudaFree(rt->d_ms_seq_slots);
-    if (rt->d_ms_seq_pos) cudaFree(rt->d_ms_seq_pos);
-    if (rt->d_ms_token_slots) cudaFree(rt->d_ms_token_slots);
-    if (rt->d_ms_b_seq_slots) cudaFree(rt->d_ms_b_seq_slots);
-    if (rt->d_ms_b_seg_start) cudaFree(rt->d_ms_b_seg_start);
-    if (rt->d_ms_b_seg_len) cudaFree(rt->d_ms_b_seg_len);
-    if (rt->d_ms_b_pos_base) cudaFree(rt->d_ms_b_pos_base);
+    if (rt->d_ms_meta) { cudaFree(rt->d_ms_meta); rt->d_ms_meta = nullptr; }
+    if (rt->h_ms_meta) { cudaFreeHost(rt->h_ms_meta); rt->h_ms_meta = nullptr; }
     if (rt->d_ms_b_accepted) cudaFree(rt->d_ms_b_accepted);
     if (rt->d_swa_k_ptrs) cudaFree(rt->d_swa_k_ptrs);
     if (rt->d_swa_v_ptrs) cudaFree(rt->d_swa_v_ptrs);
@@ -7063,7 +7092,9 @@ static int emit_multiseq_spec_48visit_body(
     }
     MsKernelProf* kpp = do_kprof ? &kp : nullptr;
     size_t t_hid_bytes = (size_t)T * RT_HIDDEN * sizeof(float);
-    batch_embed_rmsnorm_f32_kernel<<<T, 256, 0, rt->stream>>>(rt->embed, rt->embed_norm, rt->d_b_toks, rt->d_b_cur, T);
+    const auto* ms_toks = reinterpret_cast<const int32_t*>(
+        reinterpret_cast<const unsigned char*>(rt->d_ms_meta) + offsetof(MsMeta, toks));
+    batch_embed_rmsnorm_f32_kernel<<<T, 256, 0, rt->stream>>>(rt->embed, rt->embed_norm, ms_toks, rt->d_b_cur, T);
 
     int num_blocks = 0;
     int visit = 0;
@@ -7145,6 +7176,37 @@ static int emit_multiseq_spec_48visit_body(
     }
     cudaError_t err = cudaPeekAtLastError();
     return (err == cudaSuccess) ? 0 : static_cast<int>(err);
+}
+
+static cudaError_t upload_ms_meta(
+    InklingRuntimeHandle* rt, int T, int B,
+    const int32_t* toks, const int32_t* slots, const int32_t* pos, const int32_t* adapters,
+    const int32_t* seq, const int32_t* start, const int32_t* len, const int32_t* base
+) {
+    if (!rt || !rt->h_ms_meta || !rt->d_ms_meta ||
+        B < 1 || B > 16 || T < B || T > 64 ||
+        !toks || !slots || !pos || !adapters || !seq || !start || !len || !base) {
+        return cudaErrorInvalidValue;
+    }
+    if (rt->ms_meta_pending) {
+        cudaError_t e = cudaStreamSynchronize(rt->stream);
+        if (e != cudaSuccess) return e;
+        rt->ms_meta_pending = false;
+    }
+    MsMeta& h = *rt->h_ms_meta;
+    const size_t tb = static_cast<size_t>(T) * sizeof(int32_t);
+    const size_t bb = static_cast<size_t>(B) * sizeof(int32_t);
+    memcpy(h.toks, toks, tb);
+    memcpy(h.slots, slots, tb);
+    memcpy(h.pos, pos, tb);
+    memcpy(h.adapters, adapters, tb);
+    memcpy(h.seq, seq, bb);
+    memcpy(h.start, start, bb);
+    memcpy(h.len, len, bb);
+    memcpy(h.base, base, bb);
+    cudaError_t e = cudaMemcpyAsync(rt->d_ms_meta, rt->h_ms_meta, sizeof(MsMeta), cudaMemcpyHostToDevice, rt->stream);
+    if (e == cudaSuccess) rt->ms_meta_pending = true;
+    return e;
 }
 
 } // namespace inkling
@@ -7233,14 +7295,9 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
     int split_bucket = (max_global_splits <= 6) ? 0 : ((max_global_splits <= 24) ? 1 : 2);
     bool do_logits = (compute_logits && out_argmax_host);
 
-    cudaError_t h2d = cudaMemcpyAsync(rt->d_b_toks, tokens_host, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_seq_slots, h_tok_seq_slots, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_seq_pos, h_tok_pos, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_token_slots, h_tok_adapter_slots, (size_t)T * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_b_seq_slots, seq_slots_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_b_seg_start, seg_starts_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_b_seg_len, seg_lens_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
-    if (h2d == cudaSuccess) h2d = cudaMemcpyAsync(rt->d_ms_b_pos_base, pos_bases_host, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream);
+    cudaError_t h2d = inkling::upload_ms_meta(
+        rt, T, B, tokens_host, h_tok_seq_slots, h_tok_pos, h_tok_adapter_slots,
+        seq_slots_host, seg_starts_host, seg_lens_host, pos_bases_host);
     if (h2d != cudaSuccess) return static_cast<int>(h2d);
 
     static uint64_t s_ms_hits = 0, s_ms_caps = 0, s_ms_eager = 0, s_ms_full = 0;
@@ -7321,6 +7378,7 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
     }
     cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
     if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+    rt->ms_meta_pending = false;
     if (rt->use_kv12s && *rt->h_kv12_any_ovf != 0) return -20;
 
     rt->last_ms_spec_B = B;

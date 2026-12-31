@@ -4471,6 +4471,14 @@ impl InklingEngineRuntime {
                 post.push((item, emitted, accepted, next_tok, finished));
             }
             self.gpu.commit_multi_seq_spec(&commit_lens, use_dflash)?;
+            if std::env::var_os("INKLING_D5_AL_PROBE").is_some() {
+                for chunk in neural_misses.chunks(8) {
+                    if use_batch_draft && (4..=8).contains(&chunk.len()) {
+                        let accepted: usize = chunk.iter().map(|&(i, _, _, _, _)| post[i].2).sum();
+                        eprintln!("[D5AL] b={} accepted={} rows={}", chunk.len(), accepted, chunk.len());
+                    }
+                }
+            }
 
             let mut still_active = Vec::with_capacity(b);
             for (mut item, emitted, accepted, next_tok, finished) in post {
