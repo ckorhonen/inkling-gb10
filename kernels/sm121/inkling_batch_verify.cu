@@ -11,6 +11,8 @@
 #include "inkling_sm121.h"
 #include "inkling_l2.cuh"
 #include "inkling_pico12_kv12.cuh"
+#include "inkling_head_score.cuh"
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -43,6 +45,7 @@ constexpr float B_QK_CLIP = 22.627416997969522f;
 constexpr float B_REL_CLIP = 8.0f;
 constexpr float B_ROUTE_SCALE = 8.0f;
 constexpr float B_LOGIT_SOFTCAP = 30.0f;
+static_assert(B_LOGIT_SOFTCAP == HEAD_LOGIT_SOFTCAP);
 constexpr float B_LOG_FLOOR = 8192.0f;
 constexpr float B_LOG_ALPHA = 0.1f;
 
@@ -3022,7 +3025,7 @@ __global__ void batch_lm_head_softcap_f32_kernel(
         if (m < M) {
             float sum = b_warp_sum(acc[m]);
             if (lane == 0) {
-                logits_f32[(size_t)m * B_VOCAB + tok] = B_LOGIT_SOFTCAP * tanhf(sum / B_LOGIT_SOFTCAP);
+                logits_f32[(size_t)m * B_VOCAB + tok] = head_score_f32(sum);
             }
         }
     }
@@ -3466,6 +3469,119 @@ __device__ __forceinline__ float b_ordered_u32_to_float(uint32_t u) {
     return __uint_as_float(f);
 }
 
+__device__ __forceinline__
+void cert_normalize_interval(float& lo, float& hi) {
+    if (!isfinite(lo) || !isfinite(hi) || !(lo <= hi)) {
+        lo = -CUDART_INF_F;
+        hi = CUDART_INF_F;
+        return;
+    }
+
+    // Widen endpoints in the FTZ-sensitive subnormal neighborhood.
+    const uint32_t al = __float_as_uint(lo) & 0x7fffffffu;
+    const uint32_t ah = __float_as_uint(hi) & 0x7fffffffu;
+    if (al < 0x00800000u) lo = -0x1p-126f;
+    if (ah < 0x00800000u) hi = 0x1p-126f;
+}
+
+__device__ __forceinline__
+uint32_t cert_result_key(float x) {
+    const uint32_t bits = __float_as_uint(x);
+    const uint32_t mag = bits & 0x7fffffffu;
+    // Match numeric equality of +0 and -0.
+    if (mag == 0u) return 0x80000000u;
+    return b_float_to_ordered_u32(x);
+}
+
+// Characterize every non-NaN FP32 raw input with the same scalar score helper.
+__global__ void cert_measure_score_bins_kernel(uint2* ranges) {
+    const uint32_t bin = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    uint32_t lo = 0xffffffffu;
+    uint32_t hi = 0u;
+    for (uint32_t j = tid; j < 65536u; j += blockDim.x) {
+        const uint32_t key = (bin << 16) | j;
+        if (key < 0x007fffffu || key > 0xff800000u) continue;
+
+        const float z = b_ordered_u32_to_float(key);
+        const float y = head_score_f32(z);
+        const uint32_t mag = __float_as_uint(y) & 0x7fffffffu;
+        if (mag >= 0x7f800000u) {
+            lo = 0u;
+            hi = 0xffffffffu;
+        } else if (mag < 0x00800000u) {
+            lo = min(lo, b_float_to_ordered_u32(-0x1p-126f));
+            hi = max(hi, b_float_to_ordered_u32(0x1p-126f));
+        } else {
+            const uint32_t k = cert_result_key(y);
+            lo = min(lo, k);
+            hi = max(hi, k);
+        }
+    }
+
+    __shared__ uint2 s[256];
+    s[tid] = make_uint2(lo, hi);
+    __syncthreads();
+    for (int d = 128; d > 0; d >>= 1) {
+        if (tid < static_cast<unsigned>(d)) {
+            s[tid].x = min(s[tid].x, s[tid + d].x);
+            s[tid].y = max(s[tid].y, s[tid + d].y);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) ranges[bin] = s[0];
+}
+
+__global__ void cert_build_score_cut_kernel(uint2* ranges, uint32_t* cut) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    constexpr uint32_t first = 0x007fu;
+    constexpr uint32_t last = 0xff80u;
+    for (uint32_t i = 0; i < CERT_SCORE_BINS; ++i) cut[i] = 0u;
+
+    // Inclusive prefix maximum and suffix minimum over valid raw-input bins.
+    uint32_t p = 0u;
+    for (uint32_t i = first; i <= last; ++i) {
+        p = max(p, ranges[i].y);
+        ranges[i].y = p;
+    }
+    uint32_t s = 0xffffffffu;
+    for (int i = static_cast<int>(last); i >= static_cast<int>(first); --i) {
+        s = min(s, ranges[i].x);
+        ranges[i].x = s;
+    }
+
+    // First prefix upper bound overlapping each suffix lower bound.
+    uint32_t k = first;
+    for (uint32_t i = first; i <= last; ++i) {
+        const uint32_t lower = ranges[i].x;
+        while (k < i && ranges[k].y < lower) ++k;
+        cut[i] = k;
+    }
+}
+
+bool cert_screen_requested() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("INKLING_CERT_EXACT_SOFTCAP");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return enabled;
+}
+
+// max_lb holds 32 ordered-LB words followed by 65536 immutable cut entries.
+// temporary_logits provides at least 65536 * sizeof(uint2) bytes during init.
+int initialize_cert_score_table(float* max_lb, float* temporary_logits, cudaStream_t stream) {
+    if (!max_lb || !temporary_logits) return static_cast<int>(cudaErrorInvalidValue);
+    auto* ranges = reinterpret_cast<uint2*>(temporary_logits);
+    auto* cut = reinterpret_cast<uint32_t*>(max_lb) + CERT_LB_WORDS;
+    cert_measure_score_bins_kernel<<<CERT_SCORE_BINS, 256, 0, stream>>>(ranges);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return static_cast<int>(e);
+    cert_build_score_cut_kernel<<<1, 1, 0, stream>>>(ranges, cut);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return static_cast<int>(e);
+    return static_cast<int>(cudaStreamSynchronize(stream));
+}
+
 // 1-CTA init for fused atomicMax lower bound, candidate count, and exact done-counter.
 __global__ void batch_cert_init_kernel(
     uint32_t* __restrict__ max_lb_u32,
@@ -3636,6 +3752,7 @@ __global__ __launch_bounds__(384) void batch_cert_int6_tc_screen_kernel(
             } else {
                 lo = -INFINITY; hi = CUDART_INF_F;
             }
+            cert_normalize_interval(lo, hi);
         }
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
@@ -3905,6 +4022,7 @@ __global__ __launch_bounds__(384) void batch_cert_int4_tc_screen_kernel(
             } else {
                 lo = -INFINITY; hi = CUDART_INF_F;
             }
+            cert_normalize_interval(lo, hi);
         }
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
@@ -3946,20 +4064,25 @@ __global__ void batch_cert_tile_reduce_lb_kernel(
 
 __global__ void batch_cert_tile_collect_kernel(
     const float* __restrict__ tile_hi,      // [M, I6_NCTA]
-    const uint32_t* __restrict__ max_lb_u32,// [M]
+    const uint32_t* __restrict__ max_lb_u32,// [CERT_LB_WORDS + CERT_SCORE_BINS]
     int32_t* __restrict__ cand_tiles,       // [M, MAX_CERT_CANDS]
     int32_t* __restrict__ cand_cnt,         // [M]
     int M
 ) {
     int m = blockIdx.y;
     if (m >= M) return;
-    float thresh = b_ordered_u32_to_float(max_lb_u32[m]);
+    const uint32_t lb = max_lb_u32[m];
+    const uint32_t lb_bin = lb >> 16;
+    const uint32_t* cuts = max_lb_u32 + CERT_LB_WORDS;
+    const uint32_t threshold_bin = cuts[lb_bin];
+    const bool invalid_lb = lb <= 0x007fffffu || lb >= 0xff800000u;
     const float* row = tile_hi + (size_t)m * I6_NCTA;
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = gridDim.x * blockDim.x;
     for (int cta = gid; cta < I6_NCTA; cta += stride) {
         float hv = row[cta];
-        if (!isfinite(hv) || hv >= thresh) {
+        const uint32_t upper_bin = b_float_to_ordered_u32(hv) >> 16;
+        if (invalid_lb || !isfinite(hv) || upper_bin >= threshold_bin) {
             int pos = atomicAdd(&cand_cnt[m], 1);
             if (pos < MAX_CERT_TILES) cand_tiles[(size_t)m * MAX_CERT_CANDS + pos] = cta;
         }
@@ -3985,7 +4108,7 @@ __global__ void batch_cert_exact_bf16_tiles_stage1_kernel(
     int cnt = cand_cnt[m];
     bool overflow = (cnt > MAX_CERT_TILES) || (cnt <= 0);
 
-    __shared__ __nv_bfloat16 s_x[B_HIDDEN];
+    __shared__ __align__(16) __nv_bfloat16 s_x[B_HIDDEN];
     for (int i = threadIdx.x; i < B_HIDDEN; i += blockDim.x) s_x[i] = x_bf16[(size_t)m * B_HIDDEN + i];
     __syncthreads();
 
@@ -4000,7 +4123,7 @@ __global__ void batch_cert_exact_bf16_tiles_stage1_kernel(
     int idx_step = CERT_EXACT_SPLITS * WARPS;
 
     float best_v = -INFINITY;
-    int32_t best_id = 0;
+    int32_t best_id = INT32_MAX;
 
     for (int idx = idx_start; idx < n_eval; idx += idx_step) {
         int r = overflow ? idx : (cand_tiles[(size_t)m * MAX_CERT_CANDS + (idx >> 4)] * 16 + (idx & 15));
@@ -4021,8 +4144,9 @@ __global__ void batch_cert_exact_bf16_tiles_stage1_kernel(
         }
         acc = b_warp_sum(acc);
         if (lane == 0) {
-            if (acc > best_v || (acc == best_v && r < best_id)) {
-                best_v = acc;
+            const float score = head_score_f32(acc);
+            if (head_better(score, r, best_v, best_id)) {
+                best_v = score;
                 best_id = r;
             }
         }
@@ -4035,7 +4159,7 @@ __global__ void batch_cert_exact_bf16_tiles_stage1_kernel(
     if (threadIdx.x == 0) {
         float mv = s_bv[0]; int32_t mi = s_bi[0];
         for (int w = 1; w < WARPS; ++w) {
-            if (s_bv[w] > mv || (s_bv[w] == mv && s_bi[w] < mi)) {
+            if (head_better(s_bv[w], s_bi[w], mv, mi)) {
                 mv = s_bv[w]; mi = s_bi[w];
             }
         }
@@ -4051,9 +4175,9 @@ __global__ void batch_cert_exact_bf16_tiles_stage1_kernel(
             for (int s = 1; s < CERT_EXACT_SPLITS; ++s) {
                 float v = pv[s];
                 int32_t id = pi[s];
-                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+                if (head_better(v, id, bv, bi)) { bv = v; bi = id; }
             }
-            out_argmax[m] = bi;
+            out_argmax[m] = (bi == INT32_MAX) ? 0 : bi;
         }
     }
 }
@@ -4163,6 +4287,7 @@ __global__ __launch_bounds__(384) void batch_cert_int6_tc_screen_m32_kernel(
                 float slop = (fabsf(s) + B) * 0x1p-20f + 1e-30f;
                 if (isfinite(s) && isfinite(B) && xn <= 1048576.0f) { lo = s - B - slop; hi = s + B + slop; }
                 else { lo = -INFINITY; hi = CUDART_INF_F; }
+                cert_normalize_interval(lo, hi);
             }
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) {
@@ -4284,6 +4409,7 @@ __global__ __launch_bounds__(384) void batch_cert_int4_tc_screen_m32_kernel(
                 float slop = (fabsf(s) + B) * 0x1p-20f + 1e-30f;
                 if (isfinite(s) && isfinite(B) && xn <= 1048576.0f) { lo = s - B - slop; hi = s + B + slop; }
                 else { lo = -INFINITY; hi = CUDART_INF_F; }
+                cert_normalize_interval(lo, hi);
             }
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) {
@@ -4307,7 +4433,7 @@ void launch_batch_certified_lm_head_argmax(
     const __half* u_i6_rt,
     const float* u_i6_nv,
     float* tile_scratch, // >= 32 * I6_NCTA floats (reuses d_b_logits!)
-    float* max_lb,
+    float* max_lb, // [32 + CERT_SCORE_BINS], table initialized before screened use
     int32_t* cand_tiles,
     int32_t* cand_cnt,
     float* exact_part_vals,
@@ -4320,17 +4446,19 @@ void launch_batch_certified_lm_head_argmax(
     float* tile_hi = tile_scratch;
     if (M <= 32) {
         batch_cert_init_kernel<<<1, 64, 0, stream>>>(max_lb_u32, cand_cnt, done_cnt, M);
-        if (M <= 8) {
-            batch_cert_int6_tc_screen_kernel<false><<<I6_NCTA, 384, 0, stream>>>(
-                x_bf16, u_i6_q, u_i6_sc, u_i6_rt, u_i6_nv, max_lb_u32, tile_hi, M);
-        } else if (M <= 16) {
-            batch_cert_int6_tc_screen_kernel<true><<<I6_NCTA, 384, 0, stream>>>(
-                x_bf16, u_i6_q, u_i6_sc, u_i6_rt, u_i6_nv, max_lb_u32, tile_hi, M);
-        } else {
-            batch_cert_int6_tc_screen_m32_kernel<<<I6_NCTA, 384, 0, stream>>>(
-                x_bf16, u_i6_q, u_i6_sc, u_i6_rt, u_i6_nv, max_lb_u32, tile_hi, M);
+        if (cert_screen_requested()) {
+            if (M <= 8) {
+                batch_cert_int6_tc_screen_kernel<false><<<I6_NCTA, 384, 0, stream>>>(
+                    x_bf16, u_i6_q, u_i6_sc, u_i6_rt, u_i6_nv, max_lb_u32, tile_hi, M);
+            } else if (M <= 16) {
+                batch_cert_int6_tc_screen_kernel<true><<<I6_NCTA, 384, 0, stream>>>(
+                    x_bf16, u_i6_q, u_i6_sc, u_i6_rt, u_i6_nv, max_lb_u32, tile_hi, M);
+            } else {
+                batch_cert_int6_tc_screen_m32_kernel<<<I6_NCTA, 384, 0, stream>>>(
+                    x_bf16, u_i6_q, u_i6_sc, u_i6_rt, u_i6_nv, max_lb_u32, tile_hi, M);
+            }
+            batch_cert_tile_collect_kernel<<<dim3(48, M), 256, 0, stream>>>(tile_hi, max_lb_u32, cand_tiles, cand_cnt, M);
         }
-        batch_cert_tile_collect_kernel<<<dim3(48, M), 256, 0, stream>>>(tile_hi, max_lb_u32, cand_tiles, cand_cnt, M);
         batch_cert_exact_bf16_tiles_stage1_kernel<<<dim3(CERT_EXACT_SPLITS, M), 256, 0, stream>>>(
             x_bf16, unembed_w, cand_tiles, cand_cnt, exact_part_vals, exact_part_ids, done_cnt, out_argmax, M);
     } else {
@@ -4353,7 +4481,7 @@ void launch_batch_certified_lm_head_argmax_i4(
     const __half* u_i4_rt,
     const float* u_i4_nv,
     float* tile_scratch,
-    float* max_lb,
+    float* max_lb, // [32 + CERT_SCORE_BINS], table initialized before screened use
     int32_t* cand_tiles,
     int32_t* cand_cnt,
     float* exact_part_vals,
@@ -4366,17 +4494,19 @@ void launch_batch_certified_lm_head_argmax_i4(
     float* tile_hi = tile_scratch;
     if (M <= 32) {
         batch_cert_init_kernel<<<1, 64, 0, stream>>>(max_lb_u32, cand_cnt, done_cnt, M);
-        if (M <= 8) {
-            batch_cert_int4_tc_screen_kernel<false><<<I6_NCTA, 384, 0, stream>>>(
-                x_bf16, u_i4_q, u_i4_sc, u_i4_rt, u_i4_nv, max_lb_u32, tile_hi, M);
-        } else if (M <= 16) {
-            batch_cert_int4_tc_screen_kernel<true><<<I6_NCTA, 384, 0, stream>>>(
-                x_bf16, u_i4_q, u_i4_sc, u_i4_rt, u_i4_nv, max_lb_u32, tile_hi, M);
-        } else {
-            batch_cert_int4_tc_screen_m32_kernel<<<I6_NCTA, 384, 0, stream>>>(
-                x_bf16, u_i4_q, u_i4_sc, u_i4_rt, u_i4_nv, max_lb_u32, tile_hi, M);
+        if (cert_screen_requested()) {
+            if (M <= 8) {
+                batch_cert_int4_tc_screen_kernel<false><<<I6_NCTA, 384, 0, stream>>>(
+                    x_bf16, u_i4_q, u_i4_sc, u_i4_rt, u_i4_nv, max_lb_u32, tile_hi, M);
+            } else if (M <= 16) {
+                batch_cert_int4_tc_screen_kernel<true><<<I6_NCTA, 384, 0, stream>>>(
+                    x_bf16, u_i4_q, u_i4_sc, u_i4_rt, u_i4_nv, max_lb_u32, tile_hi, M);
+            } else {
+                batch_cert_int4_tc_screen_m32_kernel<<<I6_NCTA, 384, 0, stream>>>(
+                    x_bf16, u_i4_q, u_i4_sc, u_i4_rt, u_i4_nv, max_lb_u32, tile_hi, M);
+            }
+            batch_cert_tile_collect_kernel<<<dim3(48, M), 256, 0, stream>>>(tile_hi, max_lb_u32, cand_tiles, cand_cnt, M);
         }
-        batch_cert_tile_collect_kernel<<<dim3(48, M), 256, 0, stream>>>(tile_hi, max_lb_u32, cand_tiles, cand_cnt, M);
         batch_cert_exact_bf16_tiles_stage1_kernel<<<dim3(CERT_EXACT_SPLITS, M), 256, 0, stream>>>(
             x_bf16, unembed_w, cand_tiles, cand_cnt, exact_part_vals, exact_part_ids, done_cnt, out_argmax, M);
     } else {

@@ -1,0 +1,12 @@
+(set-logic QF_LIRA)
+(declare-const x Real)
+(declare-const h Real)
+(declare-const l Real)
+(declare-const z Real)
+(declare-const i Int)
+(declare-const j Int)
+(assert (and (= x 1.0) (= h x) (= l x) (= z x) (= i 0) (= j 16)))
+; Replacing >= by > discards the lower-ID winner.
+(assert (and (not (> h l)) (= x z) (< i j)))
+(check-sat)
+(get-value (x h l z i j))

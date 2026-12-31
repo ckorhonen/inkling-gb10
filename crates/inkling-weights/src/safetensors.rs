@@ -81,6 +81,20 @@ pub enum WeightError {
         expected: Vec<usize>,
         actual: Vec<usize>,
     },
+    #[error("dtype mismatch on {name}: expected {expected:?}, got {actual:?}")]
+    DtypeMismatch {
+        name: String,
+        expected: DType,
+        actual: DType,
+    },
+    #[error("byte-length mismatch on {name}: expected {expected} bytes, got {actual} bytes")]
+    ByteLengthMismatch {
+        name: String,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("unexpected tensor in DFlash2-v5 checkpoint: {0}; expected exactly the 81-tensor v5/v7/v8 layout")]
+    UnexpectedTensor(String),
 }
 
 #[derive(Deserialize)]
@@ -209,6 +223,13 @@ impl SafeTensorsFile {
         Ok(&self.mmap[info.data_start..info.data_end])
     }
 
+    /// Validate every host buffer consumed by the fixed-dimension DFlash2-v5 CUDA loader.
+    /// v7 and the v8 export contract use this same 81-tensor BF16 layout. The padded
+    /// selector vocabulary has 201,024 rows and 200,058 valid token IDs.
+    pub fn validate_dflash2_v5(&self) -> Result<(), WeightError> {
+        validate_dflash2_v5_tensors(&self.tensors, self.data_base..self.mmap.len())
+    }
+
     /// Audit that a checkpoint matches the exact `Inkling-2-Mini` (`inkling2_loop`) NVFP4 layout.
     pub fn audit_inkling2_mini(&self) -> Result<CheckpointAudit, WeightError> {
         let mut moe_bytes = 0u64;
@@ -264,6 +285,108 @@ impl SafeTensorsFile {
     }
 }
 
+fn dflash2_v5_schema() -> BTreeMap<String, Vec<usize>> {
+    let mut schema = BTreeMap::new();
+    for (name, shape) in [
+        ("fc.weight", vec![2304, 9216]),
+        ("hidden_norm.weight", vec![2304]),
+        ("norm.weight", vec![2304]),
+        (
+            "candidate_selector.hidden_projection.weight",
+            vec![256, 2304],
+        ),
+        (
+            "candidate_selector.predecessor_codebook",
+            vec![201_024, 256],
+        ),
+        ("candidate_selector.successor_codebook", vec![201_024, 256]),
+    ] {
+        schema.insert(name.to_string(), shape);
+    }
+    for layer in 0..5 {
+        for (suffix, shape) in [
+            ("input_layernorm.weight", vec![2304]),
+            ("post_attention_layernorm.weight", vec![2304]),
+            ("self_attn.q_proj.weight", vec![4096, 2304]),
+            ("self_attn.k_proj.weight", vec![1024, 2304]),
+            ("self_attn.v_proj.weight", vec![1024, 2304]),
+            ("self_attn.o_proj.weight", vec![2304, 4096]),
+            ("self_attn.q_norm.weight", vec![128]),
+            ("self_attn.k_norm.weight", vec![128]),
+            ("attention_conv.base_kernel", vec![2, 2, 2304]),
+            ("attention_conv.kernel_projection.weight", vec![576, 2304]),
+            ("mlp_conv.base_kernel", vec![2, 2, 2304]),
+            ("mlp_conv.kernel_projection.weight", vec![576, 2304]),
+            ("mlp.gate_proj.weight", vec![6912, 2304]),
+            ("mlp.up_proj.weight", vec![6912, 2304]),
+            ("mlp.down_proj.weight", vec![2304, 6912]),
+        ] {
+            schema.insert(format!("layers.{layer}.{suffix}"), shape);
+        }
+    }
+    schema
+}
+
+fn validate_dflash2_v5_tensors(
+    tensors: &BTreeMap<String, TensorInfo>,
+    payload: std::ops::Range<usize>,
+) -> Result<(), WeightError> {
+    let schema = dflash2_v5_schema();
+    for (name, expected_shape) in &schema {
+        let info = tensors
+            .get(name)
+            .ok_or_else(|| WeightError::MissingTensor(name.clone()))?;
+        if info.dtype != DType::BF16 {
+            return Err(WeightError::DtypeMismatch {
+                name: name.clone(),
+                expected: DType::BF16,
+                actual: info.dtype,
+            });
+        }
+        if info.shape != *expected_shape {
+            return Err(WeightError::ShapeMismatch {
+                name: name.clone(),
+                expected: expected_shape.clone(),
+                actual: info.shape.clone(),
+            });
+        }
+        // Multiply trusted schema dimensions only, after rejecting arbitrary input shapes.
+        let expected_bytes = expected_shape.iter().product::<usize>() * DType::BF16.elem_size();
+        let actual_bytes = info.data_end.checked_sub(info.data_start).ok_or_else(|| {
+            WeightError::InvalidFormat(format!("tensor {name} has a reversed byte range"))
+        })?;
+        if actual_bytes != expected_bytes {
+            return Err(WeightError::ByteLengthMismatch {
+                name: name.clone(),
+                expected: expected_bytes,
+                actual: actual_bytes,
+            });
+        }
+    }
+    if let Some(name) = tensors.keys().find(|name| !schema.contains_key(*name)) {
+        return Err(WeightError::UnexpectedTensor(name.clone()));
+    }
+    // Correct individual lengths can still alias another tensor or leave gaps.
+    let mut ranges: Vec<_> = tensors.values().collect();
+    ranges.sort_unstable_by_key(|t| t.data_start);
+    let mut next = payload.start;
+    for tensor in ranges {
+        if tensor.data_start != next {
+            return Err(WeightError::InvalidFormat(format!(
+                "tensor {} starts at byte {}, expected {next} (gap or overlap)",
+                tensor.name, tensor.data_start
+            )));
+        }
+        next = tensor.data_end;
+    }
+    if next != payload.end {
+        return Err(WeightError::InvalidFormat(format!(
+            "DFlash2 tensors end at byte {next}, file ends at byte {}", payload.end
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckpointAudit {
     pub tensor_count: usize,
@@ -274,4 +397,175 @@ pub struct CheckpointAudit {
     pub ctrl_bytes: u64,
     pub vision_bytes: u64,
     pub other_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate_metadata(tensors: &BTreeMap<String, TensorInfo>) -> Result<(), WeightError> {
+        validate_dflash2_v5_tensors(tensors, 0..989_966_848)
+    }
+
+    // Header extracted without weight data from artifacts_v7/model.safetensors.
+    // The v8 design requires exactly this v7 schema, not a new model architecture.
+    fn dflash2_v7_metadata() -> BTreeMap<String, TensorInfo> {
+        let raw: BTreeMap<String, RawTensorEntry> =
+            serde_json::from_str(include_str!("../tests/fixtures/dflash2_v7_header.json")).unwrap();
+        raw.into_iter()
+            .map(|(name, entry)| {
+                let info = TensorInfo {
+                    name: name.clone(),
+                    dtype: DType::parse(&entry.dtype).unwrap(),
+                    shape: entry.shape,
+                    data_start: entry.data_offsets[0],
+                    data_end: entry.data_offsets[1],
+                };
+                (name, info)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dflash2_v7_header_matches_all_81_runtime_tensors() {
+        let tensors = dflash2_v7_metadata();
+        assert_eq!(tensors.len(), 81);
+        assert_eq!(
+            tensors.values().map(TensorInfo::numel).sum::<usize>(),
+            494_983_424
+        );
+        assert_eq!(
+            tensors.values().map(TensorInfo::nbytes).sum::<usize>(),
+            989_966_848
+        );
+        validate_metadata(&tensors).unwrap();
+    }
+
+    #[test]
+    fn dflash2_v8_contract_accepts_repacked_81_tensor_metadata() {
+        // Synthetic v8 export metadata: its required names/dtypes/shapes match v7,
+        // while buffer offsets need not match the original writer's ordering.
+        // This is not evidence of an actual trained v8 checkpoint.
+        let mut tensors = dflash2_v7_metadata();
+        let mut offset = 0;
+        for info in tensors.values_mut().rev() {
+            let nbytes = info.nbytes();
+            info.data_start = offset;
+            info.data_end = offset + nbytes;
+            offset += nbytes;
+        }
+        assert_eq!(tensors.len(), 81);
+        validate_metadata(&tensors).unwrap();
+    }
+
+    #[test]
+    fn dflash2_rejects_each_missing_required_tensor() {
+        let valid = dflash2_v7_metadata();
+        for name in valid.keys() {
+            let mut tensors = valid.clone();
+            tensors.remove(name);
+            assert!(matches!(validate_metadata(&tensors),
+                Err(WeightError::MissingTensor(actual)) if actual == *name));
+        }
+    }
+
+    #[test]
+    fn dflash2_rejects_each_wrong_dtype() {
+        let valid = dflash2_v7_metadata();
+        for name in valid.keys() {
+            let mut tensors = valid.clone();
+            // F16 has the same byte width, so length validation cannot catch this.
+            tensors.get_mut(name).unwrap().dtype = DType::F16;
+            assert!(matches!(validate_metadata(&tensors),
+                Err(WeightError::DtypeMismatch { name: actual, expected: DType::BF16, actual: DType::F16 })
+                    if actual == *name));
+        }
+    }
+
+    #[test]
+    fn dflash2_rejects_each_wrong_shape_even_with_same_byte_count() {
+        let valid = dflash2_v7_metadata();
+        for name in valid.keys() {
+            let mut tensors = valid.clone();
+            // Keep the product unchanged, rejecting dimension/rank mismatches too.
+            tensors.get_mut(name).unwrap().shape.push(1);
+            assert!(matches!(validate_metadata(&tensors),
+                Err(WeightError::ShapeMismatch { name: actual, .. }) if actual == *name));
+        }
+    }
+
+    #[test]
+    fn dflash2_rejects_each_short_or_long_buffer() {
+        let valid = dflash2_v7_metadata();
+        for name in valid.keys() {
+            for delta in [-2isize, 2] {
+                let mut tensors = valid.clone();
+                let info = tensors.get_mut(name).unwrap();
+                info.data_end = info.data_end.checked_add_signed(delta).unwrap();
+                assert!(matches!(validate_metadata(&tensors),
+                    Err(WeightError::ByteLengthMismatch { name: actual, .. }) if actual == *name));
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_rejects_unpadded_codebook_and_transposed_fc() {
+        for (name, shape) in [
+            (
+                "candidate_selector.predecessor_codebook",
+                vec![200_058, 256],
+            ),
+            ("candidate_selector.successor_codebook", vec![200_058, 256]),
+            ("fc.weight", vec![9216, 2304]),
+        ] {
+            let mut tensors = dflash2_v7_metadata();
+            tensors.get_mut(name).unwrap().shape = shape;
+            assert!(matches!(
+                validate_metadata(&tensors),
+                Err(WeightError::ShapeMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn dflash2_rejects_extra_tensor_and_reversed_range() {
+        let mut tensors = dflash2_v7_metadata();
+        let info = tensors["fc.weight"].clone();
+        tensors.insert("training_adapter.weight".into(), info);
+        assert!(matches!(validate_metadata(&tensors),
+            Err(WeightError::UnexpectedTensor(name)) if name == "training_adapter.weight"));
+        tensors.remove("training_adapter.weight");
+        tensors.get_mut("fc.weight").unwrap().data_end = 0;
+        assert!(matches!(
+            validate_metadata(&tensors),
+            Err(WeightError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn dflash2_rejects_overlapping_buffers_and_trailing_bytes() {
+        let mut tensors = dflash2_v7_metadata();
+        assert!(matches!(
+            validate_dflash2_v5_tensors(&tensors, 0..989_966_850),
+            Err(WeightError::InvalidFormat(_))
+        ));
+        let fc = tensors.get_mut("fc.weight").unwrap();
+        fc.data_start -= 2;
+        fc.data_end -= 2;
+        assert!(matches!(
+            validate_metadata(&tensors),
+            Err(WeightError::InvalidFormat(message)) if message.contains("fc.weight")
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires INKLING_TEST_DFLASH_CHECKPOINT pointing to a local model.safetensors"]
+    fn dflash2_local_checkpoint_host_validation() {
+        let path = std::env::var_os("INKLING_TEST_DFLASH_CHECKPOINT")
+            .expect("set INKLING_TEST_DFLASH_CHECKPOINT to a local model.safetensors");
+        SafeTensorsFile::open(path)
+            .unwrap()
+            .validate_dflash2_v5()
+            .unwrap();
+    }
 }

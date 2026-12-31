@@ -2,25 +2,36 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_nvcc() -> Option<PathBuf> {
+fn find_nvcc() -> Option<(PathBuf, String)> {
     let candidates = [
         env::var("NVCC").ok().map(PathBuf::from),
         Some(PathBuf::from("/usr/local/cuda-13.0/bin/nvcc")),
         Some(PathBuf::from("/usr/local/cuda/bin/nvcc")),
-        Some(PathBuf::from("nvcc")),
     ];
-    for c in candidates.into_iter().flatten() {
-        if Command::new(&c).arg("--version").output().is_ok() {
-            return Some(c);
+    let path = env::var_os("PATH").unwrap_or_default();
+    let on_path = env::split_paths(&path).map(|p| p.join("nvcc"));
+    for c in candidates.into_iter().flatten().chain(on_path) {
+        if let Ok(output) = Command::new(&c).arg("--version").output() {
+            if output.status.success() {
+                return Some((c, String::from_utf8_lossy(&output.stdout).trim().to_string()));
+            }
         }
     }
     None
 }
 
+fn cuda_release(nvcc_ver: &str) -> Option<(u32, u32)> {
+    // "Cuda compilation tools, release 13.0, V13.0.88"
+    let mut parts = nvcc_ver.split_once("release ")?.1.split([',', '.']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_cuda_sm121)");
     println!("cargo:rerun-if-env-changed=INKLING_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=INKLING_L2_HINTS");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=PATH");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let kernels_dir = manifest_dir.join("../../kernels/sm121");
@@ -42,26 +53,36 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_pico12_kv12.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_scalepal4.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_exppal3.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_head_score.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_prefill.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_vision.cuh").display());
     for f in &cu_files {
         println!("cargo:rerun-if-changed={}", kernels_dir.join(f).display());
     }
 
-    let Some(nvcc) = find_nvcc() else {
+    let Some((nvcc, nvcc_ver)) = find_nvcc() else {
         println!("cargo:warning=nvcc not found; building inkling-cuda without sm_121a GPU kernels (host verification mode)");
         return;
     };
+    println!("cargo:rerun-if-changed={}", nvcc.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let arch = env::var("INKLING_CUDA_ARCH").unwrap_or_else(|_| "sm_121a".to_string());
-    let nvcc_ver = Command::new(&nvcc)
-        .arg("--version")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let l2_hints = match env::var("INKLING_L2_HINTS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        Err(env::VarError::NotPresent) => match cuda_release(&nvcc_ver) {
+            Some(version) => version >= (13, 4),
+            None => {
+                println!("cargo:warning=unknown nvcc release, disabling L2 hints");
+                false
+            }
+        },
+        _ => panic!("INKLING_L2_HINTS must be 0 or 1"),
+    };
+    let l2_flag = format!("-DINKLING_L2_HINTS={}", u8::from(l2_hints));
     let flags_sig = format!(
-        "arch={arch}\nnvcc={nvcc}\nver={nvcc_ver}\nflags=-O3 --use_fast_math -std=c++17 -Xcompiler -fPIC -lineinfo\n",
+        "arch={arch}\nnvcc={nvcc}\nver={nvcc_ver}\nflags=-O3 --use_fast_math -std=c++17 -Xcompiler -fPIC -lineinfo {l2_flag}\n",
         nvcc = nvcc.display()
     );
     let arch_stamp = out_dir.join(".build_fingerprint");
@@ -73,6 +94,7 @@ fn main() {
         "inkling_pico12_kv12.cuh",
         "inkling_scalepal4.cuh",
         "inkling_exppal3.cuh",
+        "inkling_head_score.cuh",
         "inkling_prefill.cuh",
         "inkling_vision.cuh",
     ];
@@ -121,6 +143,7 @@ fn main() {
                 let nvcc = &nvcc;
                 let kernels_dir = &kernels_dir;
                 let gencode = &gencode;
+                let l2_flag = &l2_flag;
                 let to_build = &to_build;
                 let next_idx = &next_idx;
                 handles.push(s.spawn(move || loop {
@@ -139,6 +162,7 @@ fn main() {
                             "-Xcompiler",
                             "-fPIC",
                             "-lineinfo",
+                            l2_flag,
                             "-gencode",
                             gencode,
                             "-I",

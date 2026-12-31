@@ -1376,7 +1376,7 @@ impl GpuRuntime {
                     logits_ptr,
                 )
             };
-            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            map_cuda_rc(rc)?;
             Ok(argmax as u32)
         }
         #[cfg(not(has_cuda_sm121))]

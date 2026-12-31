@@ -162,7 +162,7 @@ pub fn all_theorems() -> Vec<SmtTheorem> {
         },
         SmtTheorem {
             name: "25_long_dp_and_route_prof",
-            description: "Symbolic QF_LIA proof for 2-state (t, gt4) LONG_DP transition admissibility (g' = g OR (l > 4), B <= sum(l) <= 32) and CUDA-graph-safe MOE_ROUTE_PROF bucket indexing (16*min(M,24)+k < 400).",
+            description: "Symbolic QF_LIA proof for reachable-prefix 2-state (t, gt4) DP transitions with 32-token LONG_DP and 64-token ordinary budgets, and MOE_ROUTE_PROF indexing (16*min(M,64)+k <= 1038 < 1040).",
             expected_queries: 1,
             smt2: SMT_LONG_DP_AND_ROUTE_PROF,
         },
@@ -1861,40 +1861,8 @@ const SMT_PF_FG_STRIP_PARTITION: &str = r#"; Theorem 24: INKLING_PF_FG_STRIP Row
 (check-sat)
 "#;
 
-const SMT_LONG_DP_AND_ROUTE_PROF: &str = r#"; Theorem 25: 2-State (t, gt4) LONG_DP Admissibility & MOE_ROUTE_PROF Bucket Bounds
-; Non-vacuous QF_LIA refutation proof (expected result: unsat).
-(set-logic QF_LIA)
-
-(declare-const B Int)
-(declare-const t Int)
-(declare-const g Bool)
-(declare-const l Int)
-(declare-const M Int)
-(declare-const k Int)
-
-(assert (and (>= B 1) (<= B 16)))
-(assert (and (>= t 0) (< t 32)))
-(assert (and (>= l 1) (<= l 8)))
-(assert (<= (+ t l) 32))
-(assert (and (>= M 1) (<= M 64)))
-(assert (and (>= k 0) (<= k 13)))
-
-(define-fun t_next () Int (+ t l))
-(define-fun g_next () Bool (or g (> l 4)))
-(define-fun bkt () Int (ite (< M 24) M 24))
-(define-fun stat_idx () Int (+ (* 16 bkt) k))
-
-(assert (or
-    (<= t_next t)
-    (> t_next 32)
-    (and (> l 4) (not g_next))
-    (and g (not g_next))
-    (< stat_idx 16)
-    (>= stat_idx 400)
-))
-
-(check-sat)
-"#;
+const SMT_LONG_DP_AND_ROUTE_PROF: &str =
+    include_str!("../../../verification/smt/25_long_dp_and_route_prof.smt2");
 
 #[cfg(test)]
 mod tests {
@@ -1922,6 +1890,7 @@ mod tests {
                 continue;
             }
             let out = Command::new("z3")
+                .arg("-T:180")
                 .arg(path)
                 .output()
                 .expect("run z3");
@@ -1951,6 +1920,7 @@ mod tests {
         let path = &paths[7];
         assert!(path.to_string_lossy().contains("08_ddtree_sconv4_ancestor_soundness"));
         let out = Command::new("z3")
+            .arg("-T:600")
             .arg(path)
             .output()
             .expect("run z3");

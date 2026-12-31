@@ -15,6 +15,7 @@
 #include "inkling_pico12_kv12.cuh"
 #include "inkling_scalepal4.cuh"
 #include "inkling_exppal3.cuh"
+#include "inkling_head_score.cuh"
 #include "inkling_prefill.cuh"
 #include "inkling_vision.cuh"
 #include <cuda_runtime.h>
@@ -62,6 +63,7 @@ constexpr float RT_QK_CLIP = 22.627416997969522f;
 constexpr float RT_REL_CLIP = 8.0f;
 constexpr float RT_ROUTE_SCALE = 8.0f;
 constexpr float RT_LOGIT_SOFTCAP = 30.0f;
+static_assert(RT_LOGIT_SOFTCAP == HEAD_LOGIT_SOFTCAP);
 constexpr float RT_LOG_FLOOR = 8192.0f;
 constexpr float RT_LOG_ALPHA = 0.1f;
 
@@ -1277,7 +1279,7 @@ __global__ void lm_head_softcap_f32_kernel(
     }
     acc = rt_warp_sum(acc);
     if (lane == 0) {
-        logits_f32[tok] = RT_LOGIT_SOFTCAP * tanhf(acc / RT_LOGIT_SOFTCAP);
+        logits_f32[tok] = head_score_f32(acc);
     }
 }
 
@@ -1565,7 +1567,7 @@ struct InklingRuntimeHandle {
     int32_t* d_b_argmax_out;    // [8]
     float* d_b_cert_xnorm;      // [8]
     float* d_b_cert_blk_lb;     // [8, 192]
-    float* d_b_cert_max_lb;     // [8]
+    float* d_b_cert_max_lb;     // [32] ordered lower bounds + [65536] score cut keys
     int32_t* d_b_cert_cands;    // [8, 1024]
     int32_t* d_b_cert_cnt;      // [8]
     float* d_b_cert_part_v;     // [BM, 48]
@@ -2156,18 +2158,24 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     cudaMalloc(&rt->d_b_partial_out, (size_t)BM * 24 * 64 * 128 * sizeof(float));
     cudaMalloc(&rt->d_b_partial_m, (size_t)BM * 24 * 64 * sizeof(float));
     cudaMalloc(&rt->d_b_partial_l, (size_t)BM * 24 * 64 * sizeof(float));
-    cudaMalloc(&rt->d_b_logits, (size_t)BM * RT_VOCAB_UNPADDED * sizeof(float));
     cudaMalloc(&rt->d_b_argmax_vals, BM * 128 * sizeof(float));
     cudaMalloc(&rt->d_b_argmax_ids, BM * 128 * sizeof(int32_t));
-    cudaMalloc(&rt->d_b_argmax_out, BM * sizeof(int32_t));
     cudaMalloc(&rt->d_b_cert_xnorm, BM * sizeof(float));
     cudaMalloc(&rt->d_b_cert_blk_lb, BM * 192 * sizeof(float));
-    cudaMalloc(&rt->d_b_cert_max_lb, BM * sizeof(float));
-    cudaMalloc(&rt->d_b_cert_cands, BM * 2048 * sizeof(int32_t));
-    cudaMalloc(&rt->d_b_cert_cnt, BM * sizeof(int32_t));
-    cudaMalloc(&rt->d_b_cert_part_v, BM * 48 * sizeof(float));
-    cudaMalloc(&rt->d_b_cert_part_id, BM * 48 * sizeof(int32_t));
-    cudaMalloc(&rt->d_b_cert_done_cnt, BM * sizeof(int32_t));
+    // Logits double as temporary uint2 ranges during score-table initialization.
+    static_assert((size_t)BM * RT_VOCAB_UNPADDED * sizeof(float) >= CERT_SCORE_BINS * sizeof(uint2));
+    if (cudaMalloc(&rt->d_b_logits, (size_t)BM * RT_VOCAB_UNPADDED * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_argmax_out, BM * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_cert_max_lb, (CERT_LB_WORDS + CERT_SCORE_BINS) * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_cert_cands, BM * 2048 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_cert_cnt, BM * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_cert_part_v, BM * 48 * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_cert_part_id, BM * 48 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&rt->d_b_cert_done_cnt, BM * sizeof(int32_t)) != cudaSuccess) {
+        fprintf(stderr, "[CERT-LM] Failed to allocate required head scratch\n");
+        inkling_runtime_destroy(rt);
+        return nullptr;
+    }
     for (int v = 0; v < RT_VISITS; ++v) {
         cudaMalloc(&rt->d_sconv_hist[v], (size_t)BM * RT_SCONV_CH * 3 * sizeof(float));
     }
@@ -2492,26 +2500,34 @@ extern "C" int inkling_runtime_upload_root(
     rt->embed_norm = static_cast<__nv_bfloat16*>(gpu_alloc_copy(embed_norm, RT_HIDDEN * 2, rt->stream));
     rt->final_norm = static_cast<__nv_bfloat16*>(gpu_alloc_copy(final_norm, RT_HIDDEN * 2, rt->stream));
     rt->unembed = static_cast<__nv_bfloat16*>(gpu_alloc_copy(unembed, unembed_bytes, rt->stream));
+    if (!rt->embed || !rt->embed_norm || !rt->final_norm || !rt->unembed)
+        return static_cast<int>(cudaErrorMemoryAllocation);
     // Pre-quantize per-192-group Tensor-Core Certified INT6 unembed (356 MB vs 461 MB FP8!)
     constexpr int RT_VOCAB_PAD = 200064;
     constexpr size_t RT_I6_Q_BYTES = (size_t)(RT_VOCAB_PAD / 8) * (RT_HIDDEN / 64) * 384;
-    cudaMalloc(&rt->unembed_i6_q, RT_I6_Q_BYTES);
-    cudaMalloc(&rt->unembed_i6_sc, (size_t)(RT_HIDDEN / 192) * RT_VOCAB_PAD * sizeof(__half));
-    cudaMalloc(&rt->unembed_i6_rt, (size_t)(RT_HIDDEN / 192) * RT_VOCAB_PAD * sizeof(__half));
-    cudaMalloc(&rt->unembed_i6_nv, (size_t)RT_VOCAB_PAD * sizeof(float));
+    if (cudaMalloc(&rt->unembed_i6_q, RT_I6_Q_BYTES) != cudaSuccess ||
+        cudaMalloc(&rt->unembed_i6_sc, (size_t)(RT_HIDDEN / 192) * RT_VOCAB_PAD * sizeof(__half)) != cudaSuccess ||
+        cudaMalloc(&rt->unembed_i6_rt, (size_t)(RT_HIDDEN / 192) * RT_VOCAB_PAD * sizeof(__half)) != cudaSuccess ||
+        cudaMalloc(&rt->unembed_i6_nv, (size_t)RT_VOCAB_PAD * sizeof(float)) != cudaSuccess)
+        return static_cast<int>(cudaErrorMemoryAllocation);
     quantize_unembed_certified_int6_tc_kernel<<<RT_VOCAB_PAD / 8, 256, 0, rt->stream>>>(
         rt->unembed, rt->unembed_i6_q, rt->unembed_i6_sc, rt->unembed_i6_rt, rt->unembed_i6_nv);
     const char* env_i4 = getenv("INKLING_CERT_LM_INT4");
     rt->use_cert_i4 = (env_i4 && (env_i4[0] == '1' || env_i4[0] == 't' || env_i4[0] == 'T'));
     if (rt->use_cert_i4) {
         constexpr size_t RT_I4_Q_BYTES = (size_t)(RT_VOCAB_PAD / 8) * (RT_HIDDEN / 64) * 256;
-        cudaMalloc(&rt->unembed_i4_q, RT_I4_Q_BYTES);
-        cudaMalloc(&rt->unembed_i4_sc, (size_t)(RT_HIDDEN / 64) * RT_VOCAB_PAD * sizeof(__half));
-        cudaMalloc(&rt->unembed_i4_rt, (size_t)(RT_HIDDEN / 64) * RT_VOCAB_PAD * sizeof(__half));
-        cudaMalloc(&rt->unembed_i4_nv, (size_t)RT_VOCAB_PAD * sizeof(float));
+        if (cudaMalloc(&rt->unembed_i4_q, RT_I4_Q_BYTES) != cudaSuccess ||
+            cudaMalloc(&rt->unembed_i4_sc, (size_t)(RT_HIDDEN / 64) * RT_VOCAB_PAD * sizeof(__half)) != cudaSuccess ||
+            cudaMalloc(&rt->unembed_i4_rt, (size_t)(RT_HIDDEN / 64) * RT_VOCAB_PAD * sizeof(__half)) != cudaSuccess ||
+            cudaMalloc(&rt->unembed_i4_nv, (size_t)RT_VOCAB_PAD * sizeof(float)) != cudaSuccess)
+            return static_cast<int>(cudaErrorMemoryAllocation);
         quantize_unembed_certified_int4_tc_kernel<<<RT_VOCAB_PAD / 8, 256, 0, rt->stream>>>(
             rt->unembed, rt->unembed_i4_q, rt->unembed_i4_sc, rt->unembed_i4_rt, rt->unembed_i4_nv);
-        fprintf(stderr, "[CERT-LM] Enabled Tensor-Core INT4 (g=64, 260.1 MB) certified screening\n");
+    }
+    if (cert_screen_requested()) {
+        const int rc = initialize_cert_score_table(rt->d_b_cert_max_lb, rt->d_b_logits, rt->stream);
+        if (rc != 0) return rc;
+        fprintf(stderr, "[CERT-LM] Enabled %s softcap envelope screening\n", rt->use_cert_i4 ? "INT4" : "INT6");
     }
     rt->attn_res_output_q = static_cast<float*>(gpu_alloc_copy(output_q, RT_HIDDEN * 4, rt->stream));
 
@@ -2918,9 +2934,19 @@ extern "C" int inkling_runtime_forward_token(
         run_visit(rt, visit++, il, 0, pos, adapter_slot, num_blocks);
     }
 
-    if (!compute_logits) {
-        return 0;
-    }
+    if (!compute_logits && !rt->use_kv12s) return 0;
+    // The KV12S check also waits for any host output copies on this stream.
+    auto finish = [&]() -> int {
+        if (rt->use_kv12s) {
+            const int rc = inkling_runtime_check_kv12s_overflow(handle);
+            if (rc != 0) return rc;
+        } else if (out_logits_host || out_argmax_token) {
+            const cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
+            if (sync_err != cudaSuccess) return static_cast<int>(sync_err);
+        }
+        return static_cast<int>(cudaGetLastError());
+    };
+    if (!compute_logits) return finish();
 
     // 5. Final DepthMix -> Norm -> Unembed -> Logit Softcap 30.0
     depth_mix_decode_kernel<<<1, 256, 0, rt->stream>>>(
@@ -2931,19 +2957,18 @@ extern "C" int inkling_runtime_forward_token(
         rt->d_norm_q, rt->unembed, rt->d_logits);
 
     if (out_logits_host) {
-        cudaMemcpyAsync(out_logits_host, rt->d_logits, RT_VOCAB_UNPADDED * sizeof(float), cudaMemcpyDeviceToHost, rt->stream);
+        const cudaError_t ce = cudaMemcpyAsync(out_logits_host, rt->d_logits, RT_VOCAB_UNPADDED * sizeof(float), cudaMemcpyDeviceToHost, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
     }
     if (out_argmax_token) {
         argmax_stage1_kernel<<<128, 256, 0, rt->stream>>>(
             rt->d_logits, RT_VOCAB_UNPADDED, rt->d_argmax_vals, rt->d_argmax_ids);
         argmax_stage2_kernel<<<1, 1, 0, rt->stream>>>(
             rt->d_argmax_vals, rt->d_argmax_ids, 128, rt->d_argmax_out);
-        cudaMemcpyAsync(out_argmax_token, rt->d_argmax_out, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        const cudaError_t ce = cudaMemcpyAsync(out_argmax_token, rt->d_argmax_out, sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
     }
-    if (out_logits_host || out_argmax_token) {
-        cudaStreamSynchronize(rt->stream);
-    }
-    return static_cast<int>(cudaGetLastError());
+    return finish();
 }
 
 extern "C" void inkling_runtime_destroy(void* handle) {
@@ -2983,6 +3008,22 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     }
     rt->pf_ctrl_graph_cache.clear();
     rt->pf_ctrl_graph_state.clear();
+    if (rt->d_b_logits) cudaFree(rt->d_b_logits);
+    if (rt->d_b_argmax_out) cudaFree(rt->d_b_argmax_out);
+    if (rt->d_b_cert_max_lb) cudaFree(rt->d_b_cert_max_lb);
+    if (rt->d_b_cert_cands) cudaFree(rt->d_b_cert_cands);
+    if (rt->d_b_cert_cnt) cudaFree(rt->d_b_cert_cnt);
+    if (rt->d_b_cert_part_v) cudaFree(rt->d_b_cert_part_v);
+    if (rt->d_b_cert_part_id) cudaFree(rt->d_b_cert_part_id);
+    if (rt->d_b_cert_done_cnt) cudaFree(rt->d_b_cert_done_cnt);
+    if (rt->unembed_i6_q) cudaFree(rt->unembed_i6_q);
+    if (rt->unembed_i6_sc) cudaFree(rt->unembed_i6_sc);
+    if (rt->unembed_i6_rt) cudaFree(rt->unembed_i6_rt);
+    if (rt->unembed_i6_nv) cudaFree(rt->unembed_i6_nv);
+    if (rt->unembed_i4_q) cudaFree(rt->unembed_i4_q);
+    if (rt->unembed_i4_sc) cudaFree(rt->unembed_i4_sc);
+    if (rt->unembed_i4_rt) cudaFree(rt->unembed_i4_rt);
+    if (rt->unembed_i4_nv) cudaFree(rt->unembed_i4_nv);
     if (rt->d_b_ctrl_out) cudaFree(rt->d_b_ctrl_out);
     if (rt->d_tree_meta) cudaFree(rt->d_tree_meta);
     if (rt->d_sconv_ckpt_buf) cudaFree(rt->d_sconv_ckpt_buf);

@@ -1,57 +1,44 @@
-; Theorem 30: KV12S Overflow Fail-Closed Host Propagation
-; Models both the hardened target contract and the current entrypoint guards
-; (inkling_runtime.cu:3645, 4210, 5225, 5620, 6179, 6814, 6962).
-;   Scope 1 (unsat): Under the hardened fail-closed contract, ANY use_kv12s=true call
-;                    with (!ptrs_ok || ovf_flag != 0) MUST return -20 (never silent success).
-;   Scope 2 (sat):   Concrete counterexample witnesses in current code:
-;                    (a) prefill_chunk_impl:5225 skips check when !out_logprobs && !use_seq_bt
-;                        OR when !ptrs_ok;
-;                    (b) forward_batch:3642 / forward_tree:4207 / forward_multi_seq:6176
-;                        skip check when !(compute_logits && out_argmax).
 (set-logic QF_LIA)
-
-; --- Scope 1: Hardened fail-closed contract (expected: unsat) ---
-(push 1)
-(declare-const use_kv12s Bool)
-(declare-const d_ovf_ok Bool)
-(declare-const h_ovf_ok Bool)
-(declare-const ovf_flag Int)
-(declare-const compute_logits Bool)
-(declare-const out_logprobs Bool)
-(declare-const use_seq_bt Bool)
-
-(define-fun ptrs_ok () Bool (and d_ovf_ok h_ovf_ok))
-; Hardened contract: always check unconditionally whenever use_kv12s is true
-(define-fun hardened_rc () Int
-  (ite (not use_kv12s) 0
-  (ite (not ptrs_ok) (- 20)
-  (ite (not (= ovf_flag 0)) (- 20) 0))))
-
+; Valid calls reaching the suffix. Output copies and final launch status succeed.
+(declare-const k Bool)
+(declare-const d Bool)
+(declare-const h Bool)
+(declare-const f Int)
+(declare-const stale Int)
+(declare-const logits Bool)
+(declare-const argmax Bool)
+(declare-const hostLogits Bool)
+(declare-const positive Bool)
+(declare-const copyRC Int)
+(declare-const syncRC Int)
+(assert (and (>= copyRC 0) (>= syncRC 0)))
+(define-fun out () Bool (and logits argmax))
+(define-fun tokOut () Bool (and logits (or argmax hostLogits)))
+(define-fun guard ((ptr Bool) (copy Bool) (sync Bool) (test Bool)) Int
+  (ite (and ptr (not (and d h))) (- 20)
+  (ite (and copy (distinct copyRC 0)) copyRC
+  (ite (and sync (distinct syncRC 0)) syncRC
+  (ite (and test (distinct (ite (and copy sync) f stale) 0)) (- 20) 0)))))
+(define-fun expected ((waitOut Bool)) Int
+  (ite (not k) (ite waitOut syncRC 0)
+  (ite (not (and d h)) (- 20)
+  (ite (> copyRC 0) copyRC
+  (ite (> syncRC 0) syncRC (ite (= f 0) 0 (- 20)))))))
+(define-fun breach ((rc Int) (waitOut Bool)) Bool
+  (distinct rc (expected waitOut)))
+(define-fun token () Int
+  (ite (and (not k) (not logits)) 0
+       (guard k k (or k tokOut) k)))
 (assert (or
-    (and use_kv12s (not ptrs_ok) (not (= hardened_rc (- 20))))
-    (and use_kv12s ptrs_ok (not (= ovf_flag 0)) (not (= hardened_rc (- 20))))
-    (and (not use_kv12s) (not (= hardened_rc 0)))
-    (and use_kv12s ptrs_ok (= ovf_flag 0) (not (= hardened_rc 0)))
-))
+  (breach (guard k k k k) false)                  ; check_kv12s_overflow
+  (breach token tokOut)                           ; forward_token
+  (breach (guard k k (or k out) k) out)           ; forward_batch
+  (breach (guard k k (or k out) k) out)           ; forward_tree
+  (breach (guard k k k k) false)                  ; commit_tree_state
+  (breach (guard k k k k) false)                  ; prefill_chunk_impl
+  (breach (guard k k k k) false)                  ; prefill_short_batch
+  (breach (guard k k (or k out) k) out)           ; forward_multi_seq
+  (breach (guard k k true k) true)                ; forward_multi_seq_spec
+  (breach (guard k k (or k positive) k) positive))) ; commit_multi_seq_spec
 (check-sat)
-(pop 1)
-
-; --- Scope 2: Current prefill_chunk_impl:5225 silent-skip witness (expected: sat) ---
-(push 1)
-(declare-const use_kv12s Bool)
-(declare-const d_ovf_ok Bool)
-(declare-const h_ovf_ok Bool)
-(declare-const ovf_flag Int)
-(declare-const out_logprobs Bool)
-(declare-const use_seq_bt Bool)
-
-(define-fun prefill_rc () Int
-  (ite (and use_kv12s d_ovf_ok h_ovf_ok (or out_logprobs use_seq_bt) (not (= ovf_flag 0)))
-       (- 20) 0))
-
-; Overflow happens (use_kv12s && ovf_flag != 0) yet prefill_chunk_impl returns 0!
-(assert use_kv12s)
-(assert (not (= ovf_flag 0)))
-(assert (= prefill_rc 0))
-(check-sat)
-(pop 1)
+(exit)

@@ -1,0 +1,17 @@
+(set-logic QF_LIRA)
+(declare-const x Real)
+(declare-const h Real)
+(declare-const l Real)
+(declare-const y Real)
+(declare-const z Real)
+(declare-const i Int)
+(declare-const j Int)
+(declare-const n Int)
+; x is any exact score, h its tile upper, l the global lower.
+; y witnesses l. z is the best exact evaluated score.
+(assert (and (<= x h) (<= l y) (<= y z)
+             (<= 0 i 200057) (<= 0 j 200057) (>= n 0)))
+(define-fun keep () Bool (or (= n 0) (> n 2048) (>= h l)))
+(define-fun beats () Bool (or (> x z) (and (= x z) (< i j))))
+(assert (and (not keep) beats))
+(check-sat)

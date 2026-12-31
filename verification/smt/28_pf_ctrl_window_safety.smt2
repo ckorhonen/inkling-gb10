@@ -1,77 +1,56 @@
-; Theorem 28: INKLING_PF_CTRL_WINDOW Non-Aliasing, num_blocks Safety & L2 Working Set
-; Models pf_run_visit & prefill_chunk_impl (kernels/sm121/inkling_runtime.cu:4613-5152).
-; Proves by refutation over QF_LIA (expected result: unsat):
-;   1. ctrl_win clamped in [32, 512]; mlp_win = 2 * ctrl_win <= 1024 <= PF_MAX (8192)
-;   2. num_blocks <= 7 at visit entry => num_blocks' <= 8 at MLP (at most 1 inc at phys%6==0)
-;   3. Attn window [0..2] (d_msgs[0..3*sm*H], d_mixed[0..q_cnt*sm*H]) and MLP window [3]
-;      (d_msgs[0..sm*H], d_mixed[0..sm*H]) do not alias (distinct base buffers) and fit scratch
-;   4. Windowed output slices [m0, m0 + sm) across iterations are pairwise disjoint and in [0, M)
-;   5. L2 working set at W=96 (d_msgs + d_mixed + d_ctrl_in + d_ctrl_fg + d_ctrl_mid) <= 24 MiB
+; Theorem 28. Enabled window path, no LoRA, one ordered stream.
+; inkling_runtime.cu:4700-4723,5021-5096,5338-5346,5365-5404,5581-5601.
 (set-logic QF_NIA)
-
-(define-const PF_MAX Int 8192)
+(define-const P Int 8192)
 (define-const H Int 2304)
-(define-const L2_BYTES Int 25165824) ; 24 MiB
-
-(declare-const raw_w Int)
 (declare-const M Int)
-(declare-const m0 Int)
-(declare-const m0_next Int)
+(declare-const w Int)
+(declare-const o Int)
 (declare-const phys Int)
-(declare-const num_blocks_in Int)
-(declare-const is_global Bool)
-(declare-const is_mlp Bool)
-
-; pf_ctrl_window_rows() clamping when enabled (> 0): default 192, max 1024
-(assert (> raw_w 0))
-(define-fun ctrl_win () Int (ite (and (>= raw_w 32) (<= raw_w 1024)) raw_w 192))
-(define-fun mlp_win () Int (* 2 ctrl_win))
-(define-fun win () Int (ite is_mlp mlp_win ctrl_win))
-
-(assert (and (>= M 1) (<= M PF_MAX)))
-(assert (and (>= m0 0) (< m0 M)))
-(assert (= m0_next (+ m0 win)))
-(define-fun sm () Int (ite (<= (+ m0 win) M) win (- M m0)))
-(define-fun q_cnt () Int (ite is_mlp 1 (ite is_global 3 1)))
-(define-fun msg_q_cnt () Int (ite is_mlp 1 3))
-
-; Post-attn num_blocks increment guard (only at phys % 6 == 0)
-(assert (and (>= phys 6) (<= phys 17)))
-(assert (and (>= num_blocks_in 0) (<= num_blocks_in 7)))
-(define-fun num_blocks_mlp () Int (ite (= (mod phys 6) 0) (+ num_blocks_in 1) num_blocks_in))
-
-; L2 working set bytes at default W=192 (FP32 msgs+mixed, BF16 ctrl_in + ctrl_fg + ctrl_mid)
-; Attn worst case (global, q_cnt=3, msg_q_cnt=3): (3 + 3)*4*W*H + (2 + 2)*2*W*H + 64*2*W = 14,180,352 B
-(define-fun W192_ws_attn_global () Int (+ (* 6 4 192 H) (+ (* 4 2 192 H) (* 64 2 192))))
-; MLP worst case (mlp_win=384, q_cnt=1, msg_q_cnt=1): (1 + 1)*4*384*H + (2 + 2)*2*384*H + 64*2*384 = 14,204,928 B
-(define-fun W192_ws_mlp () Int (+ (* 2 4 384 H) (+ (* 4 2 384 H) (* 64 2 384))))
-
-; Scratch buffer capacities (elements)
-(define-fun cap_msgs () Int (* 4 PF_MAX H))
-(define-fun cap_mixed () Int (* 3 PF_MAX H))
-(define-fun cap_ctrl_in () Int (* PF_MAX (* 2 H)))
-(define-fun cap_ctrl_fg () Int (* PF_MAX (* 2 H)))
-(define-fun cap_ctrl_mid () Int (* PF_MAX 64))
-
-; NEGATION of invariants
-(assert (or
-    ; (1) Window size bounds
-    (< ctrl_win 32) (> ctrl_win 1024)
-    (> mlp_win 2048) (> mlp_win PF_MAX)
-    (<= sm 0) (> sm win) (> (+ m0 sm) M)
-    ; (2) num_blocks post-increment bound for MLP window
-    (> num_blocks_mlp 8) (< num_blocks_mlp 0)
-    ; (3) Scratch buffer bounds
-    (> (* msg_q_cnt sm H) cap_msgs)
-    (> (* q_cnt sm H) cap_mixed)
-    (> (* sm (* 2 H)) cap_ctrl_in)
-    (> (* sm (* 2 H)) cap_ctrl_fg)
-    (> (* sm 64) cap_ctrl_mid)
-    ; (4) Window slice overlap with next iteration [m0, m0+sm) vs [m0_next, ...)
-    (< m0_next (+ m0 sm))
-    ; (5) L2 resident working set bound at default W=192 <= 24 MiB
-    (> W192_ws_attn_global L2_BYTES)
-    (> W192_ws_mlp L2_BYTES)
-))
-
+(declare-const b Int)
+(declare-const a Int)
+(declare-const p Int)
+(declare-const n Int)
+(declare-const fused Bool)
+; Post-parser values. Disabled attention is outside the window path.
+(assert (and (<= 1 M P) (<= 32 w 1024) (or (= o (- 1)) (= o 0) (<= 32 o P))))
+(assert (and (<= 6 phys 17) (<= 0 b 7)))
+(define-fun v () Int (ite (= o 0) M (ite (> o 0) o (* 2 w))))
+(define-fun bp () Int (+ b (ite (= (mod phys 6) 0) 1 0)))
+; n = number of attention iterations. a,p are arbitrary live iterations.
+(assert (and (> n 0) (< (* (- n 1) w) M) (<= M (* n w))))
+(define-fun x () Int (* a w))
+(define-fun y () Int (* p v))
+(assert (and (>= a 0) (>= p 0) (< x M) (< y M)))
+(define-fun rows ((s Int) (d Int)) Int (ite (<= (+ s d) M) d (- M s)))
+(define-fun A () Int (rows x w))
+(define-fun D () Int (rows y v))
+(define-fun slice ((s Int) (d Int) (r Int)) Bool
+  (and (> r 0) (<= r d) (<= (+ s r) M) (<= (+ s r) (+ s d))
+       (=> (< (+ s d) M) (= (+ s r) (+ s d)))
+       (=> (>= (+ s d) M) (= (+ s r) M))))
+; Separate allocations. Counts in elements for msgs, mixed, in, fg and mid.
+(define-fun fits ((r Int) (msg Int) (mix Int) (cin Int)) Bool
+  (and (<= (* msg r H) (* 4 P H)) (<= (* mix r H) (* 3 P H))
+       (<= (* cin r 2 H) (* P 2 H)) (<= (* r 2 H) (* P 2 H))
+       (<= (* r 64) (* P 64))))
+; Logical stream order: attention iterations, intervening work, MLP iterations.
+; Each iteration has a generate slot followed by a consume slot, end exclusive.
+(define-fun aend () Int (* 2 (+ a 1)))
+(define-fun regen3 () Int (+ (* 2 n) 1 (* 2 p)))
+(define-fun use3 () Int (+ regen3 1))
+(define-fun mend () Int (+ regen3 2))
+; Only the default unfused five-buffer footprint. No cache residency claim.
+(define-fun ws ((r Int) (planes Int)) Int
+  (+ (* r H (+ (* planes 4) 8)) (* r 64 2)))
+; REFUTE
+(assert (or (not (<= 1 v P)) (and (= o (- 1)) (> v 2048))
+            (and (= o 0) (or (distinct p 0) (distinct D M)))
+            (not (<= 0 bp 8)) (not (slice x w A)) (not (slice y v D))
+            (not (fits A 3 (ite (= (mod phys 6) 5) 3 1)
+                           (ite (and fused (<= b 4)) 3 1)))
+            (not (fits D 1 1 1))
+            (> aend regen3) (>= regen3 use3) (>= use3 mend)
+            (and (= w 192) (= o (- 1)) (not fused)
+                 (or (> (ws A 6) 25165824) (> (ws D 2) 25165824)))))
 (check-sat)

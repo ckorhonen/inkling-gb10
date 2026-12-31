@@ -1,33 +1,31 @@
-; Theorem 25: 2-State (t, gt4) LONG_DP Admissibility & MOE_ROUTE_PROF Bucket Bounds
-; Non-vacuous QF_LIA refutation proof (expected result: unsat).
+; Theorem 25. One reachable-prefix step, both DP budgets and route bins.
+; server.rs:540-578,2513-2546. nvfp4_moe_gemv.cu:1125-1148,1241-1243.
 (set-logic QF_LIA)
-
 (declare-const B Int)
+(declare-const i Int)
 (declare-const t Int)
 (declare-const g Bool)
 (declare-const l Int)
+(declare-const long_dp Bool)
 (declare-const M Int)
 (declare-const k Int)
-
-(assert (and (>= B 1) (<= B 16)))
-(assert (and (>= t 0) (< t 32)))
-(assert (and (>= l 1) (<= l 8)))
-(assert (<= (+ t l) 32))
-(assert (and (>= M 1) (<= M 64)))
-(assert (and (>= k 0) (<= k 13)))
-
-(define-fun t_next () Int (+ t l))
-(define-fun g_next () Bool (or g (> l 4)))
-(define-fun bkt () Int (ite (< M 24) M 24))
-(define-fun stat_idx () Int (+ (* 16 bkt) k))
-
-(assert (or
-    (<= t_next t)
-    (> t_next 32)
-    (and (> l 4) (not g_next))
-    (and g (not g_next))
-    (< stat_idx 16)
-    (>= stat_idx 400)
-))
-
+(define-fun cap () Int (ite long_dp 32 64))
+(define-fun j () Int (+ i 1))
+(define-fun T () Int (+ t l))
+(define-fun gn () Bool (or g (> l 4)))
+(define-fun idx ((m Int)) Int (+ (* 16 (ite (< m 64) m 64)) k))
+(assert (and (<= 1 B 16) (<= 0 i) (< i B)))
+; Induction hypothesis. The empty prefix has t=0 and g=false.
+(assert (and (<= i t (* 8 i)) (=> (= i 0) (not g))))
+(assert (and (<= 1 l 8) (<= T cap)))
+; M is independent so the profiler proof covers non-DP calls above 64 too.
+(assert (and (>= M 1) (<= 0 k 14)))
+; REFUTE
+(assert (or (<= T t) (< T j) (> T (* 8 j))
+            (> T 64) (and long_dp (> T 32))
+            (and (= j B) (not (<= B T (* 8 B))))
+            (and g (not gn)) (and (> l 4) (not gn))
+            (and gn (not g) (<= l 4))
+            (not (<= 16 (idx T) 1038))
+            (< (idx M) 16) (>= (idx M) 1040) (> (idx M) 1038)))
 (check-sat)

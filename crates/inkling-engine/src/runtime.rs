@@ -2576,6 +2576,8 @@ impl InklingEngineRuntime {
         let st_path = drafter_dir.join("model.safetensors");
         let st = SafeTensorsFile::open(&st_path)
             .with_context(|| format!("failed opening {}", st_path.display()))?;
+        st.validate_dflash2_v5()
+            .with_context(|| format!("incompatible DFlash2 checkpoint {}", st_path.display()))?;
         let hot_limit = std::env::var("INKLING_HOT_VOCAB_LIMIT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())

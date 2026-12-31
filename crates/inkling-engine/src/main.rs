@@ -63,6 +63,9 @@ enum Commands {
     VerifySmt {
         #[arg(long, default_value = "verification/smt")]
         out_dir: PathBuf,
+        /// Only export the registry when an external runner handles Z3 and timeouts.
+        #[arg(long)]
+        export_only: bool,
     },
     /// Audit an Inkling-2-Mini base checkpoint (`model-00001-of-00001.safetensors`).
     AuditBase {
@@ -290,8 +293,12 @@ fn main() -> anyhow::Result<()> {
             println!("  TOTAL ALLOCATED  : {:7.2} GiB | Safety margin: {:.2} GiB", gib(plan.total_allocated_bytes), gib(plan.unallocated_margin_bytes));
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
-        Commands::VerifySmt { out_dir } => {
+        Commands::VerifySmt { out_dir, export_only } => {
             let paths = export_all_theorems(&out_dir)?;
+            if export_only {
+                println!("Exported {} SMT files without running Z3.", paths.len());
+                return Ok(());
+            }
             let theorems = all_theorems();
             println!("Running Z3 SMT formal verification over {} engine invariants:", theorems.len());
             for (th, path) in theorems.iter().zip(paths.iter()) {
@@ -546,7 +553,7 @@ fn main() -> anyhow::Result<()> {
             rt.ddtree = ddtree || runtime::ddtree_env_enabled();
             let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
             if let Err(e) = rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), hot_vocab.as_deref(), drafter_ctx_cap) {
-                eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({}); falling back to M=1 CUDA Graph", e);
+                eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({e:#}), falling back to M=1 CUDA Graph");
             }
             for spec in &adapters {
                 let (alias, path) = spec
