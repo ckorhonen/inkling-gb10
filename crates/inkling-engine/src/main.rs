@@ -109,6 +109,8 @@ enum Commands {
         model_dir: PathBuf,
         #[arg(long)]
         drafter_dir: Option<PathBuf>,
+        #[arg(long)]
+        hot_vocab: Option<PathBuf>,
         #[arg(long = "adapter", value_name = "ALIAS=PATH")]
         adapters: Vec<String>,
         #[arg(long, default_value = "127.0.0.1")]
@@ -150,6 +152,8 @@ enum Commands {
         spec: bool,
         #[arg(long)]
         drafter_dir: Option<PathBuf>,
+        #[arg(long)]
+        hot_vocab: Option<PathBuf>,
     },
     /// Apples-to-apples R10+R11+R12 benchmark vs cfkydev SGLang (Code/Math/JSON/Prose, M=1 CUDA Graph vs
     /// adaptive DFlash2+SAM, strict greedy parity check, Base + tyche + code-review Multi-LoRA & swap).
@@ -158,10 +162,10 @@ enum Commands {
         model_dir: PathBuf,
         #[arg(long)]
         drafter_dir: Option<PathBuf>,
-        #[arg(long = "adapter", value_name = "ALIAS=PATH")]
-        adapters: Vec<String>,
         #[arg(long)]
         hot_vocab: Option<PathBuf>,
+        #[arg(long = "adapter", value_name = "ALIAS=PATH")]
+        adapters: Vec<String>,
         #[arg(long, default_value = "none")]
         reasoning_effort: String,
         #[arg(long, default_value_t = 192)]
@@ -181,6 +185,13 @@ enum Commands {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+}
+
+fn find_first_diff(a: &[u32], b: &[u32]) -> Option<usize> {
+    a.iter()
+        .zip(b.iter())
+        .position(|(x, y)| x != y)
+        .or_else(|| if a.len() != b.len() { Some(a.len().min(b.len())) } else { None })
 }
 
 fn build_needle_haystack_prompt(target_tokens: usize, needle_code: &str, tok: &tokenizers::Tokenizer) -> String {
@@ -508,6 +519,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Serve {
             model_dir,
             drafter_dir,
+            hot_vocab,
             adapters,
             host,
             port,
@@ -533,7 +545,7 @@ fn main() -> anyhow::Result<()> {
             let mut rt = InklingEngineRuntime::load_multi_ex(&model_dir, &req, !no_pico12)?;
             rt.ddtree = ddtree || runtime::ddtree_env_enabled();
             let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
-            if let Err(e) = rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), None, drafter_ctx_cap) {
+            if let Err(e) = rt.load_dflash_auto(&model_dir, drafter_dir.as_deref(), hot_vocab.as_deref(), drafter_ctx_cap) {
                 eprintln!("[SERVE] Warning: failed to load DFlash2 drafter ({}); falling back to M=1 CUDA Graph", e);
             }
             for spec in &adapters {
@@ -554,6 +566,7 @@ fn main() -> anyhow::Result<()> {
             no_pico12,
             spec,
             drafter_dir,
+            hot_vocab,
         } => {
             use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
             use runtime::ParallelLoraRequest;
@@ -571,7 +584,7 @@ fn main() -> anyhow::Result<()> {
             if spec {
                 let ddir = drafter_dir.unwrap_or_else(|| PathBuf::from(runtime::DEFAULT_DFLASH2_V5_DIR));
                 let drafter_ctx_cap = (max_seq_len.min(262_144) as i32 + 1024).max(8192);
-                rt.load_dflash_auto(&model_dir, Some(ddir.as_path()), None, drafter_ctx_cap)?;
+                rt.load_dflash_auto(&model_dir, Some(ddir.as_path()), hot_vocab.as_deref(), drafter_ctx_cap)?;
             }
             for spec in &adapters {
                 let (alias, path) = spec
@@ -653,7 +666,7 @@ fn main() -> anyhow::Result<()> {
                 let ok = res[0].generated_tokens == *truth;
                 if !ok {
                     all_ok = false;
-                    let first_diff = truth.iter().zip(res[0].generated_tokens.iter()).position(|(a, b)| a != b);
+                    let first_diff = find_first_diff(truth, &res[0].generated_tokens);
                     println!("    [DIFF] C=1 multiseq {} vs M=1 forward_batch: first_diff={:?}", sp.label, first_diff);
                 }
                 println!("  [C=1 MS   {:18}] slot={:2} {:6.2} tok/s (wall={:.1}ms, toks={}, eos={}, parity_vs_m1={})",
@@ -714,7 +727,7 @@ fn main() -> anyhow::Result<()> {
                     let truth = &solo_truth[&(req_i.adapter_slot, req_i.prompt_tokens.clone())];
                     if out_i.generated_tokens != *truth {
                         diffs += 1;
-                        let first_diff = truth.iter().zip(out_i.generated_tokens.iter()).position(|(a, b)| a != b);
+                        let first_diff = find_first_diff(truth, &out_i.generated_tokens);
                         println!("    [DIFF] {} vs M=1 forward_batch: first_diff={:?}", out_i.label, first_diff);
                     }
                 }
@@ -837,7 +850,7 @@ fn main() -> anyhow::Result<()> {
                         let truth = &solo_truth[&(req_i.adapter_slot, req_i.prompt_tokens.clone())];
                         if out_i.generated_tokens != *truth {
                             diffs += 1;
-                            let first_diff = truth.iter().zip(out_i.generated_tokens.iter()).position(|(a, b)| a != b);
+                            let first_diff = find_first_diff(truth, &out_i.generated_tokens);
                             println!("    [SPEC DIFF] {} vs M=1 forward_batch: first_diff={:?}", out_i.label, first_diff);
                         }
                     }
@@ -859,8 +872,8 @@ fn main() -> anyhow::Result<()> {
         Commands::BenchSglangParity {
             model_dir,
             drafter_dir,
-            adapters,
             hot_vocab,
+            adapters,
             reasoning_effort,
             max_new_tokens,
             kv_dtype,
@@ -965,10 +978,7 @@ fn main() -> anyhow::Result<()> {
                 let (m1_toks, m1_ttft, m1_tps) = rt.generate_greedy_graph(&pids, max_new_tokens, -1)?;
                 let spec = rt.generate_speculative_dflash2(&pids, max_new_tokens, -1, true)?;
                 let exact_parity = m1_toks == spec.generated_tokens;
-                let first_diff = m1_toks
-                    .iter()
-                    .zip(spec.generated_tokens.iter())
-                    .position(|(a, b)| a != b);
+                let first_diff = find_first_diff(&m1_toks, &spec.generated_tokens);
 
                 println!(
                     "  [{:5}] M=1 Graph: {:6.2} tok/s (TTFT {:5.1}ms) | DFlash2+SAM: {:6.2} tok/s (alpha={:.2}, M_avg={:.2}, draft={:.1}ms, verify={:.1}ms, TTFT {:5.1}ms, sam={}) | parity={} (diff={:?})",

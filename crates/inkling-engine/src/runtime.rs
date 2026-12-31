@@ -1739,16 +1739,30 @@ fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<
             .with_context(|| format!("failed reading hot-vocab JSON {}", hp.display()))?;
         let parsed: Vec<i32> = serde_json::from_str(&raw)
             .with_context(|| format!("invalid JSON array in {}", hp.display()))?;
+        let env_cap = std::env::var("INKLING_DFLASH2_HOT_VOCAB_CAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0);
         let mut seen = HashSet::with_capacity(max_take + 64);
         let mut hot_ids = Vec::with_capacity(max_take + 64);
-        for &id in parsed.iter().take(max_take) {
-            if (0..200_058).contains(&id) && seen.insert(id) {
-                hot_ids.push(id);
-            }
-        }
+        // Reserve special tokens first so frequency-ordered capping never drops 200_000..200_057.
         for sp in 200_000..200_058 {
             if seen.insert(sp) {
                 hot_ids.push(sp);
+            }
+        }
+        let body_take = match env_cap {
+            Some(cap) => cap.saturating_sub(hot_ids.len()).min(max_take),
+            None => max_take,
+        };
+        let mut body_added = 0usize;
+        for &id in &parsed {
+            if body_added >= body_take {
+                break;
+            }
+            if (0..200_058).contains(&id) && seen.insert(id) {
+                hot_ids.push(id);
+                body_added += 1;
             }
         }
         hot_ids.sort_unstable();

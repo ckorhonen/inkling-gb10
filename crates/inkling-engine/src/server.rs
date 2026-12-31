@@ -300,6 +300,19 @@ fn ms_spec_budget_c68_mode() -> usize {
     })
 }
 
+/// Optional flexible per-seq max `L` (default 4, range 4..=8) inside `INKLING_MS_BUDGET_C68`.
+/// Enables PR #299-style `K=0..7` allocation within shared `T<=32` budget (pair with `TRIM_K=0`).
+fn ms_spec_budget_c68_max_l() -> usize {
+    static MAX_L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_L.get_or_init(|| {
+        std::env::var("INKLING_MS_BUDGET_C68_MAX_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|k| (k + 1).clamp(4, 8))
+            .unwrap_or(4)
+    })
+}
+
 fn ms_spec_draft_k_info_with(
     batch_size: usize,
     raw_overrides: [Option<usize>; 4],
@@ -385,17 +398,43 @@ fn parse_ms_spec_prefill_k(raw: Option<&str>) -> usize {
 }
 
 /// Estimated GB10 multi-seq speculative verify + commit wall time (ms) for total ragged rows `t_total`.
+/// Controlled by `INKLING_MS_VERIFY_CURVE=legacy|r253` (default: `r253`, measured on `MB2+G4` Spark HTTP logs).
 fn ms_spec_est_verify_ms(t_total: usize, max_l_gt4: bool) -> f64 {
-    let base = if t_total <= 1 {
-        23.0
-    } else if t_total <= 8 {
-        23.0 + (t_total - 1) as f64 * 2.5
-    } else if t_total <= 16 {
-        40.5 + (t_total - 8) as f64 * 1.75
-    } else if t_total <= 32 {
-        54.5 + (t_total - 16) as f64 * 1.15
+    static USE_LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let legacy = *USE_LEGACY.get_or_init(|| {
+        std::env::var("INKLING_MS_VERIFY_CURVE")
+            .ok()
+            .as_deref()
+            == Some("legacy")
+    });
+    let base = if legacy {
+        if t_total <= 1 {
+            23.0
+        } else if t_total <= 8 {
+            23.0 + (t_total - 1) as f64 * 2.5
+        } else if t_total <= 16 {
+            40.5 + (t_total - 8) as f64 * 1.75
+        } else if t_total <= 32 {
+            54.5 + (t_total - 16) as f64 * 1.15
+        } else {
+            72.9 + (t_total - 32) as f64 * 1.03
+        }
     } else {
-        72.9 + (t_total - 32) as f64 * 1.03
+        // Measured GB10 MB2+G4 median curve (task-13431, B=1..8, pos<4096, gt4=0), incl. T=22->23 jump.
+        match t_total {
+            0..=1 => 23.2,
+            2 => 29.6,
+            3 => 34.6,
+            4 => 38.0,
+            5..=8 => 38.0 + (t_total - 4) as f64 * 2.63,
+            9..=16 => 48.5 + (t_total - 8) as f64 * 2.41,
+            17..=22 => 67.8 + (t_total - 16) as f64 * 2.73,
+            23..=24 => 89.0 + (t_total - 23) as f64 * 0.1,
+            25..=28 => 89.1 + (t_total - 24) as f64 * 1.63,
+            29..=31 => 95.6 + (t_total - 28) as f64 * 2.3,
+            32 => 107.6,
+            _ => 107.6 + (t_total - 32) as f64 * 2.4,
+        }
     };
     let attn_pen = if max_l_gt4 { 1.5 } else { 0.0 };
     base + attn_pen
@@ -694,6 +733,20 @@ fn allocate_ms_spec_lengths_shared16(
     allocate_ms_spec_lengths_bounded(max_l, surv, draft_cost_ms, lat_tracker, mode, 16, 8, min_floor, false)
 }
 
+/// Return the valid prefix width `1..=max_l` before any zero-padded trimmed draft slot `(prob=0, margin=0)`.
+/// Guards against `INKLING_D5_HEAD_TRIM_K=3` advertising synthetic anchor rows when `C68=0` (Astra C2 P1-4).
+fn valid_draft_len_from_conf(max_l: usize, probs: &[f32; 7], margins: &[f32; 7]) -> usize {
+    let limit = max_l.clamp(1, 8);
+    let mut valid = 1usize;
+    for k in 0..(limit - 1) {
+        if !probs[k].is_finite() || !margins[k].is_finite() || (probs[k] == 0.0 && margins[k] == 0.0) {
+            break;
+        }
+        valid += 1;
+    }
+    valid
+}
+
 /// Convert raw DFlash2 per-position probs/margins into calibrated prefix survival probabilities `S(1..=k)`.
 /// R223/Astra P2#6: Reject absent / all-zero or non-finite confidence vectors instead of mapping 0 -> 0.2209.
 fn calibrated_prefix_survival(probs: &[f32; 7], margins: &[f32; 7]) -> [f64; 7] {
@@ -706,6 +759,10 @@ fn calibrated_prefix_survival(probs: &[f32; 7], margins: &[f32; 7]) -> [f64; 7] 
     }
     let mut cum = 1.0f64;
     for k in 0..7 {
+        // R252/Astra T3: Do not turn zero-padded trimmed slots (e.g. INKLING_D5_HEAD_TRIM_K=3) into positive survivals.
+        if probs[k] == 0.0 && margins[k] == 0.0 {
+            break;
+        }
         let p = crate::runtime::calibrate_draft_slot_prob(k, probs[k], margins[k]).clamp(0.0, 1.0);
         cum *= p;
         out[k] = cum;
@@ -2159,11 +2216,12 @@ fn engine_worker(
                 let mut neural_misses: Vec<(usize, i32, u32, usize, usize)> = Vec::new();
                 let batch_draft = ms_spec_batch_draft_enabled();
 
+                let c68_max_l = ms_spec_budget_c68_max_l();
                 for (i, item) in step_items.iter_mut().enumerate() {
                     let tokens_left = item.max_tokens.saturating_sub(item.out.len()).max(1);
-                    let max_per_seq = if use_budget_c68 { 4usize } else { 8usize };
+                    let max_per_seq = if use_budget_c68 { c68_max_l } else { 8usize };
                     let max_k_cap = if use_budget_c68 {
-                        3usize
+                        c68_max_l - 1
                     } else if adaptive_spec && prefilling.is_empty() && !k_is_explicit {
                         base_k.max(if b <= 4 || ms_spec_shared16_mode() > 0 { 7 } else { base_k })
                     } else {
@@ -2235,11 +2293,12 @@ fn engine_worker(
                                         ));
                                         break 'draft_chunks;
                                     }
-                                    cands[idx].tokens[..max_l].copy_from_slice(&drafts[k][..max_l]);
-                                    cands[idx].avail_l = max_l;
+                                    let valid_l = valid_draft_len_from_conf(max_l, &probs[k], &margins[k]);
+                                    cands[idx].tokens[..valid_l].copy_from_slice(&drafts[k][..valid_l]);
+                                    cands[idx].avail_l = valid_l;
                                     cands[idx].surv = calibrated_prefix_survival(&probs[k], &margins[k]);
                                     cands[idx].used_neural = true;
-                                    max_ls[idx] = max_l;
+                                    max_ls[idx] = valid_l;
                                 }
                             }
                             Err(e) => {
@@ -2261,11 +2320,12 @@ fn engine_worker(
                                     }
                                     let probs = rt.gpu.dflash_last_draft_confidences().unwrap_or([0.0; 7]);
                                     let margins = rt.gpu.dflash_last_draft_margins().unwrap_or([margin; 7]);
-                                    cands[idx].tokens[..max_l].copy_from_slice(&draft8[..max_l]);
-                                    cands[idx].avail_l = max_l;
+                                    let valid_l = valid_draft_len_from_conf(max_l, &probs, &margins);
+                                    cands[idx].tokens[..valid_l].copy_from_slice(&draft8[..valid_l]);
+                                    cands[idx].avail_l = valid_l;
                                     cands[idx].surv = calibrated_prefix_survival(&probs, &margins);
                                     cands[idx].used_neural = true;
-                                    max_ls[idx] = max_l;
+                                    max_ls[idx] = valid_l;
                                 }
                                 Err(e) => {
                                     draft_err = Some(e.to_string());
@@ -2302,7 +2362,7 @@ fn engine_worker(
                         ms_lat_tracker.as_ref(),
                         if c68_mode == 2 { 2 } else { 1 },
                         budget_c68,
-                        4,
+                        c68_max_l,
                         1,
                         c68_mode == 3,
                     )
@@ -2397,7 +2457,7 @@ fn engine_worker(
                 } else {
                     64usize
                 };
-                let step_max_per_seq = if use_budget_c68 { 4usize } else { 8usize };
+                let step_max_per_seq = if use_budget_c68 { c68_max_l } else { 8usize };
                 let pre_copy_ok = chosen_ls.len() == b
                     && chosen_ls.iter().zip(cands.iter()).all(|(&l, c)| l >= 1 && l <= c.avail_l && l <= step_max_per_seq)
                     && chosen_ls.iter().sum::<usize>() <= step_max_t;
@@ -4758,6 +4818,17 @@ mod tests {
         // Astra P2#6 regression: all-zero / absent confidence vector must map to zero survival.
         assert_eq!(calibrated_prefix_survival(&[0.0; 7], &[0.0; 7]), [0.0; 7]);
         assert_eq!(calibrated_prefix_survival(&[0.5; 7], &[f32::NAN; 7]), [0.0; 7]);
+
+        // Astra C2 P1-4 regression: zero-padded trimmed tail must constrain valid_l (avail_l), not just survival.
+        let mut p_trim = [0.9f32, 0.85, 0.8, 0.0, 0.0, 0.0, 0.0];
+        let m_trim = [1.5f32, 1.2, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let s_trim = calibrated_prefix_survival(&p_trim, &m_trim);
+        assert!(s_trim[0] > 0.0 && s_trim[1] > 0.0 && s_trim[2] > 0.0);
+        assert_eq!(&s_trim[3..], &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(super::valid_draft_len_from_conf(8, &p_trim, &m_trim), 4);
+        assert_eq!(super::valid_draft_len_from_conf(8, &[0.0; 7], &[0.0; 7]), 1);
+        p_trim[2] = f32::NAN;
+        assert_eq!(super::valid_draft_len_from_conf(8, &p_trim, &m_trim), 3);
 
         // Split boundaries {1024, 16384} respected
         assert_eq!(ms_spec_max_l_for_pos(1022, 8, 262144), 2);

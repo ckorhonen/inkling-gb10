@@ -212,10 +212,10 @@ impl OnlineBudget {
 }
 
 /// Online live `T_v(t_total, max_l_gt4)` tracker for multi-seq DP (`allocate_ms_spec_lengths`).
-/// Groups `t_total` into compact buckets so EMA converges rapidly across C2/C4/C8 traffic.
+/// Groups `t_total` into fine buckets across `17..=32` so marginal row cost cannot collapse inside a wide bin.
 #[derive(Debug, Clone)]
 pub struct MultiSeqLatencyTracker {
-    buckets: [[EmaSlot; 2]; 10],
+    buckets: [[EmaSlot; 2]; 15],
     warmup_left: usize,
 }
 
@@ -228,7 +228,7 @@ impl Default for MultiSeqLatencyTracker {
 impl MultiSeqLatencyTracker {
     pub fn new() -> Self {
         Self {
-            buckets: [[EmaSlot::default(); 2]; 10],
+            buckets: [[EmaSlot::default(); 2]; 15],
             warmup_left: 2,
         }
     }
@@ -242,10 +242,15 @@ impl MultiSeqLatencyTracker {
             7..=8 => 3,
             9..=12 => 4,
             13..=16 => 5,
-            17..=24 => 6,
-            25..=32 => 7,
-            33..=48 => 8,
-            _ => 9,
+            17..=20 => 6,
+            21..=22 => 7,
+            23..=24 => 8,
+            25..=26 => 9,
+            27..=28 => 10,
+            29..=30 => 11,
+            31..=32 => 12,
+            33..=48 => 13,
+            _ => 14,
         }
     }
 

@@ -55,41 +55,124 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let arch = env::var("INKLING_CUDA_ARCH").unwrap_or_else(|_| "sm_121a".to_string());
+    let nvcc_ver = Command::new(&nvcc)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let flags_sig = format!(
+        "arch={arch}\nnvcc={nvcc}\nver={nvcc_ver}\nflags=-O3 --use_fast_math -std=c++17 -Xcompiler -fPIC -lineinfo\n",
+        nvcc = nvcc.display()
+    );
+    let arch_stamp = out_dir.join(".build_fingerprint");
+    let prev_fp = std::fs::read_to_string(&arch_stamp).unwrap_or_default();
+    let force_all = prev_fp != flags_sig;
+    let headers = [
+        "inkling_sm121.h",
+        "inkling_l2.cuh",
+        "inkling_pico12_kv12.cuh",
+        "inkling_scalepal4.cuh",
+        "inkling_exppal3.cuh",
+        "inkling_prefill.cuh",
+        "inkling_vision.cuh",
+    ];
+    let latest_hdr_mtime = headers
+        .iter()
+        .filter_map(|h| std::fs::metadata(kernels_dir.join(h)).ok()?.modified().ok())
+        .max();
 
-    let mut objs = Vec::new();
-    for f in &cu_files {
-        let src = kernels_dir.join(f);
-        let obj = out_dir.join(format!("{}.o", f.trim_end_matches(".cu")));
-        let status = Command::new(&nvcc)
-            .args([
-                "-O3",
-                "--use_fast_math",
-                "-std=c++17",
-                "-Xcompiler",
-                "-fPIC",
-                "-lineinfo",
-                "-gencode",
-                &format!("arch=compute_{},code={}", arch.trim_start_matches("sm_"), arch),
-                "-I",
-                kernels_dir.to_str().unwrap(),
-                "-c",
-                src.to_str().unwrap(),
-                "-o",
-                obj.to_str().unwrap(),
-            ])
-            .status()
-            .expect("failed to execute nvcc");
-        assert!(status.success(), "nvcc failed compiling {}", src.display());
-        objs.push(obj);
+    let objs: Vec<PathBuf> = cu_files
+        .iter()
+        .map(|f| out_dir.join(format!("{}.o", f.trim_end_matches(".cu"))))
+        .collect();
+    let to_build: Vec<(&str, PathBuf)> = cu_files
+        .iter()
+        .zip(objs.iter())
+        .filter(|(f, obj)| {
+            if force_all || !obj.exists() {
+                return true;
+            }
+            let obj_m = std::fs::metadata(obj).ok().and_then(|m| m.modified().ok());
+            let src_m = std::fs::metadata(kernels_dir.join(f)).ok().and_then(|m| m.modified().ok());
+            match (obj_m, src_m) {
+                (Some(om), Some(sm)) => sm > om || latest_hdr_mtime.map_or(false, |hm| hm > om),
+                _ => true,
+            }
+        })
+        .map(|(&f, obj)| (f, obj.clone()))
+        .collect();
+
+    if !to_build.is_empty() {
+        // Invalidate fingerprint BEFORE compiling so a failed A->B->A arch switch cannot poison cache.
+        let _ = std::fs::remove_file(&arch_stamp);
+        let gencode = format!("arch=compute_{},code={}", arch.trim_start_matches("sm_"), arch);
+        let max_jobs = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4);
+        let pid = std::process::id();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(max_jobs.min(to_build.len()));
+            for _ in 0..max_jobs.min(to_build.len()) {
+                let nvcc = &nvcc;
+                let kernels_dir = &kernels_dir;
+                let gencode = &gencode;
+                let to_build = &to_build;
+                let next_idx = &next_idx;
+                handles.push(s.spawn(move || loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= to_build.len() {
+                        break;
+                    }
+                    let (f, obj) = &to_build[i];
+                    let src = kernels_dir.join(f);
+                    let tmp_obj = obj.with_extension(format!("o.tmp.{pid}.{i}"));
+                    let status = Command::new(nvcc)
+                        .args([
+                            "-O3",
+                            "--use_fast_math",
+                            "-std=c++17",
+                            "-Xcompiler",
+                            "-fPIC",
+                            "-lineinfo",
+                            "-gencode",
+                            gencode,
+                            "-I",
+                            kernels_dir.to_str().unwrap(),
+                            "-c",
+                            src.to_str().unwrap(),
+                            "-o",
+                            tmp_obj.to_str().unwrap(),
+                        ])
+                        .status()
+                        .expect("failed to execute nvcc");
+                    if !status.success() {
+                        let _ = std::fs::remove_file(&tmp_obj);
+                        panic!("nvcc failed compiling {}", src.display());
+                    }
+                    std::fs::rename(&tmp_obj, obj).expect("failed to atomically rename object file");
+                }));
+            }
+            for h in handles {
+                h.join().expect("nvcc thread panicked");
+            }
+        });
+        std::fs::write(&arch_stamp, &flags_sig).expect("failed to write CUDA build fingerprint");
     }
 
     let lib_path = out_dir.join("libinkling_sm121.a");
+    let lib_tmp = out_dir.join(format!("libinkling_sm121.a.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&lib_tmp);
     let mut ar = Command::new("ar");
-    ar.arg("crs").arg(&lib_path);
+    ar.arg("crs").arg(&lib_tmp);
     for o in &objs {
         ar.arg(o);
     }
-    assert!(ar.status().expect("ar failed").success(), "ar failed");
+    if !ar.status().expect("ar failed").success() {
+        let _ = std::fs::remove_file(&lib_tmp);
+        panic!("ar failed");
+    }
+    std::fs::rename(&lib_tmp, &lib_path).expect("failed to atomically rename libinkling_sm121.a");
 
     println!("cargo:rustc-cfg=has_cuda_sm121");
     println!("cargo:rustc-link-search=native={}", out_dir.display());

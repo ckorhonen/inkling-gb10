@@ -526,40 +526,102 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                         hidden_act_h[(size_t)s_slots[1] * INTER + out_idx] = __float2half(situ_softcap(g1, u1));
                         hidden_act_h[(size_t)s_slots[2] * INTER + out_idx] = __float2half(situ_softcap(g2, u2));
                     }
-                } else {
-                    float acc_g[MAX_G];
-                    float acc_u[MAX_G];
-                    #pragma unroll
-                    for (int t = 0; t < MAX_G; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
-
-                    #pragma unroll 1
-                    for (int c = lane; c < W4_STRIDE; c += 8) {
-                        uint4 gw = ld_stream_evict_first_u4(g_w4 + c, l2_pol);
-                        uint4 uw = ld_stream_evict_first_u4(g_w4 + W4_STRIDE + c, l2_pol);
-                        float2 gs, us;
-                        if constexpr (USE_PAL4) {
-                            uint8_t col_even = static_cast<uint8_t>(c << 1);
-                            gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
-                            us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
-                        } else {
-                            uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
-                            gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
-                            us = make_float2(decode_fp8_e4m3(usb.x), decode_fp8_e4m3(usb.y));
+                } else if constexpr (MAX_G >= 4) {
+                    if (g_cnt == 4) {
+                        // R253 P1: Dedicated paired G=4 gate/up fast path (decodes each E2M1 byte ONCE for all 4 tokens!).
+                        const __half* xm0 = x_h + (size_t)s_m[0] * HIDDEN;
+                        const __half* xm1 = x_h + (size_t)s_m[1] * HIDDEN;
+                        const __half* xm2 = x_h + (size_t)s_m[2] * HIDDEN;
+                        const __half* xm3 = x_h + (size_t)s_m[3] * HIDDEN;
+                        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                        float ag2 = 0.0f, au2 = 0.0f, ag3 = 0.0f, au3 = 0.0f;
+                        #pragma unroll 1
+                        for (int c = lane; c < W4_STRIDE; c += 8) {
+                            uint4 gw = ld_stream_evict_first_u4(g_w4 + c, l2_pol);
+                            uint4 uw = ld_stream_evict_first_u4(g_w4 + W4_STRIDE + c, l2_pol);
+                            float2 gs, us;
+                            if constexpr (USE_PAL4) {
+                                uint8_t col_even = static_cast<uint8_t>(c << 1);
+                                gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                                us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                            } else {
+                                uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
+                                gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
+                                us = make_float2(decode_fp8_e4m3(usb.x), decode_fp8_e4m3(usb.y));
+                            }
+                            int k0 = c * 32;
+                            const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + k0);
+                            const uint4* xv1 = reinterpret_cast<const uint4*>(xm1 + k0);
+                            const uint4* xv2 = reinterpret_cast<const uint4*>(xm2 + k0);
+                            const uint4* xv3 = reinterpret_cast<const uint4*>(xm3 + k0);
+                            uint2 g01 = make_uint2(gw.x, gw.y), u01 = make_uint2(uw.x, uw.y);
+                            uint2 g23 = make_uint2(gw.z, gw.w), u23 = make_uint2(uw.z, uw.w);
+                            float2 a0 = dot16_pair_h2(g01, u01, xv0);
+                            float2 a1 = dot16_pair_h2(g01, u01, xv1);
+                            float2 a2 = dot16_pair_h2(g01, u01, xv2);
+                            float2 a3 = dot16_pair_h2(g01, u01, xv3);
+                            ag0 = fmaf(a0.x, gs.x, ag0); au0 = fmaf(a0.y, us.x, au0);
+                            ag1 = fmaf(a1.x, gs.x, ag1); au1 = fmaf(a1.y, us.x, au1);
+                            ag2 = fmaf(a2.x, gs.x, ag2); au2 = fmaf(a2.y, us.x, au2);
+                            ag3 = fmaf(a3.x, gs.x, ag3); au3 = fmaf(a3.y, us.x, au3);
+                            float2 b0 = dot16_pair_h2(g23, u23, xv0 + 2);
+                            float2 b1 = dot16_pair_h2(g23, u23, xv1 + 2);
+                            float2 b2 = dot16_pair_h2(g23, u23, xv2 + 2);
+                            float2 b3 = dot16_pair_h2(g23, u23, xv3 + 2);
+                            ag0 = fmaf(b0.x, gs.y, ag0); au0 = fmaf(b0.y, us.y, au0);
+                            ag1 = fmaf(b1.x, gs.y, ag1); au1 = fmaf(b1.y, us.y, au1);
+                            ag2 = fmaf(b2.x, gs.y, ag2); au2 = fmaf(b2.y, us.y, au2);
+                            ag3 = fmaf(b3.x, gs.y, ag3); au3 = fmaf(b3.y, us.y, au3);
                         }
-                        int k0 = c * 32;
-                        nvfp4_accum_half16<MAX_G>(make_uint2(gw.x, gw.y), gs.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_g);
-                        nvfp4_accum_half16<MAX_G>(make_uint2(uw.x, uw.y), us.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_u);
-                        nvfp4_accum_half16<MAX_G>(make_uint2(gw.z, gw.w), gs.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_g);
-                        nvfp4_accum_half16<MAX_G>(make_uint2(uw.z, uw.w), us.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_u);
-                    }
+                        float g0 = subwarp_reduce_sum(ag0, 8) * global_scale;
+                        float u0 = subwarp_reduce_sum(au0, 8) * global_scale;
+                        float g1 = subwarp_reduce_sum(ag1, 8) * global_scale;
+                        float u1 = subwarp_reduce_sum(au1, 8) * global_scale;
+                        float g2 = subwarp_reduce_sum(ag2, 8) * global_scale;
+                        float u2 = subwarp_reduce_sum(au2, 8) * global_scale;
+                        float g3 = subwarp_reduce_sum(ag3, 8) * global_scale;
+                        float u3 = subwarp_reduce_sum(au3, 8) * global_scale;
+                        if (lane == 0) {
+                            hidden_act_h[(size_t)s_slots[0] * INTER + out_idx] = __float2half(situ_softcap(g0, u0));
+                            hidden_act_h[(size_t)s_slots[1] * INTER + out_idx] = __float2half(situ_softcap(g1, u1));
+                            hidden_act_h[(size_t)s_slots[2] * INTER + out_idx] = __float2half(situ_softcap(g2, u2));
+                            hidden_act_h[(size_t)s_slots[3] * INTER + out_idx] = __float2half(situ_softcap(g3, u3));
+                        }
+                    } else if constexpr (MAX_G > 4) {
+                        float acc_g[MAX_G];
+                        float acc_u[MAX_G];
+                        #pragma unroll
+                        for (int t = 0; t < MAX_G; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
 
-                    #pragma unroll
-                    for (int t = 0; t < MAX_G; ++t) {
-                        if (t < g_cnt) {
-                            float g = subwarp_reduce_sum(acc_g[t], 8) * global_scale;
-                            float uv = subwarp_reduce_sum(acc_u[t], 8) * global_scale;
-                            if (lane == 0) {
-                                hidden_act_h[(size_t)s_slots[t] * INTER + out_idx] = __float2half(situ_softcap(g, uv));
+                        #pragma unroll 1
+                        for (int c = lane; c < W4_STRIDE; c += 8) {
+                            uint4 gw = ld_stream_evict_first_u4(g_w4 + c, l2_pol);
+                            uint4 uw = ld_stream_evict_first_u4(g_w4 + W4_STRIDE + c, l2_pol);
+                            float2 gs, us;
+                            if constexpr (USE_PAL4) {
+                                uint8_t col_even = static_cast<uint8_t>(c << 1);
+                                gs = scalepal4_decode_pair_f32(load_w13_nib_g(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col_even);
+                                us = scalepal4_decode_pair_f32(load_w13_nib_u(c), s_pal_f, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col_even);
+                            } else {
+                                uchar2 gsb = __ldg(g_s2 + c), usb = __ldg(g_s2 + W4_STRIDE + c);
+                                gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
+                                us = make_float2(decode_fp8_e4m3(usb.x), decode_fp8_e4m3(usb.y));
+                            }
+                            int k0 = c * 32;
+                            nvfp4_accum_half16<MAX_G>(make_uint2(gw.x, gw.y), gs.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_g);
+                            nvfp4_accum_half16<MAX_G>(make_uint2(uw.x, uw.y), us.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_u);
+                            nvfp4_accum_half16<MAX_G>(make_uint2(gw.z, gw.w), gs.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_g);
+                            nvfp4_accum_half16<MAX_G>(make_uint2(uw.z, uw.w), us.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_u);
+                        }
+
+                        #pragma unroll
+                        for (int t = 0; t < MAX_G; ++t) {
+                            if (t < g_cnt) {
+                                float g = subwarp_reduce_sum(acc_g[t], 8) * global_scale;
+                                float uv = subwarp_reduce_sum(acc_u[t], 8) * global_scale;
+                                if (lane == 0) {
+                                    hidden_act_h[(size_t)s_slots[t] * INTER + out_idx] = __float2half(situ_softcap(g, uv));
+                                }
                             }
                         }
                     }
@@ -843,32 +905,76 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w2_r4_h2_kernel(
                         w2_slots[(size_t)s_slots[1] * HIDDEN + out_idx] = v1;
                         w2_slots[(size_t)s_slots[2] * HIDDEN + out_idx] = v2;
                     }
-                } else {
-                    float acc[MAX_G];
-                    #pragma unroll
-                    for (int t = 0; t < MAX_G; ++t) acc[t] = 0.0f;
-
-                    #pragma unroll 1
-                    for (int c = lane; c < (INTER / 32); c += 4) {
-                        uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
-                        float2 ps;
-                        if constexpr (USE_PAL4) {
-                            ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
-                        } else {
-                            uchar2 psb = __ldg(sc2 + c);
-                            ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
+                } else if constexpr (MAX_G >= 4) {
+                    if (g_cnt == 4) {
+                        // R253 P1: Dedicated scalar G=4 fast path for W2.
+                        const __half* a0 = hidden_act_h + (size_t)s_slots[0] * INTER;
+                        const __half* a1 = hidden_act_h + (size_t)s_slots[1] * INTER;
+                        const __half* a2 = hidden_act_h + (size_t)s_slots[2] * INTER;
+                        const __half* a3 = hidden_act_h + (size_t)s_slots[3] * INTER;
+                        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                        #pragma unroll 1
+                        for (int c = lane; c < (INTER / 32); c += 4) {
+                            uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
+                            float2 ps;
+                            if constexpr (USE_PAL4) {
+                                ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+                            } else {
+                                uchar2 psb = __ldg(sc2 + c);
+                                ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
+                            }
+                            int k0 = c * 32;
+                            const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
+                            const uint4* xv1 = reinterpret_cast<const uint4*>(a1 + k0);
+                            const uint4* xv2 = reinterpret_cast<const uint4*>(a2 + k0);
+                            const uint4* xv3 = reinterpret_cast<const uint4*>(a3 + k0);
+                            uint2 p01 = make_uint2(pw.x, pw.y), p23 = make_uint2(pw.z, pw.w);
+                            acc0 = fmaf(dot16_h2(p01, xv0), ps.x, acc0);
+                            acc1 = fmaf(dot16_h2(p01, xv1), ps.x, acc1);
+                            acc2 = fmaf(dot16_h2(p01, xv2), ps.x, acc2);
+                            acc3 = fmaf(dot16_h2(p01, xv3), ps.x, acc3);
+                            acc0 = fmaf(dot16_h2(p23, xv0 + 2), ps.y, acc0);
+                            acc1 = fmaf(dot16_h2(p23, xv1 + 2), ps.y, acc1);
+                            acc2 = fmaf(dot16_h2(p23, xv2 + 2), ps.y, acc2);
+                            acc3 = fmaf(dot16_h2(p23, xv3 + 2), ps.y, acc3);
                         }
-                        int k0 = c * 32;
-                        nvfp4_accum_half16<MAX_G>(make_uint2(pw.x, pw.y), ps.x, hidden_act_h, INTER, k0, s_slots, g_cnt, acc);
-                        nvfp4_accum_half16<MAX_G>(make_uint2(pw.z, pw.w), ps.y, hidden_act_h, INTER, k0 + 16, s_slots, g_cnt, acc);
-                    }
+                        float v0 = subwarp_reduce_sum(acc0, 4) * s_scale[0];
+                        float v1 = subwarp_reduce_sum(acc1, 4) * s_scale[1];
+                        float v2 = subwarp_reduce_sum(acc2, 4) * s_scale[2];
+                        float v3 = subwarp_reduce_sum(acc3, 4) * s_scale[3];
+                        if (lane == 0) {
+                            w2_slots[(size_t)s_slots[0] * HIDDEN + out_idx] = v0;
+                            w2_slots[(size_t)s_slots[1] * HIDDEN + out_idx] = v1;
+                            w2_slots[(size_t)s_slots[2] * HIDDEN + out_idx] = v2;
+                            w2_slots[(size_t)s_slots[3] * HIDDEN + out_idx] = v3;
+                        }
+                    } else if constexpr (MAX_G > 4) {
+                        float acc[MAX_G];
+                        #pragma unroll
+                        for (int t = 0; t < MAX_G; ++t) acc[t] = 0.0f;
 
-                    #pragma unroll
-                    for (int t = 0; t < MAX_G; ++t) {
-                        if (t < g_cnt) {
-                            float v = subwarp_reduce_sum(acc[t], 4) * s_scale[t];
-                            if (lane == 0) {
-                                w2_slots[(size_t)s_slots[t] * HIDDEN + out_idx] = v;
+                        #pragma unroll 1
+                        for (int c = lane; c < (INTER / 32); c += 4) {
+                            uint4 pw = ld_stream_evict_first_u4(w4 + c, l2_pol);
+                            float2 ps;
+                            if constexpr (USE_PAL4) {
+                                ps = scalepal4_decode_pair_f32(load_w2_nib(c), s_pal_f, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint8_t>(c << 1));
+                            } else {
+                                uchar2 psb = __ldg(sc2 + c);
+                                ps = make_float2(decode_fp8_e4m3(psb.x), decode_fp8_e4m3(psb.y));
+                            }
+                            int k0 = c * 32;
+                            nvfp4_accum_half16<MAX_G>(make_uint2(pw.x, pw.y), ps.x, hidden_act_h, INTER, k0, s_slots, g_cnt, acc);
+                            nvfp4_accum_half16<MAX_G>(make_uint2(pw.z, pw.w), ps.y, hidden_act_h, INTER, k0 + 16, s_slots, g_cnt, acc);
+                        }
+
+                        #pragma unroll
+                        for (int t = 0; t < MAX_G; ++t) {
+                            if (t < g_cnt) {
+                                float v = subwarp_reduce_sum(acc[t], 4) * s_scale[t];
+                                if (lane == 0) {
+                                    w2_slots[(size_t)s_slots[t] * HIDDEN + out_idx] = v;
+                                }
                             }
                         }
                     }
@@ -1191,6 +1297,10 @@ inline void launch_nvfp4_moe_r4_h2(
         const char* ev = getenv("INKLING_MOE_DECODE_D1");
         return (ev && ev[0] == '1' && ev[1] == '\0');
     }();
+    static const bool t32_mb2 = []() {
+        const char* ev = getenv("INKLING_MOE_T32_MB2");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
     if (M == 1) {
         launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
     } else if (M <= 16 && d1_persist) {
@@ -1214,6 +1324,9 @@ inline void launch_nvfp4_moe_r4_h2(
         launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     } else if (M <= 8) {
         launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+    } else if (t32_mb2 && M <= 64) {
+        // R253-C8: double SM occupancy (2 CTAs/SM) for T=9..64 grouped FP16-act MoE!
+        launch_pair(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     } else {
         // R213: Zero-spill MAX_G=8 fallback (M >= 24 routes to Grouped Tensor-Core MoE).
         launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
@@ -1695,7 +1808,122 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                     hidden_act_h[(size_t)s_slots[0] * INTER + out_idx] = __float2half(situ_softcap(g0, u0));
                     hidden_act_h[(size_t)s_slots[1] * INTER + out_idx] = __float2half(situ_softcap(g1, u1));
                 }
-            } else {
+            } else if constexpr (MAX_G >= 3) {
+                if (g_cnt == 3) {
+                const __half* xm0 = x_h + (size_t)s_m[0] * HIDDEN;
+                const __half* xm1 = x_h + (size_t)s_m[1] * HIDDEN;
+                const __half* xm2 = x_h + (size_t)s_m[2] * HIDDEN;
+                float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f, ag2 = 0.0f, au2 = 0.0f;
+                #pragma unroll 1
+                for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
+                    float sg = decode_ue8m0(__ldg(g_s + blk));
+                    float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                    int k0 = blk * 32;
+                    const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + k0);
+                    const uint4* xv1 = reinterpret_cast<const uint4*>(xm1 + k0);
+                    const uint4* xv2 = reinterpret_cast<const uint4*>(xm2 + k0);
+                    uint4 gw0, uw0;
+                    if constexpr (USE_EXPPAL3) {
+                        uint16_t col0 = static_cast<uint16_t>(k0);
+                        gw0 = exppal3_load_decode_u4(g_sm4, g_exp3, blk * 2 + 0, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col0);
+                        uw0 = exppal3_load_decode_u4(g_sm4 + W4_ROW_STRIDE, g_exp3 + W4_ROW_STRIDE * 3, blk * 2 + 0, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col0);
+                    } else {
+                        gw0 = ld_stream_evict_first_u4(g_w4 + blk * 2 + 0, l2_pol);
+                        uw0 = ld_stream_evict_first_u4(g_w4 + W4_ROW_STRIDE + blk * 2 + 0, l2_pol);
+                    }
+                    float2 a0 = dot16_mxfp8_pair(gw0, uw0, xv0);
+                    float2 a1 = dot16_mxfp8_pair(gw0, uw0, xv1);
+                    float2 a2 = dot16_mxfp8_pair(gw0, uw0, xv2);
+                    ag0 = fmaf(a0.x, sg, ag0); au0 = fmaf(a0.y, su, au0);
+                    ag1 = fmaf(a1.x, sg, ag1); au1 = fmaf(a1.y, su, au1);
+                    ag2 = fmaf(a2.x, sg, ag2); au2 = fmaf(a2.y, su, au2);
+                    uint4 gw1, uw1;
+                    if constexpr (USE_EXPPAL3) {
+                        uint16_t col1 = static_cast<uint16_t>(k0 + 16);
+                        gw1 = exppal3_load_decode_u4(g_sm4, g_exp3, blk * 2 + 1, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col1);
+                        uw1 = exppal3_load_decode_u4(g_sm4 + W4_ROW_STRIDE, g_exp3 + W4_ROW_STRIDE * 3, blk * 2 + 1, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col1);
+                    } else {
+                        gw1 = ld_stream_evict_first_u4(g_w4 + blk * 2 + 1, l2_pol);
+                        uw1 = ld_stream_evict_first_u4(g_w4 + W4_ROW_STRIDE + blk * 2 + 1, l2_pol);
+                    }
+                    float2 b0 = dot16_mxfp8_pair(gw1, uw1, xv0 + 2);
+                    float2 b1 = dot16_mxfp8_pair(gw1, uw1, xv1 + 2);
+                    float2 b2 = dot16_mxfp8_pair(gw1, uw1, xv2 + 2);
+                    ag0 = fmaf(b0.x, sg, ag0); au0 = fmaf(b0.y, su, au0);
+                    ag1 = fmaf(b1.x, sg, ag1); au1 = fmaf(b1.y, su, au1);
+                    ag2 = fmaf(b2.x, sg, ag2); au2 = fmaf(b2.y, su, au2);
+                }
+                float g0 = subwarp_reduce_sum(ag0, 8), u0 = subwarp_reduce_sum(au0, 8);
+                float g1 = subwarp_reduce_sum(ag1, 8), u1 = subwarp_reduce_sum(au1, 8);
+                float g2 = subwarp_reduce_sum(ag2, 8), u2 = subwarp_reduce_sum(au2, 8);
+                if (lane == 0) {
+                    hidden_act_h[(size_t)s_slots[0] * INTER + out_idx] = __float2half(situ_softcap(g0, u0));
+                    hidden_act_h[(size_t)s_slots[1] * INTER + out_idx] = __float2half(situ_softcap(g1, u1));
+                    hidden_act_h[(size_t)s_slots[2] * INTER + out_idx] = __float2half(situ_softcap(g2, u2));
+                }
+                } else if constexpr (MAX_G >= 4) {
+                if (g_cnt == 4) {
+                const __half* xm0 = x_h + (size_t)s_m[0] * HIDDEN;
+                const __half* xm1 = x_h + (size_t)s_m[1] * HIDDEN;
+                const __half* xm2 = x_h + (size_t)s_m[2] * HIDDEN;
+                const __half* xm3 = x_h + (size_t)s_m[3] * HIDDEN;
+                float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                float ag2 = 0.0f, au2 = 0.0f, ag3 = 0.0f, au3 = 0.0f;
+                #pragma unroll 1
+                for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
+                    float sg = decode_ue8m0(__ldg(g_s + blk));
+                    float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                    int k0 = blk * 32;
+                    const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + k0);
+                    const uint4* xv1 = reinterpret_cast<const uint4*>(xm1 + k0);
+                    const uint4* xv2 = reinterpret_cast<const uint4*>(xm2 + k0);
+                    const uint4* xv3 = reinterpret_cast<const uint4*>(xm3 + k0);
+                    uint4 gw0, uw0;
+                    if constexpr (USE_EXPPAL3) {
+                        uint16_t col0 = static_cast<uint16_t>(k0);
+                        gw0 = exppal3_load_decode_u4(g_sm4, g_exp3, blk * 2 + 0, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col0);
+                        uw0 = exppal3_load_decode_u4(g_sm4 + W4_ROW_STRIDE, g_exp3 + W4_ROW_STRIDE * 3, blk * 2 + 0, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col0);
+                    } else {
+                        gw0 = ld_stream_evict_first_u4(g_w4 + blk * 2 + 0, l2_pol);
+                        uw0 = ld_stream_evict_first_u4(g_w4 + W4_ROW_STRIDE + blk * 2 + 0, l2_pol);
+                    }
+                    float2 a0 = dot16_mxfp8_pair(gw0, uw0, xv0);
+                    float2 a1 = dot16_mxfp8_pair(gw0, uw0, xv1);
+                    float2 a2 = dot16_mxfp8_pair(gw0, uw0, xv2);
+                    float2 a3 = dot16_mxfp8_pair(gw0, uw0, xv3);
+                    ag0 = fmaf(a0.x, sg, ag0); au0 = fmaf(a0.y, su, au0);
+                    ag1 = fmaf(a1.x, sg, ag1); au1 = fmaf(a1.y, su, au1);
+                    ag2 = fmaf(a2.x, sg, ag2); au2 = fmaf(a2.y, su, au2);
+                    ag3 = fmaf(a3.x, sg, ag3); au3 = fmaf(a3.y, su, au3);
+                    uint4 gw1, uw1;
+                    if constexpr (USE_EXPPAL3) {
+                        uint16_t col1 = static_cast<uint16_t>(k0 + 16);
+                        gw1 = exppal3_load_decode_u4(g_sm4, g_exp3, blk * 2 + 1, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32, col1);
+                        uw1 = exppal3_load_decode_u4(g_sm4 + W4_ROW_STRIDE, g_exp3 + W4_ROW_STRIDE * 3, blk * 2 + 1, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, col1);
+                    } else {
+                        gw1 = ld_stream_evict_first_u4(g_w4 + blk * 2 + 1, l2_pol);
+                        uw1 = ld_stream_evict_first_u4(g_w4 + W4_ROW_STRIDE + blk * 2 + 1, l2_pol);
+                    }
+                    float2 b0 = dot16_mxfp8_pair(gw1, uw1, xv0 + 2);
+                    float2 b1 = dot16_mxfp8_pair(gw1, uw1, xv1 + 2);
+                    float2 b2 = dot16_mxfp8_pair(gw1, uw1, xv2 + 2);
+                    float2 b3 = dot16_mxfp8_pair(gw1, uw1, xv3 + 2);
+                    ag0 = fmaf(b0.x, sg, ag0); au0 = fmaf(b0.y, su, au0);
+                    ag1 = fmaf(b1.x, sg, ag1); au1 = fmaf(b1.y, su, au1);
+                    ag2 = fmaf(b2.x, sg, ag2); au2 = fmaf(b2.y, su, au2);
+                    ag3 = fmaf(b3.x, sg, ag3); au3 = fmaf(b3.y, su, au3);
+                }
+                float g0 = subwarp_reduce_sum(ag0, 8), u0 = subwarp_reduce_sum(au0, 8);
+                float g1 = subwarp_reduce_sum(ag1, 8), u1 = subwarp_reduce_sum(au1, 8);
+                float g2 = subwarp_reduce_sum(ag2, 8), u2 = subwarp_reduce_sum(au2, 8);
+                float g3 = subwarp_reduce_sum(ag3, 8), u3 = subwarp_reduce_sum(au3, 8);
+                if (lane == 0) {
+                    hidden_act_h[(size_t)s_slots[0] * INTER + out_idx] = __float2half(situ_softcap(g0, u0));
+                    hidden_act_h[(size_t)s_slots[1] * INTER + out_idx] = __float2half(situ_softcap(g1, u1));
+                    hidden_act_h[(size_t)s_slots[2] * INTER + out_idx] = __float2half(situ_softcap(g2, u2));
+                    hidden_act_h[(size_t)s_slots[3] * INTER + out_idx] = __float2half(situ_softcap(g3, u3));
+                }
+                } else if constexpr (MAX_G > 4) {
                 float acc_g[MAX_G], acc_u[MAX_G];
                 #pragma unroll
                 for (int t = 0; t < MAX_G; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
@@ -1736,6 +1964,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                             hidden_act_h[(size_t)s_slots[t] * INTER + out_idx] = __float2half(situ_softcap(g, uv));
                         }
                     }
+                }
+                }
                 }
             }
         }
@@ -1884,7 +2114,81 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
                     w2_slots[(size_t)s_slots[0] * HIDDEN + out_idx] = v0;
                     w2_slots[(size_t)s_slots[1] * HIDDEN + out_idx] = v1;
                 }
-            } else {
+            } else if constexpr (MAX_G >= 3) {
+                if (g_cnt == 3) {
+                const __half* a0 = hidden_act_h + (size_t)s_slots[0] * INTER;
+                const __half* a1 = hidden_act_h + (size_t)s_slots[1] * INTER;
+                const __half* a2 = hidden_act_h + (size_t)s_slots[2] * INTER;
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+                #pragma unroll 1
+                for (int blk = lane; blk < INTER / 32; blk += 4) {
+                    float s = decode_ue8m0(__ldg(sc + blk));
+                    int k0 = blk * 32;
+                    const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
+                    const uint4* xv1 = reinterpret_cast<const uint4*>(a1 + k0);
+                    const uint4* xv2 = reinterpret_cast<const uint4*>(a2 + k0);
+                    uint4 pw0 = USE_EXPPAL3
+                        ? exppal3_load_decode_u4(sm4_row, exp3_row, blk * 2 + 0, s_pal, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint16_t>(k0))
+                        : ld_stream_evict_first_u4(w4 + blk * 2 + 0, l2_pol);
+                    acc0 = fmaf(dot16_mxfp8(pw0, xv0), s, acc0);
+                    acc1 = fmaf(dot16_mxfp8(pw0, xv1), s, acc1);
+                    acc2 = fmaf(dot16_mxfp8(pw0, xv2), s, acc2);
+                    uint4 pw1 = USE_EXPPAL3
+                        ? exppal3_load_decode_u4(sm4_row, exp3_row, blk * 2 + 1, s_pal, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint16_t>(k0 + 16))
+                        : ld_stream_evict_first_u4(w4 + blk * 2 + 1, l2_pol);
+                    acc0 = fmaf(dot16_mxfp8(pw1, xv0 + 2), s, acc0);
+                    acc1 = fmaf(dot16_mxfp8(pw1, xv1 + 2), s, acc1);
+                    acc2 = fmaf(dot16_mxfp8(pw1, xv2 + 2), s, acc2);
+                }
+                float v0 = subwarp_reduce_sum(acc0, 4) * s_rw[0];
+                float v1 = subwarp_reduce_sum(acc1, 4) * s_rw[1];
+                float v2 = subwarp_reduce_sum(acc2, 4) * s_rw[2];
+                if (lane == 0) {
+                    w2_slots[(size_t)s_slots[0] * HIDDEN + out_idx] = v0;
+                    w2_slots[(size_t)s_slots[1] * HIDDEN + out_idx] = v1;
+                    w2_slots[(size_t)s_slots[2] * HIDDEN + out_idx] = v2;
+                }
+                } else if constexpr (MAX_G >= 4) {
+                if (g_cnt == 4) {
+                const __half* a0 = hidden_act_h + (size_t)s_slots[0] * INTER;
+                const __half* a1 = hidden_act_h + (size_t)s_slots[1] * INTER;
+                const __half* a2 = hidden_act_h + (size_t)s_slots[2] * INTER;
+                const __half* a3 = hidden_act_h + (size_t)s_slots[3] * INTER;
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                #pragma unroll 1
+                for (int blk = lane; blk < INTER / 32; blk += 4) {
+                    float s = decode_ue8m0(__ldg(sc + blk));
+                    int k0 = blk * 32;
+                    const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
+                    const uint4* xv1 = reinterpret_cast<const uint4*>(a1 + k0);
+                    const uint4* xv2 = reinterpret_cast<const uint4*>(a2 + k0);
+                    const uint4* xv3 = reinterpret_cast<const uint4*>(a3 + k0);
+                    uint4 pw0 = USE_EXPPAL3
+                        ? exppal3_load_decode_u4(sm4_row, exp3_row, blk * 2 + 0, s_pal, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint16_t>(k0))
+                        : ld_stream_evict_first_u4(w4 + blk * 2 + 0, l2_pol);
+                    acc0 = fmaf(dot16_mxfp8(pw0, xv0), s, acc0);
+                    acc1 = fmaf(dot16_mxfp8(pw0, xv1), s, acc1);
+                    acc2 = fmaf(dot16_mxfp8(pw0, xv2), s, acc2);
+                    acc3 = fmaf(dot16_mxfp8(pw0, xv3), s, acc3);
+                    uint4 pw1 = USE_EXPPAL3
+                        ? exppal3_load_decode_u4(sm4_row, exp3_row, blk * 2 + 1, s_pal, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint16_t>(k0 + 16))
+                        : ld_stream_evict_first_u4(w4 + blk * 2 + 1, l2_pol);
+                    acc0 = fmaf(dot16_mxfp8(pw1, xv0 + 2), s, acc0);
+                    acc1 = fmaf(dot16_mxfp8(pw1, xv1 + 2), s, acc1);
+                    acc2 = fmaf(dot16_mxfp8(pw1, xv2 + 2), s, acc2);
+                    acc3 = fmaf(dot16_mxfp8(pw1, xv3 + 2), s, acc3);
+                }
+                float v0 = subwarp_reduce_sum(acc0, 4) * s_rw[0];
+                float v1 = subwarp_reduce_sum(acc1, 4) * s_rw[1];
+                float v2 = subwarp_reduce_sum(acc2, 4) * s_rw[2];
+                float v3 = subwarp_reduce_sum(acc3, 4) * s_rw[3];
+                if (lane == 0) {
+                    w2_slots[(size_t)s_slots[0] * HIDDEN + out_idx] = v0;
+                    w2_slots[(size_t)s_slots[1] * HIDDEN + out_idx] = v1;
+                    w2_slots[(size_t)s_slots[2] * HIDDEN + out_idx] = v2;
+                    w2_slots[(size_t)s_slots[3] * HIDDEN + out_idx] = v3;
+                }
+                } else if constexpr (MAX_G > 4) {
                 float acc[MAX_G];
                 #pragma unroll
                 for (int t = 0; t < MAX_G; ++t) acc[t] = 0.0f;
@@ -1911,6 +2215,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
                             w2_slots[(size_t)s_slots[t] * HIDDEN + out_idx] = v;
                         }
                     }
+                }
+                }
                 }
             }
         }
@@ -1992,10 +2298,15 @@ inline int launch_mxfp8_moe_impl(
             w2_fp8, w2_pal, w2_sm4, w2_exp3, w2_row_esc_off, w2_esc_pairs, w2_scale_ue8m0, d_w2_slots);
     };
 
+    static const bool t32_mb2_mx = []() {
+        const char* ev = getenv("INKLING_MXFP8_T32_MB2");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
     if (M == 1) launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
     else if (M <= 4) launch_pair(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
     else if (M <= 6) launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     else if (M <= 8) launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+    else if (t32_mb2_mx && M <= 64) launch_pair(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     else launch_pair(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
 
     launch_sum_top8_slots_to_bf16(d_w2_slots, static_cast<__nv_bfloat16*>(out_bf16), M, stream);

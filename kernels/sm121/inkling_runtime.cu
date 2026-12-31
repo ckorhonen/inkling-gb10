@@ -1603,6 +1603,10 @@ struct InklingRuntimeHandle {
     // R222: CUDA Graph cache for ragged multi-seq speculative verify keyed by
     // (T, B, max_l_gt4, split_bucket, has_any_lora, compute_logits), capped at 64 entries
     std::map<std::tuple<int, int, int, int, int, int>, cudaGraphExec_t> multiseq_spec_graph_cache;
+    // R252: CUDA Graph cache for prefill L2-resident loop-controller windows keyed by
+    // (visit, is_mlp, M, num_blocks, pass_bank_n, ctrl_win), capped at 256 entries
+    std::map<std::tuple<int, int, int, int, int, int>, cudaGraphExec_t> pf_ctrl_graph_cache;
+    std::map<std::tuple<int, int, int, int, int, int>, int> pf_ctrl_graph_state; // 1=eager-seen, 2=captured, -1=disabled
     int pending_spec_kind;
     bool last_ms_spec_valid;
     int last_ms_spec_B;
@@ -2955,6 +2959,11 @@ extern "C" void inkling_runtime_destroy(void* handle) {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     }
     rt->multiseq_spec_graph_cache.clear();
+    for (auto& kv : rt->pf_ctrl_graph_cache) {
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    }
+    rt->pf_ctrl_graph_cache.clear();
+    rt->pf_ctrl_graph_state.clear();
     if (rt->d_b_ctrl_out) cudaFree(rt->d_b_ctrl_out);
     if (rt->d_tree_meta) cudaFree(rt->d_tree_meta);
     if (rt->d_sconv_ckpt_buf) cudaFree(rt->d_sconv_ckpt_buf);
@@ -4671,6 +4680,122 @@ static int pf_ctrl_window_rows() {
     return w;
 }
 
+static int pf_ctrl_graph_mode() {
+    static const int m = []() {
+        const char* env = getenv("INKLING_PF_CTRL_GRAPH");
+        if (!env || !env[0]) return 0;
+        if (env[0] == '1' && env[1] == '\0') return 1;
+        if (env[0] == '2' && env[1] == '\0') return 2;
+        return 0;
+    }();
+    return m;
+}
+
+static bool pf_ctrl_graph_recoverable_err(cudaError_t err) {
+    return err == cudaErrorStreamCaptureUnsupported ||
+           err == cudaErrorStreamCaptureImplicit ||
+           err == cudaErrorStreamCaptureUnjoined ||
+           err == cudaErrorStreamCaptureUnmatched ||
+           err == cudaErrorStreamCaptureIsolation;
+}
+
+template <typename EmitFn>
+static int pf_run_ctrl_window_maybe_graphed(
+    InklingRuntimeHandle* rt,
+    int visit, int is_mlp, int M, int num_blocks, int pass_bank_n, int ctrl_win,
+    EmitFn&& emit_fn
+) {
+    const int mode = pf_ctrl_graph_mode();
+    if (mode == 0) return emit_fn();
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaError_t cap_q = cudaStreamIsCapturing(rt->stream, &cap_st);
+    if (cap_q != cudaSuccess) return static_cast<int>(cap_q);
+    if (cap_st == cudaStreamCaptureStatusInvalidated) {
+        return static_cast<int>(cudaErrorStreamCaptureInvalidated);
+    }
+    if (cap_st == cudaStreamCaptureStatusActive) {
+        return emit_fn();
+    }
+    auto key = std::make_tuple(visit, is_mlp, M, num_blocks, pass_bank_n, ctrl_win);
+    auto cit = rt->pf_ctrl_graph_cache.find(key);
+    if (cit != rt->pf_ctrl_graph_cache.end() && cit->second != nullptr) {
+        cudaError_t lerr = cudaGraphLaunch(cit->second, rt->stream);
+        if (lerr != cudaSuccess) {
+            cudaGraphExecDestroy(cit->second);
+            rt->pf_ctrl_graph_cache.erase(cit);
+            rt->pf_ctrl_graph_state[key] = -1;
+            return static_cast<int>(lerr);
+        }
+        return 0;
+    }
+    auto sit = rt->pf_ctrl_graph_state.find(key);
+    int st = (sit != rt->pf_ctrl_graph_state.end()) ? sit->second : 0;
+    if (st == -1 || rt->pf_ctrl_graph_cache.size() >= 256 ||
+        (sit == rt->pf_ctrl_graph_state.end() && rt->pf_ctrl_graph_state.size() >= 4096)) {
+        return emit_fn();
+    }
+    if (mode == 2 && st == 0) {
+        rt->pf_ctrl_graph_state[key] = 1;
+        return emit_fn();
+    }
+    cudaError_t prior = cudaPeekAtLastError();
+    if (prior != cudaSuccess) return static_cast<int>(prior);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t beg = cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeThreadLocal);
+    if (beg != cudaSuccess) {
+        if (pf_ctrl_graph_recoverable_err(beg)) {
+            cudaGetLastError();
+            rt->pf_ctrl_graph_state[key] = -1;
+            return emit_fn();
+        }
+        return static_cast<int>(beg);
+    }
+    int emit_rc = emit_fn();
+    cudaError_t launch_st = cudaPeekAtLastError();
+    cudaError_t end = cudaStreamEndCapture(rt->stream, &graph);
+    if (emit_rc != 0) {
+        if (graph) cudaGraphDestroy(graph);
+        rt->pf_ctrl_graph_state[key] = -1;
+        return emit_rc;
+    }
+    if (launch_st != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        rt->pf_ctrl_graph_state[key] = -1;
+        return static_cast<int>(launch_st);
+    }
+    if (end != cudaSuccess || graph == nullptr) {
+        if (graph) cudaGraphDestroy(graph);
+        if (pf_ctrl_graph_recoverable_err(end)) {
+            cudaGetLastError();
+            rt->pf_ctrl_graph_state[key] = -1;
+            return emit_fn();
+        }
+        rt->pf_ctrl_graph_state[key] = -1;
+        return (end != cudaSuccess) ? static_cast<int>(end) : static_cast<int>(cudaErrorUnknown);
+    }
+    cudaError_t inst = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    cudaGraphDestroy(graph);
+    if (inst != cudaSuccess || exec == nullptr) {
+        if (pf_ctrl_graph_recoverable_err(inst)) {
+            cudaGetLastError();
+            rt->pf_ctrl_graph_state[key] = -1;
+            return emit_fn();
+        }
+        rt->pf_ctrl_graph_state[key] = -1;
+        return (inst != cudaSuccess) ? static_cast<int>(inst) : static_cast<int>(cudaErrorUnknown);
+    }
+    cudaError_t lerr = cudaGraphLaunch(exec, rt->stream);
+    if (lerr != cudaSuccess) {
+        cudaGraphExecDestroy(exec);
+        rt->pf_ctrl_graph_state[key] = -1;
+        return static_cast<int>(lerr);
+    }
+    rt->pf_ctrl_graph_cache[key] = exec;
+    rt->pf_ctrl_graph_state[key] = 2;
+    return 0;
+}
+
 static int pf_run_visit(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int pos_base, int visit, int phys, int pass_idx,
@@ -4733,37 +4858,42 @@ static int pf_run_visit(
                     is_global ? L.v_input_norm : L.attn_norm,
                     is_global ? L.q_input_norm : L.attn_norm,
                 };
-                for (int m0 = 0; m0 < M; m0 += ctrl_win) {
-                    int sm = (m0 + ctrl_win <= M) ? ctrl_win : (M - m0);
-                    launch_pf_depth_mix_multi_q_window(
-                        pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
-                        pass_bank_n, 0, 3, M, sm, m0, sm, rt->stream);
-                    launch_pf_depth_mix_multi_q_window(
-                        pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
-                        num_blocks, 0, q_cnt, M, sm, m0, sm, rt->stream);
-                    __nv_bfloat16* outs[3] = {
-                        pf->d_norm_k + (size_t)m0 * RT_HIDDEN,
-                        pf->d_norm_v + (size_t)m0 * RT_HIDDEN,
-                        pf->d_norm_q + (size_t)m0 * RT_HIDDEN,
-                    };
-                    for (int wi = 0; wi < 3; ++wi) {
-                        int ci = c_ids[wi];
-                        const float* cf = is_global
-                            ? (pf->d_mixed + (size_t)ci * sm * RT_HIDDEN)
-                            : pf->d_mixed;
-                        const float* mf = pf->d_msgs + (size_t)ci * sm * RT_HIDDEN;
-                        if (wi == 0 || is_global) {
-                            batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_in, sm);
-                        } else {
-                            pf_concat_norm_reuse_a_bf16_kernel<<<sm, 256, 0, rt->stream>>>(mf, pf->d_ctrl_in, sm);
+                rc = pf_run_ctrl_window_maybe_graphed(
+                    rt, visit, 0, M, num_blocks, pass_bank_n, ctrl_win, [&]() -> int {
+                        for (int m0 = 0; m0 < M; m0 += ctrl_win) {
+                            int sm = (m0 + ctrl_win <= M) ? ctrl_win : (M - m0);
+                            launch_pf_depth_mix_multi_q_window(
+                                pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
+                                pass_bank_n, 0, 3, M, sm, m0, sm, rt->stream);
+                            launch_pf_depth_mix_multi_q_window(
+                                pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
+                                num_blocks, 0, q_cnt, M, sm, m0, sm, rt->stream);
+                            __nv_bfloat16* outs[3] = {
+                                pf->d_norm_k + (size_t)m0 * RT_HIDDEN,
+                                pf->d_norm_v + (size_t)m0 * RT_HIDDEN,
+                                pf->d_norm_q + (size_t)m0 * RT_HIDDEN,
+                            };
+                            for (int wi = 0; wi < 3; ++wi) {
+                                int ci = c_ids[wi];
+                                const float* cf = is_global
+                                    ? (pf->d_mixed + (size_t)ci * sm * RT_HIDDEN)
+                                    : pf->d_mixed;
+                                const float* mf = pf->d_msgs + (size_t)ci * sm * RT_HIDDEN;
+                                if (wi == 0 || is_global) {
+                                    batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_in, sm);
+                                } else {
+                                    pf_concat_norm_reuse_a_bf16_kernel<<<sm, 256, 0, rt->stream>>>(mf, pf->d_ctrl_in, sm);
+                                }
+                                int grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                                if (grc != 0) return grc;
+                                grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                                if (grc != 0) return grc;
+                                apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gammas[wi], outs[wi], sm);
+                            }
                         }
-                        rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
-                        if (rc != 0) return rc;
-                        rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
-                        if (rc != 0) return rc;
-                        apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gammas[wi], outs[wi], sm);
-                    }
-                }
+                        return 0;
+                    });
+                if (rc != 0) return rc;
                 bx_k = pf->d_norm_k;
                 bx_v = pf->d_norm_v;
             } else {
@@ -5036,23 +5166,28 @@ static int pf_run_visit(
             if (ctrl_win > 0 && pass_bank_n >= 0 && pass_bank_n <= 4 && num_blocks <= 8 &&
                 !(ls && ls->loaded) && L.ctrl_down[3] && L.ctrl_fg[3] &&
                 pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg && !pf_legacy_dm_ctrl_enabled()) {
-                for (int m0 = 0; m0 < M; m0 += mlp_win) {
-                    int sm = (m0 + mlp_win <= M) ? mlp_win : (M - m0);
-                    launch_pf_depth_mix_multi_q_window(
-                        pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
-                        pass_bank_n, 3, 1, M, sm, m0, sm, rt->stream);
-                    launch_pf_depth_mix_multi_q_window(
-                        pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
-                        num_blocks, 0, 1, M, sm, m0, sm, rt->stream);
-                    batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(
-                        pf->d_mixed, pf->d_msgs, pf->d_ctrl_in, sm);
-                    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[3], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
-                    if (rc != 0) return rc;
-                    rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[3], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
-                    if (rc != 0) return rc;
-                    apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(
-                        pf->d_mixed, pf->d_msgs, pf->d_ctrl_fg, L.mlp_norm, pf->d_norm_q + (size_t)m0 * RT_HIDDEN, sm);
-                }
+                rc = pf_run_ctrl_window_maybe_graphed(
+                    rt, visit, 1, M, num_blocks, pass_bank_n, mlp_win, [&]() -> int {
+                        for (int m0 = 0; m0 < M; m0 += mlp_win) {
+                            int sm = (m0 + mlp_win <= M) ? mlp_win : (M - m0);
+                            launch_pf_depth_mix_multi_q_window(
+                                pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
+                                pass_bank_n, 3, 1, M, sm, m0, sm, rt->stream);
+                            launch_pf_depth_mix_multi_q_window(
+                                pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                                num_blocks, 0, 1, M, sm, m0, sm, rt->stream);
+                            batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(
+                                pf->d_mixed, pf->d_msgs, pf->d_ctrl_in, sm);
+                            int grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[3], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                            if (grc != 0) return grc;
+                            grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[3], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                            if (grc != 0) return grc;
+                            apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(
+                                pf->d_mixed, pf->d_msgs, pf->d_ctrl_fg, L.mlp_norm, pf->d_norm_q + (size_t)m0 * RT_HIDDEN, sm);
+                        }
+                        return 0;
+                    });
+                if (rc != 0) return rc;
             } else {
                 if (use_fast_dm) {
                     launch_pf_depth_mix_multi_q(
@@ -6812,12 +6947,17 @@ extern "C" int inkling_runtime_forward_multi_seq_spec(
     if (it == rt->multiseq_spec_graph_cache.end()) {
         if (rt->multiseq_spec_graph_cache.size() >= 512) s_ms_full++;
         else s_ms_eager++;
-        static const bool s_kprof_en = []() {
+        static const int s_kprof_mode = []() {
             const char* e = getenv("INKLING_MS_KERNEL_PROF");
-            return e && e[0] == '1' && e[1] == '\0';
+            if (!e || !e[0]) return 0;
+            if (e[0] == '2' && e[1] == '\0') return 2;
+            if (e[0] == '1' && e[1] == '\0') return 1;
+            return 0;
         }();
         static std::atomic<int> s_kprof_cnt{0};
-        bool do_kp = s_kprof_en && B == 4 && max_global_splits >= 16 && s_kprof_cnt.fetch_add(1) < 3;
+        bool do_kp = ((s_kprof_mode == 1 && B == 4 && max_global_splits >= 16) ||
+                      (s_kprof_mode == 2 && B >= 6)) &&
+                     s_kprof_cnt.fetch_add(1) < 3;
         int emit_rc = inkling::emit_multiseq_spec_48visit_body(rt, T, B, max_l_gt4, max_global_splits, has_any_lora, do_logits, do_kp);
         if (emit_rc != 0) {
             cudaStreamSynchronize(rt->stream);
