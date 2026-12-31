@@ -2200,6 +2200,25 @@ __device__ __forceinline__ void pf_mma_m16n8k32_mxfp8_f32(
 #endif
 }
 
+__device__ __forceinline__ void pf_compute_mxfp8_ue8m0(float mx, uint8_t& ue, float& inv_sc) {
+    ue = 0u;
+    inv_sc = 0.0f;
+    if (isfinite(mx) && mx > 0.0f) {
+        float lg = log2f(fmaxf(mx * (1.0f / 448.0f), 1.0e-38f));
+        if (isfinite(lg)) {
+            int exp = static_cast<int>(ceilf(fminf(fmaxf(lg, -127.0f), 127.0f)));
+            int biased = exp + 127;
+            if (biased < 0) biased = 0;
+            if (biased > 254) biased = 254;
+            ue = static_cast<uint8_t>(biased);
+            inv_sc = ldexpf(1.0f, 127 - biased);
+        }
+    } else if (!isfinite(mx)) {
+        ue = 254u;
+        inv_sc = ldexpf(1.0f, -127);
+    }
+}
+
 // Per-row MXFP8 activation quantizer: BF16 -> E4M3 + UE8M0 (block_size=32, hf_quant_config.json compliant)
 template <typename SrcT, int K_DIM>
 __global__ void pf_quant_to_mxfp8_row_kernel(
@@ -2232,20 +2251,7 @@ __global__ void pf_quant_to_mxfp8_row_kernel(
 
     uint8_t ue = 0u;
     float inv_sc = 0.0f;
-    if (isfinite(mx) && mx > 0.0f) {
-        float lg = log2f(fmaxf(mx * (1.0f / 448.0f), 1.0e-38f));
-        if (isfinite(lg)) {
-            int exp = static_cast<int>(ceilf(fminf(fmaxf(lg, -127.0f), 127.0f)));
-            int biased = exp + 127;
-            if (biased < 0) biased = 0;
-            if (biased > 254) biased = 254;
-            ue = static_cast<uint8_t>(biased);
-            inv_sc = ldexpf(1.0f, 127 - biased);
-        }
-    } else if (!isfinite(mx)) {
-        ue = 254u;
-        inv_sc = ldexpf(1.0f, -127);
-    }
+    pf_compute_mxfp8_ue8m0(mx, ue, inv_sc);
     out_ue8m0[(size_t)row * NUM_BLK + b] = ue;
 
     uint4 o0, o1;
@@ -3881,8 +3887,10 @@ __global__ __launch_bounds__(512, 1) void pf_nvfp4_tc_128x256_ldm_w2_wl_kernel(
         w2_amax, w2_outer_denom, y_slots);
 }
 
-// R228: MXFP8 BM=128, BN=128, BK=64, 3-stage dynamic SMEM (50.0 KiB), 512 thr (16w), 98.2 TFLOPS standalone
-template <bool IS_W13>
+// R228/R254C: MXFP8 BM=128, BN=128, BK=64, 3-stage dynamic SMEM (50.0 KiB), 512 thr (16w), 98.2 TFLOPS standalone
+//   FUSE_W13_QUANT=true overlays expired X SMEM (24,576 B) with qbf[128][72] (18,432 B) and preserves exact
+//   FP32 SiTU -> BF16 RN -> BF16->FP32 -> UE8M0 group-32 -> E4M3 quantization (zero extra VRAM traffic).
+template <bool IS_W13, bool FUSE_W13_QUANT = false>
 __device__ __forceinline__ void pf_mxfp8_tc_128x128x64_wl_impl(
     const uint8_t* __restrict__ x_fp8,
     const uint8_t* __restrict__ x_ue8m0,
@@ -3892,7 +3900,9 @@ __device__ __forceinline__ void pf_mxfp8_tc_128x128x64_wl_impl(
     const int32_t* __restrict__ num_tiles,
     const uint8_t* __restrict__ w_fp8,
     const uint8_t* __restrict__ w_ue8m0,
-    __nv_bfloat16* __restrict__ out_buf
+    __nv_bfloat16* __restrict__ out_buf,
+    uint8_t* __restrict__ out_fp8 = nullptr,
+    uint8_t* __restrict__ out_ue8m0 = nullptr
 ) {
     constexpr int BM = 128, BN = 128, BK = 64, BKS = 2, STAGES = 3;
     constexpr int K_TOTAL = IS_W13 ? PF_HIDDEN : PF_INTER;
@@ -4003,7 +4013,61 @@ __device__ __forceinline__ void pf_mxfp8_tc_128x128x64_wl_impl(
         if (st + 1 < NK_STEPS) __syncthreads();
     }
 
-    if (wm * 32 < tile_m) {
+    if constexpr (IS_W13 && FUSE_W13_QUANT) {
+        __syncthreads(); // All warps done reading sx/sw; overlay expired sx (24,576 B) with qbf[128][72] (18,432 B).
+        auto qbf = reinterpret_cast<__nv_bfloat16(*)[72]>(dyn_smem);
+        if (wm * 32 < tile_m) {
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int r0 = wm * 32 + mt * 16 + g, r1 = r0 + 8;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    int c = wn * 16 + nt * 4 + t;
+                    if (r0 < tile_m)
+                        qbf[r0][c] = __float2bfloat16(pf_situ_softcap(acc[mt][nt][0], acc[mt][nt][1]));
+                    if (r1 < tile_m)
+                        qbf[r1][c] = __float2bfloat16(pf_situ_softcap(acc[mt][nt][2], acc[mt][nt][3]));
+                }
+            }
+        }
+        __syncthreads();
+
+        // 512 threads = 256 groups of 32 (2 threads/group across 128 rows x 2 groups/CTA).
+        int gid = tid >> 1;
+        int half_group = tid & 1;
+        int row = gid >> 1;
+        int group = gid & 1;
+        int col = group * 32 + half_group * 16;
+        bool valid = (row < tile_m);
+        float mx = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float v = valid ? __bfloat162float(qbf[row][col + j]) : 0.0f;
+            mx = fmaxf(mx, fabsf(v));
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        uint8_t ue = 0u;
+        float inv_sc = 0.0f;
+        pf_compute_mxfp8_ue8m0(mx, ue, inv_sc);
+
+        if (valid) {
+            int global_row = off + m_base + row;
+            int inter_col = (n_base >> 1) + col;
+            int scale_col = (n_base >> 6) + group;
+            if (half_group == 0) {
+                out_ue8m0[(size_t)global_row * (PF_INTER / 32) + scale_col] = ue;
+            }
+            uint4 packed;
+            uint8_t* pb = reinterpret_cast<uint8_t*>(&packed);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(
+                    __bfloat162float(qbf[row][col + j]) * inv_sc, __NV_SATFINITE, __NV_E4M3);
+                pb[j] = static_cast<uint8_t>(s);
+            }
+            *reinterpret_cast<uint4*>(out_fp8 + (size_t)global_row * PF_INTER + inter_col) = packed;
+        }
+    } else if (wm * 32 < tile_m) {
         if constexpr (IS_W13) {
             #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
@@ -4043,6 +4107,18 @@ __global__ __launch_bounds__(512, 1) void pf_mxfp8_tc_128_w13_wl_kernel(
 ) {
     pf_mxfp8_tc_128x128x64_wl_impl<true>(
         x_fp8, x_ue8m0, exp_offsets, exp_tokens, worklist, num_tiles, w13_fp8, w13_ue8m0, inter_sorted);
+}
+
+__global__ __launch_bounds__(512, 1) void pf_mxfp8_tc_128_w13_q_wl_kernel(
+    const uint8_t* __restrict__ x_fp8, const uint8_t* __restrict__ x_ue8m0,
+    const int32_t* __restrict__ exp_offsets, const int32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ worklist, const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w13_fp8, const uint8_t* __restrict__ w13_ue8m0,
+    uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_ue8m0
+) {
+    pf_mxfp8_tc_128x128x64_wl_impl<true, true>(
+        x_fp8, x_ue8m0, exp_offsets, exp_tokens, worklist, num_tiles, w13_fp8, w13_ue8m0,
+        nullptr, out_fp8, out_ue8m0);
 }
 
 __global__ __launch_bounds__(512, 1) void pf_mxfp8_tc_128_w2_wl_kernel(
@@ -4268,6 +4344,27 @@ int pf_run_moe_layer_pal4(
             }
             fp8_attr_state.store(fp8_st, std::memory_order_release);
         }
+        static std::atomic<int> use_fp8_w13_fuse{-1};
+        int fp8_w13_fuse = use_fp8_w13_fuse.load(std::memory_order_relaxed);
+        if (fp8_w13_fuse < 0) {
+            const char* ev = getenv("INKLING_PF_MXFP8_W13_FUSE");
+            fp8_w13_fuse = (ev && ev[0] == '1' && ev[1] == '\0') ? 1 : 0;
+            use_fp8_w13_fuse.store(fp8_w13_fuse, std::memory_order_relaxed);
+        }
+        static std::atomic<int> fp8_fuse_attr_state{0};
+        int fp8_fuse_st = fp8_fuse_attr_state.load(std::memory_order_acquire);
+        if (is_mxfp8 && fp8_tc && fp8_w13_fuse && use_bm128_env != 0 && M > 1024 &&
+            pf->d_x_fp8 && pf->d_inter_fp8 && pf->d_inter_ue8m0 && fp8_fuse_st == 0) {
+            constexpr size_t kFp8DynSmem = 3 * 128 * 64 * 2 + 3 * 128 * 2 * 2 + 128 * 4; // 51200 B
+            cudaError_t ef = cudaFuncSetAttribute(pf_mxfp8_tc_128_w13_q_wl_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kFp8DynSmem));
+            fp8_fuse_st = (ef == cudaSuccess) ? 1 : -1;
+            if (fp8_fuse_st < 0) {
+                fprintf(stderr, "[WARN] pf_mxfp8_tc_128_w13_q cudaFuncSetAttribute failed: %s; disabling W13 fusion\n",
+                        cudaGetErrorString(ef));
+                cudaGetLastError();
+            }
+            fp8_fuse_attr_state.store(fp8_fuse_st, std::memory_order_release);
+        }
         static std::atomic<int> use_bn256_a{-1};
         int use_bn256_env = use_bn256_a.load(std::memory_order_relaxed);
         if (use_bn256_env < 0) {
@@ -4337,11 +4434,18 @@ int pf_run_moe_layer_pal4(
         if (is_mxfp8) {
             if (fp8_tc && pf->d_x_fp8 && pf->d_inter_fp8) {
                 constexpr size_t kFp8DynSmem = 3 * 128 * 64 * 2 + 3 * 128 * 2 * 2 + 128 * 4; // 51200 B
+                const bool fuse_mx = fp8_w13_fuse && bm128 && (fp8_st > 0) && (fp8_fuse_st > 0) &&
+                                     pf->d_x_ue8m0 && pf->d_inter_ue8m0 && w13_fp4 && w13_scale && w2_fp4 && w2_scale;
                 {
                     ScopedEventTimer _t(_prof, stream, PFP_MOE_MXFP8_W13);
                     pf_quant_to_mxfp8_row_kernel<__nv_bfloat16, PF_HIDDEN><<<M, 128, 0, stream>>>(
                         x_bf16, pf->d_x_fp8, pf->d_x_ue8m0, M);
-                    if (bm128) {
+                    if (fuse_mx) {
+                        pf_mxfp8_tc_128_w13_q_wl_kernel<<<g_w13, 512, kFp8DynSmem, stream>>>(
+                            pf->d_x_fp8, pf->d_x_ue8m0, pf->d_exp_offsets, pf->d_exp_tokens,
+                            pf->d_moe_worklist, pf->d_moe_num_tiles,
+                            w13_fp4, w13_scale, pf->d_inter_fp8, pf->d_inter_ue8m0);
+                    } else if (bm128) {
                         pf_mxfp8_tc_128_w13_wl_kernel<<<g_w13, 512, kFp8DynSmem, stream>>>(
                             pf->d_x_fp8, pf->d_x_ue8m0, pf->d_exp_offsets, pf->d_exp_tokens,
                             pf->d_moe_worklist, pf->d_moe_num_tiles,
@@ -4355,8 +4459,10 @@ int pf_run_moe_layer_pal4(
                 }
                 {
                     ScopedEventTimer _t(_prof, stream, PFP_MOE_MXFP8_W2);
-                    pf_quant_to_mxfp8_row_kernel<__nv_bfloat16, PF_INTER><<<n_pairs, 128, 0, stream>>>(
-                        pf->d_inter_sorted, pf->d_inter_fp8, pf->d_inter_ue8m0, n_pairs);
+                    if (!fuse_mx) {
+                        pf_quant_to_mxfp8_row_kernel<__nv_bfloat16, PF_INTER><<<n_pairs, 128, 0, stream>>>(
+                            pf->d_inter_sorted, pf->d_inter_fp8, pf->d_inter_ue8m0, n_pairs);
+                    }
                     if (bm128) {
                         pf_mxfp8_tc_128_w2_wl_kernel<<<g_w2, 512, kFp8DynSmem, stream>>>(
                             pf->d_inter_fp8, pf->d_inter_ue8m0, pf->d_exp_offsets, pf->d_exp_slots,
