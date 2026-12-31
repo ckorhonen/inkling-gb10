@@ -91,7 +91,7 @@ struct ChatCompletionRequest {
     #[serde(default)]
     cache_salt: Option<String>,
     #[serde(default)]
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<Value>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
@@ -147,21 +147,35 @@ fn validate_generation_bounds(
     Ok(())
 }
 
+fn parse_reasoning_effort_value(v: &Value) -> Option<ReasoningEffort> {
+    match v {
+        Value::String(s) => Some(ReasoningEffort::from_str_level(s)),
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(ReasoningEffort::Numeric),
+        _ => None,
+    }
+}
+
 /// Resolve Inkling-2-Mini reasoning effort with OpenAI/SparkModelBench compatibility:
-/// 1. Explicit top-level `reasoning_effort`
-/// 2. Nested `chat_template_kwargs.reasoning_effort`
+/// 1. Explicit top-level `reasoning_effort` (string or finite number)
+/// 2. Nested `chat_template_kwargs.reasoning_effort` (string or finite number)
 /// 3. `chat_template_kwargs.enable_thinking == false` -> `ReasoningEffort::None`
 /// 4. Otherwise `None` (renders official HF default `High` = 0.9)
 fn resolve_chat_reasoning_effort(
-    reasoning_effort: Option<&str>,
+    reasoning_effort: Option<&Value>,
     chat_template_kwargs: Option<&Value>,
 ) -> Option<ReasoningEffort> {
-    if let Some(level) = reasoning_effort.or_else(|| {
-        chat_template_kwargs
-            .and_then(|v| v.get("reasoning_effort"))
-            .and_then(|v| v.as_str())
-    }) {
-        return Some(ReasoningEffort::from_str_level(level));
+    if let Some(effort) = reasoning_effort
+        .and_then(parse_reasoning_effort_value)
+        .or_else(|| {
+            chat_template_kwargs
+                .and_then(|v| v.get("reasoning_effort"))
+                .and_then(parse_reasoning_effort_value)
+        })
+    {
+        return Some(effort);
     }
     if chat_template_kwargs
         .and_then(|v| v.get("enable_thinking"))
@@ -191,12 +205,16 @@ fn should_force_no_think_text_prefix_with_disable(
         .and_then(|v| v.get("enable_thinking"))
         .and_then(|v| v.as_bool())
         == Some(false);
-    let has_explicit_effort = req.reasoning_effort.is_some()
+    let has_explicit_effort = req
+        .reasoning_effort
+        .as_ref()
+        .and_then(parse_reasoning_effort_value)
+        .is_some()
         || req
             .chat_template_kwargs
             .as_ref()
             .and_then(|v| v.get("reasoning_effort"))
-            .and_then(|v| v.as_str())
+            .and_then(parse_reasoning_effort_value)
             .is_some();
     let has_tools = req.tools.as_deref().is_some_and(|t| !t.is_empty());
     let last_not_assistant = req.messages.last().is_some_and(|m| m.role != "assistant");
@@ -3946,7 +3964,7 @@ fn handle_client(
             };
             let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(128);
             let effort = resolve_chat_reasoning_effort(
-                req.reasoning_effort.as_deref(),
+                req.reasoning_effort.as_ref(),
                 req.chat_template_kwargs.as_ref(),
             );
 
@@ -4747,7 +4765,7 @@ mod tests {
     #[test]
     fn resolves_enable_thinking_and_explicit_effort_precedence() {
         use super::resolve_chat_reasoning_effort;
-        use inkling_core::template::ReasoningEffort;
+        use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
         use serde_json::json;
 
         assert_eq!(resolve_chat_reasoning_effort(None, None), None);
@@ -4760,7 +4778,10 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_chat_reasoning_effort(Some("low"), Some(&json!({"enable_thinking": false}))),
+            resolve_chat_reasoning_effort(
+                Some(&json!("low")),
+                Some(&json!({"enable_thinking": false}))
+            ),
             Some(ReasoningEffort::Low)
         );
         assert_eq!(
@@ -4769,6 +4790,78 @@ mod tests {
                 Some(&json!({"reasoning_effort": "medium", "enable_thinking": false}))
             ),
             Some(ReasoningEffort::Medium)
+        );
+
+        // Numeric JSON float 0.0 (used by SparkModelBench answers-v3)
+        let eff0 = resolve_chat_reasoning_effort(None, Some(&json!({"reasoning_effort": 0.0})))
+            .expect("numeric 0.0 must resolve");
+        assert_eq!(eff0, ReasoningEffort::Numeric(0.0));
+        assert_eq!(eff0.format_number(), "0");
+        let rendered0 = render_chat_template(
+            &[ChatMessage {
+                role: "user".to_string(),
+                content: Some(json!("hi")),
+                name: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                tool_calls: None,
+            }],
+            None,
+            Some(eff0),
+            false,
+        );
+        assert!(rendered0.contains("Thinking effort level: 0<|end_message|>"));
+
+        // Non-preset numeric float and string
+        let eff_f = resolve_chat_reasoning_effort(Some(&json!(0.4)), None).unwrap();
+        let eff_s =
+            resolve_chat_reasoning_effort(None, Some(&json!({"reasoning_effort": "0.4"}))).unwrap();
+        assert_eq!(eff_f, ReasoningEffort::Numeric(0.4));
+        assert_eq!(eff_s, ReasoningEffort::Numeric(0.4));
+        assert_eq!(eff_f.format_number(), "0.4");
+        assert_eq!(eff_s.format_number(), "0.4");
+
+        // Presets requested for Full Features badge
+        for (name, expected, fmt) in [
+            ("minimal", ReasoningEffort::Minimal, "0.1"),
+            ("medium", ReasoningEffort::Medium, "0.7"),
+            ("xhigh", ReasoningEffort::XHigh, "0.99"),
+            ("max", ReasoningEffort::Max, "0.99"),
+            ("MINIMAL", ReasoningEffort::Minimal, "0.1"),
+        ] {
+            let e = resolve_chat_reasoning_effort(Some(&json!(name)), None).unwrap();
+            assert_eq!(e, expected);
+            assert_eq!(e.format_number(), fmt);
+        }
+
+        // Top-level and nested null fall back to enable_thinking: false
+        assert_eq!(
+            resolve_chat_reasoning_effort(
+                Some(&json!(null)),
+                Some(&json!({"enable_thinking": false}))
+            ),
+            Some(ReasoningEffort::None)
+        );
+        assert_eq!(
+            resolve_chat_reasoning_effort(
+                None,
+                Some(&json!({"reasoning_effort": null, "enable_thinking": false}))
+            ),
+            Some(ReasoningEffort::None)
+        );
+
+        // NaN / inf strings safely fall back to High
+        assert_eq!(
+            resolve_chat_reasoning_effort(Some(&json!("NaN")), None),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            resolve_chat_reasoning_effort(Some(&json!("inf")), None),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            resolve_chat_reasoning_effort(Some(&json!("-infinity")), None),
+            Some(ReasoningEffort::High)
         );
     }
 
@@ -4830,6 +4923,21 @@ mod tests {
             "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}
         }));
         assert!(!should_force_no_think_text_prefix_with_disable(&r_eff_nested, false));
+
+        // Nested numeric reasoning_effort: 0.0 -> explicit effort -> false
+        let r_eff_num = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": 0.0}
+        }));
+        assert!(!should_force_no_think_text_prefix_with_disable(&r_eff_num, false));
+
+        // Top-level reasoning_effort: null -> not explicit -> true
+        let r_top_null = make_req(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": null,
+            "chat_template_kwargs": {"enable_thinking": false}
+        }));
+        assert!(should_force_no_think_text_prefix_with_disable(&r_top_null, false));
 
         // enable_thinking true or omitted -> false
         let r_true = make_req(json!({

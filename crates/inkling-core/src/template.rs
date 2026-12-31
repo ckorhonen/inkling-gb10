@@ -35,7 +35,7 @@ pub enum ReasoningEffort {
 
 impl ReasoningEffort {
     pub fn from_str_level(s: &str) -> Self {
-        match s.trim() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "none" => Self::None,
             "minimal" => Self::Minimal,
             "low" => Self::Low,
@@ -45,6 +45,8 @@ impl ReasoningEffort {
             "max" => Self::Max,
             other => other
                 .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
                 .map(Self::Numeric)
                 .unwrap_or(Self::High),
         }

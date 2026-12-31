@@ -6261,7 +6261,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     int pos_base = d_b_pos_base[b];
     // R235a/R250/R255-p1fix (Astra C4 P1-1): Disable even/odd collab_seq warp merge so
     // speculative attention preserves exact sequential online-softmax order matching direct attention.
-    const bool collab_seq = false;
+    constexpr bool collab_seq = false;
     const bool warp_owner = collab_seq ? (w_grp == 0) : (w_grp * MR_SUB < seg_len);
     const bool warp_helper = collab_seq && (w_grp == 1);
     const bool warp_active = collab_seq ? true : warp_owner;
@@ -6447,7 +6447,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
         }
     }
 
-    if (collab_seq) {
+    if constexpr (collab_seq) {
         static_assert(MR_SUB == 4, "warp-collab SWA merge assumes MR_SUB==4");
         float* sm_k = reinterpret_cast<float*>(s_k);
         float* sm_v = reinterpret_cast<float*>(s_v);
@@ -6609,7 +6609,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     int pos_base = d_b_pos_base[b];
     // R235a/R250/R255-p1fix (Astra C4 P1-1): Disable even/odd collab_seq warp merge so
     // speculative attention preserves exact sequential online-softmax order matching direct attention.
-    const bool collab_seq = false;
+    constexpr bool collab_seq = false;
     int m_base = collab_seq ? 0 : (w_grp * MR_SUB);
     int seq_splits = multiseq_splits_for_pos(pos_base, 0);
     if (split >= seq_splits) {
@@ -6906,7 +6906,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     }
 
     // R234b/R235a: Merge helper warps (3..5) into owner warps (0..2) once after Phase 1 via dead s_k/s_v SMEM (0 extra SMEM!).
-    if (collab_seq) {
+    if constexpr (collab_seq) {
         static_assert(MR_SUB == 4, "warp-collab KV12S merge assumes MR_SUB==4");
         float* sm_k = reinterpret_cast<float*>(s_k); // 1024 floats (holds t=0,1: 2*3*32*4 = 768 floats)
         float* sm_v = reinterpret_cast<float*>(s_v); // 1024 floats (holds t=2,3: 768 floats + m,l: 24 floats)
@@ -7043,9 +7043,24 @@ void launch_multiseq_spec_attn_bf16_stage1(
         return !(ev && ev[0] == '0' && ev[1] == '\0');
     }();
     dim3 grid(B_KV_HEADS, max_splits, B);
-    (void)max_l_gt4;
-    // R235a: Always launch 192 threads so seqs with seg_len <= 4 warp-collaborate even when max_l_gt4 == 1!
-    if (swa_int) {
+    static const bool swa_mr2 = []() {
+        const char* ev = getenv("INKLING_SWA_MR2");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
+    // R256: Exact-order MR_SUB=2 query parallelism when all L<=4 (warps 0..2 own q0..1, 3..5 own q2..3).
+    if (!max_l_gt4 && swa_mr2) {
+        if (swa_int) {
+            multiseq_spec_attn_bf16_stage1_kernel<2, true><<<grid, 192, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
+                swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                is_swa, max_splits, B, partial_out, partial_m, partial_l);
+        } else {
+            multiseq_spec_attn_bf16_stage1_kernel<2, false><<<grid, 192, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
+                swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                is_swa, max_splits, B, partial_out, partial_m, partial_l);
+        }
+    } else if (swa_int) {
         multiseq_spec_attn_bf16_stage1_kernel<4, true><<<grid, 192, 0, stream>>>(
             q, rel_bias, r_cur, rel_proj_t, sinks, k_cache, v_cache, k_stage, v_stage, d_seq_block_tables, max_global_pages,
             swa_seq_stride, d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
@@ -7085,8 +7100,19 @@ void launch_multiseq_spec_attn_kv12s_stage1(
     }();
     dim3 grid(B_KV_HEADS, max_splits, B);
     if (pipe_kv12s && far2_kv12s && pingpong_kv12s) {
+        static const bool mr2_kv12s = []() {
+            const char* ev = getenv("INKLING_KV12S_MR2");
+            return !(ev && ev[0] == '0' && ev[1] == '\0');
+        }();
         if (max_l_gt4) {
             multiseq_spec_attn_kv12s_stage1_kernel<4, true, true, true, true><<<grid, 256, 0, stream>>>(
+                q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
+                d_seq_block_tables, max_global_pages,
+                d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
+                max_splits, B, partial_out, partial_m, partial_l);
+        } else if (mr2_kv12s) {
+            // R256 (Astra C5 #2): Exact-order MR_SUB=2 query parallelism when all L<=4 (warps 0..2 own q0..1, 3..5 own q2..3).
+            multiseq_spec_attn_kv12s_stage1_kernel<2, false, true, true, true><<<grid, 256, 0, stream>>>(
                 q, rel_bias, r_cur, rel_proj_t, sinks, k_heads, k_spills, v_heads, v_spills, k_stage, v_stage,
                 d_seq_block_tables, max_global_pages,
                 d_b_seq_slots, d_b_seg_start, d_b_seg_len, d_b_pos_base,
