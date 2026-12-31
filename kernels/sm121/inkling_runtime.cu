@@ -19,6 +19,7 @@
 #include "inkling_vision.cuh"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
@@ -1367,7 +1368,18 @@ struct LoraSlotGpu {
 struct InklingRuntimeHandle {
     cudaStream_t stream;
     cublasHandle_t cublas;
+    cublasLtHandle_t cublas_lt;
     void* d_cublas_ws;
+    size_t cublas_ws_bytes;
+    struct PfLtPlan {
+        bool valid;
+        cublasLtMatmulDesc_t op;
+        cublasLtMatrixLayout_t A;
+        cublasLtMatrixLayout_t B;
+        cublasLtMatrixLayout_t C;
+        cublasLtMatmulAlgo_t algo;
+    };
+    std::map<std::tuple<int, int, int>, PfLtPlan> pf_lt_cache;
     PrefillScratch* pf_scratch; // lazily allocated on first prefill_chunk call (0 RAM for short runs!)
     TcMoeSmallScratch* tc_moe_scratch; // R210: pre-allocated CUDA-Graph-safe Grouped TC MoE scratch (M <= 64)
     int tc_moe_min_m;                  // R213b: INKLING_TC_MOE_MIN_M (default 48, 4/4 diff=None)
@@ -1924,16 +1936,23 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     cublasCreate(&rt->cublas);
     cublasSetStream(rt->cublas, rt->stream);
     cublasSetMathMode(rt->cublas, CUBLAS_DEFAULT_MATH);
+    if (cublasLtCreate(&rt->cublas_lt) != CUBLAS_STATUS_SUCCESS) {
+        rt->cublas_lt = nullptr;
+    }
     {
         constexpr size_t kWsBytes = 32ULL * 1024 * 1024;
         if (cudaMalloc(&rt->d_cublas_ws, kWsBytes) == cudaSuccess) {
             if (cublasSetWorkspace(rt->cublas, rt->d_cublas_ws, kWsBytes) != CUBLAS_STATUS_SUCCESS) {
                 cudaFree(rt->d_cublas_ws);
                 rt->d_cublas_ws = nullptr;
+                rt->cublas_ws_bytes = 0;
+            } else {
+                rt->cublas_ws_bytes = kWsBytes;
             }
         } else {
             cudaGetLastError();
             rt->d_cublas_ws = nullptr;
+            rt->cublas_ws_bytes = 0;
         }
     }
     rt->pf_scratch = nullptr;
@@ -3026,6 +3045,16 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     if (rt->d_vis_embeds) cudaFree(rt->d_vis_embeds);
     if (rt->d_vis_pos) cudaFree(rt->d_vis_pos);
     if (rt->tc_moe_scratch) inkling::tc_moe_small_scratch_destroy(rt->tc_moe_scratch);
+    for (auto& kv : rt->pf_lt_cache) {
+        if (kv.second.valid) {
+            if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
+            if (kv.second.A) cublasLtMatrixLayoutDestroy(kv.second.A);
+            if (kv.second.B) cublasLtMatrixLayoutDestroy(kv.second.B);
+            if (kv.second.C) cublasLtMatrixLayoutDestroy(kv.second.C);
+        }
+    }
+    rt->pf_lt_cache.clear();
+    if (rt->cublas_lt) cublasLtDestroy(rt->cublas_lt);
     if (rt->cublas) cublasDestroy(rt->cublas);
     if (rt->d_cublas_ws) cudaFree(rt->d_cublas_ws);
     cudaStreamDestroy(rt->stream);
@@ -4720,6 +4749,80 @@ static bool pf_ctrl_fuse_in_enabled() {
     return en;
 }
 
+static bool pf_cublaslt_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_PF_CUBLASLT");
+        return (env && env[0] == '1' && env[1] == '\0');
+    }();
+    return en;
+}
+
+// R254H: Bit-exact GB10 cublasLt algo pinning for prefill dense BF16 projections (id=21 verified memcmp==0).
+static int pf_cublas_gemm_bf16_opt(
+    InklingRuntimeHandle* rt,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w,
+    __nv_bfloat16* y,
+    int M, int N, int K
+) {
+    if (!pf_cublaslt_enabled() || !rt->cublas_lt || !rt->d_cublas_ws || M < 4096) {
+        return pf_cublas_gemm_bf16(rt->cublas, x, w, y, M, N, K, 1.0f, 0.0f);
+    }
+    uint32_t tile_id = 0, stages_id = 0;
+    if (N == 3072 && K == 2304)      { tile_id = 24; stages_id = 9; }  // Q / Gate
+    else if (N == 1024 && K == 2304) { tile_id = 20; stages_id = 15; } // K / V
+    else if (N == 384 && K == 2304)  { tile_id = 20; stages_id = 15; } // R
+    else if (N == 24 && K == 2304)   { tile_id = 11; stages_id = 13; } // S
+    else {
+        return pf_cublas_gemm_bf16(rt->cublas, x, w, y, M, N, K, 1.0f, 0.0f);
+    }
+
+    auto key = std::make_tuple(M, N, K);
+    auto it = rt->pf_lt_cache.find(key);
+    if (it == rt->pf_lt_cache.end()) {
+        InklingRuntimeHandle::PfLtPlan plan{};
+        plan.valid = false;
+        cublasOperation_t tr = CUBLAS_OP_T, nt = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &tr, sizeof(tr)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSB, &nt, sizeof(nt)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.A, CUDA_R_16BF, K, N, K) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.B, CUDA_R_16BF, K, M, K) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&plan.C, CUDA_R_16BF, N, M, N) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoInit(rt->cublas_lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                                   CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
+                                   21, &plan.algo) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id, sizeof(stages_id)) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulHeuristicResult_t hres{};
+            if (cublasLtMatmulAlgoCheck(rt->cublas_lt, plan.op, plan.A, plan.B, plan.C, plan.C, &plan.algo, &hres) == CUBLAS_STATUS_SUCCESS &&
+                hres.workspaceSize <= rt->cublas_ws_bytes) {
+                plan.valid = true;
+            }
+        }
+        if (!plan.valid) {
+            if (plan.op) { cublasLtMatmulDescDestroy(plan.op); plan.op = nullptr; }
+            if (plan.A)  { cublasLtMatrixLayoutDestroy(plan.A); plan.A = nullptr; }
+            if (plan.B)  { cublasLtMatrixLayoutDestroy(plan.B); plan.B = nullptr; }
+            if (plan.C)  { cublasLtMatrixLayoutDestroy(plan.C); plan.C = nullptr; }
+        }
+        it = rt->pf_lt_cache.emplace(key, plan).first;
+    }
+    if (!it->second.valid) {
+        return pf_cublas_gemm_bf16(rt->cublas, x, w, y, M, N, K, 1.0f, 0.0f);
+    }
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        rt->cublas_lt, it->second.op, &alpha,
+        w, it->second.A, x, it->second.B, &beta,
+        y, it->second.C, y, it->second.C,
+        &it->second.algo, rt->d_cublas_ws, rt->cublas_ws_bytes, rt->stream);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return pf_cublas_gemm_bf16(rt->cublas, x, w, y, M, N, K, 1.0f, 0.0f);
+    }
+    return 0;
+}
+
 static bool pf_bank_alias_enabled() {
     static const bool en = []() {
         const char* env = getenv("INKLING_PF_BANK_ALIAS");
@@ -5059,15 +5162,15 @@ static int pf_run_visit(
         }
     }
 
-    // 4. Dense Q, K, V, R, Gate, Sink projections via cuBLAS Tensor Cores (+ LoRA)
+    // 4. Dense Q, K, V, R, Gate, Sink projections via cuBLAS / pinned bit-exact cuBLASLt Tensor Cores (+ LoRA)
     {
         RtScopedEv _t(_prof, rt->stream, PFP_DENSE_QKV_RGS);
-        if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.wq, pf->d_q, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
-        if ((rc = pf_cublas_gemm_bf16(rt->cublas, bx_k, L.wk, pf->d_k, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
-        if ((rc = pf_cublas_gemm_bf16(rt->cublas, bx_v, L.wv, pf->d_v, M, RT_KV_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
-        if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.wr, pf->d_r, M, RT_REL_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
-        if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.gate_attn, pf->d_gate, M, RT_Q_DIM, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
-        if ((rc = pf_cublas_gemm_bf16(rt->cublas, pf->d_norm_q, L.attn_sink_proj, pf->d_sinks, M, RT_Q_HEADS, RT_HIDDEN, 1.0f, 0.0f)) != 0) return rc;
+        if ((rc = pf_cublas_gemm_bf16_opt(rt, pf->d_norm_q, L.wq, pf->d_q, M, RT_Q_DIM, RT_HIDDEN)) != 0) return rc;
+        if ((rc = pf_cublas_gemm_bf16_opt(rt, bx_k, L.wk, pf->d_k, M, RT_KV_DIM, RT_HIDDEN)) != 0) return rc;
+        if ((rc = pf_cublas_gemm_bf16_opt(rt, bx_v, L.wv, pf->d_v, M, RT_KV_DIM, RT_HIDDEN)) != 0) return rc;
+        if ((rc = pf_cublas_gemm_bf16_opt(rt, pf->d_norm_q, L.wr, pf->d_r, M, RT_REL_DIM, RT_HIDDEN)) != 0) return rc;
+        if ((rc = pf_cublas_gemm_bf16_opt(rt, pf->d_norm_q, L.gate_attn, pf->d_gate, M, RT_Q_DIM, RT_HIDDEN)) != 0) return rc;
+        if ((rc = pf_cublas_gemm_bf16_opt(rt, pf->d_norm_q, L.attn_sink_proj, pf->d_sinks, M, RT_Q_HEADS, RT_HIDDEN)) != 0) return rc;
 
         if (ls && ls->loaded) {
             if ((rc = pf_apply_lora_if_active(rt, pf, M, active_slot, pf->d_norm_q, pf->d_q, ls->attn_a[phys][0], ls->attn_b[phys][0], ls->attn_scale, RT_HIDDEN, RT_Q_DIM, ls->attn_rank)) != 0) return rc;
