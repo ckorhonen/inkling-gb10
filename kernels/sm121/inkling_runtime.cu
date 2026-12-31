@@ -5488,8 +5488,12 @@ static int pf_run_visit(
         }
     }
 
+    static const int fuse_min_m = []() {
+        const char* ev = getenv("INKLING_PF_FUSE_127");
+        return (ev && ev[0] == '0' && ev[1] == '\0') ? 128 : 1;
+    }();
     const bool fuse_post = pf_fused_moe_sconv4_enabled() &&
-                           M >= 128 && M <= PF_MAX && RT_HIDDEN == 2304 &&
+                           M >= fuse_min_m && M <= PF_MAX && RT_HIDDEN == 2304 &&
                            pf->d_y_slots && pf->d_top8_w && pf->d_moe_out && cur_out &&
                            L.mlp_sconv && st_visit;
     rc = pf_run_moe_layer_pal4(
