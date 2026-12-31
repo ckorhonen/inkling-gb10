@@ -270,6 +270,14 @@ void launch_pf_depth_mix_multi_q_window(
     int src_stride_M, int dst_stride_M, int row_off, int rows,
     cudaStream_t stream);
 
+void launch_pf_dm_ctrl_input(
+    const float* block_stack, const float* cur, const float* queries,
+    float* dst_f32, __nv_bfloat16* ctrl_in,
+    int B, int half, bool replicate_a,
+    int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows,
+    cudaStream_t stream);
+
 void launch_pf_fused_ctrl_full_rmsnorm_bf16(
     const float* cur_f32, const float* msg_f32,
     const __nv_bfloat16* w_down, const __nv_bfloat16* w_fg,

@@ -4712,6 +4712,22 @@ static int pf_ctrl_graph_mode() {
     return m;
 }
 
+static bool pf_ctrl_fuse_in_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_PF_CTRL_FUSE_IN");
+        return (env && env[0] == '1' && env[1] == '\0');
+    }();
+    return en;
+}
+
+static bool pf_bank_alias_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_PF_BANK_ALIAS");
+        return (env && env[0] == '1' && env[1] == '\0');
+    }();
+    return en;
+}
+
 static bool pf_ctrl_graph_recoverable_err(cudaError_t err) {
     return err == cudaErrorStreamCaptureUnsupported ||
            err == cudaErrorStreamCaptureImplicit ||
@@ -4821,8 +4837,18 @@ static int pf_run_visit(
     InklingRuntimeHandle* rt, PrefillScratch* pf,
     int M, int pos_base, int visit, int phys, int pass_idx,
     int active_slot, int seq_slot, int use_seq_bt, int& num_blocks,
-    int pass_bank_n = -1
+    int pass_bank_n = -1,
+    float* cur_in_ovr = nullptr,
+    float* cur_out_ovr = nullptr,
+    float* blocks_ovr = nullptr,
+    float* bank_ovr = nullptr,
+    float* bank_out_ovr = nullptr
 ) {
+    float* cur_in = cur_in_ovr ? cur_in_ovr : pf->d_cur;
+    float* cur_out = cur_out_ovr ? cur_out_ovr : pf->d_cur;
+    float* blocks_p = blocks_ovr ? blocks_ovr : pf->d_blocks;
+    float* bank_p = bank_ovr ? bank_ovr : pf->d_bank;
+    float* bank_out_p = bank_out_ovr ? bank_out_ovr : pf->d_bank_out;
     const bool _prof = pf_prof_enabled();
     const auto& L = rt->layers[phys];
     const LoraSlotGpu* ls = (active_slot >= 0) ? &rt->lora_slots[active_slot] : nullptr;
@@ -4833,7 +4859,7 @@ static int pf_run_visit(
     if (visit == 5 || visit == 23 || visit == 41) {
         RtScopedEv _t(_prof, rt->stream, PFP_TAP_COPY);
         size_t slot = (visit == 5) ? 0 : ((visit == 23) ? 1 : 2);
-        cudaMemcpyAsync(pf->d_t_feats + slot * M * RT_HIDDEN, pf->d_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+        cudaMemcpyAsync(pf->d_t_feats + slot * M * RT_HIDDEN, cur_in, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
     }
 
     // 1-3. Attention Residuals DepthMix + Cross-pass loop control + Input RMSNorm
@@ -4845,17 +4871,17 @@ static int pf_run_visit(
         if (phys > 0 && !is_global && pass_idx == 0) {
             if (use_fast_dm) {
                 launch_pf_depth_mix_multi_q_rmsnorm_bf16(
-                    pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1],
+                    blocks_p, cur_in, rt->attn_res_attn_q[phys - 1],
                     L.attn_norm, nullptr, nullptr, pf->d_norm_q, nullptr, nullptr,
                     num_blocks, 1, M, rt->stream);
             } else {
                 batch_depth_mix_rmsnorm_bf16_kernel<<<M, 256, 0, rt->stream>>>(
-                    pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], L.attn_norm,
+                    blocks_p, cur_in, rt->attn_res_attn_q[phys - 1], L.attn_norm,
                     pf->d_norm_q, num_blocks, M, RT_HIDDEN);
             }
         } else if (use_fast_dm && phys > 0 && is_global && pass_idx == 0) {
             launch_pf_depth_mix_multi_q_rmsnorm_bf16(
-                pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1],
+                blocks_p, cur_in, rt->attn_res_attn_q[phys - 1],
                 L.q_input_norm, L.k_input_norm, L.v_input_norm,
                 pf->d_norm_q, pf->d_norm_k, pf->d_norm_v,
                 num_blocks, 3, M, rt->stream);
@@ -4870,8 +4896,7 @@ static int pf_run_visit(
                                        pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg &&
                                        !pf_legacy_dm_ctrl_enabled());
             if (use_ctrl_win) {
-                // R243: End-to-end L2-resident loop controller window (msg[0..2] + dest + ctrl{K,V,Q} + norm).
-                // Working set at W=96: 5.0-6.75 MiB (100% resident in 24 MiB L2 vs ~576 MiB full-chunk!).
+                // R243 / R254F: End-to-end L2-resident loop controller window (msg[0..2] + dest + ctrl{K,V,Q} + norm).
                 const int q_cnt = is_global ? 3 : 1;
                 const int c_ids[3] = {1, 2, 0};
                 const __nv_bfloat16* gammas[3] = {
@@ -4879,37 +4904,62 @@ static int pf_run_visit(
                     is_global ? L.v_input_norm : L.attn_norm,
                     is_global ? L.q_input_norm : L.attn_norm,
                 };
+                const bool fuse_in = pf_ctrl_fuse_in_enabled() && (3 * ctrl_win <= PF_MAX) && (num_blocks <= 4);
                 rc = pf_run_ctrl_window_maybe_graphed(
                     rt, visit, 0, M, num_blocks, pass_bank_n, ctrl_win, [&]() -> int {
                         for (int m0 = 0; m0 < M; m0 += ctrl_win) {
                             int sm = (m0 + ctrl_win <= M) ? ctrl_win : (M - m0);
-                            launch_pf_depth_mix_multi_q_window(
-                                pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
-                                pass_bank_n, 0, 3, M, sm, m0, sm, rt->stream);
-                            launch_pf_depth_mix_multi_q_window(
-                                pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
-                                num_blocks, 0, q_cnt, M, sm, m0, sm, rt->stream);
                             __nv_bfloat16* outs[3] = {
                                 pf->d_norm_k + (size_t)m0 * RT_HIDDEN,
                                 pf->d_norm_v + (size_t)m0 * RT_HIDDEN,
                                 pf->d_norm_q + (size_t)m0 * RT_HIDDEN,
                             };
-                            for (int wi = 0; wi < 3; ++wi) {
-                                int ci = c_ids[wi];
-                                const float* cf = is_global
-                                    ? (pf->d_mixed + (size_t)ci * sm * RT_HIDDEN)
-                                    : pf->d_mixed;
-                                const float* mf = pf->d_msgs + (size_t)ci * sm * RT_HIDDEN;
-                                if (wi == 0 || is_global) {
-                                    batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_in, sm);
-                                } else {
-                                    pf_concat_norm_reuse_a_bf16_kernel<<<sm, 256, 0, rt->stream>>>(mf, pf->d_ctrl_in, sm);
+                            if (fuse_in) {
+                                launch_pf_dm_ctrl_input(
+                                    bank_p, bank_out_p, rt->loop_msg_q[phys - 6],
+                                    pf->d_msgs, pf->d_ctrl_in,
+                                    pass_bank_n, 1, false, 0, 3, M, sm, m0, sm, rt->stream);
+                                launch_pf_dm_ctrl_input(
+                                    blocks_p, cur_in, rt->attn_res_attn_q[phys - 1],
+                                    pf->d_mixed, pf->d_ctrl_in,
+                                    num_blocks, 0, !is_global, 0, q_cnt, M, sm, m0, sm, rt->stream);
+                                for (int wi = 0; wi < 3; ++wi) {
+                                    int ci = c_ids[wi];
+                                    const float* cf = is_global
+                                        ? (pf->d_mixed + (size_t)ci * sm * RT_HIDDEN)
+                                        : pf->d_mixed;
+                                    const float* mf = pf->d_msgs + (size_t)ci * sm * RT_HIDDEN;
+                                    const __nv_bfloat16* cin = pf->d_ctrl_in + (size_t)ci * sm * 4608;
+                                    int grc = pf_cublas_gemm_bf16(rt->cublas, cin, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                                    if (grc != 0) return grc;
+                                    grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                                    if (grc != 0) return grc;
+                                    apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gammas[wi], outs[wi], sm);
                                 }
-                                int grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
-                                if (grc != 0) return grc;
-                                grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
-                                if (grc != 0) return grc;
-                                apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gammas[wi], outs[wi], sm);
+                            } else {
+                                launch_pf_depth_mix_multi_q_window(
+                                    bank_p, bank_out_p, rt->loop_msg_q[phys - 6], pf->d_msgs,
+                                    pass_bank_n, 0, 3, M, sm, m0, sm, rt->stream);
+                                launch_pf_depth_mix_multi_q_window(
+                                    blocks_p, cur_in, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
+                                    num_blocks, 0, q_cnt, M, sm, m0, sm, rt->stream);
+                                for (int wi = 0; wi < 3; ++wi) {
+                                    int ci = c_ids[wi];
+                                    const float* cf = is_global
+                                        ? (pf->d_mixed + (size_t)ci * sm * RT_HIDDEN)
+                                        : pf->d_mixed;
+                                    const float* mf = pf->d_msgs + (size_t)ci * sm * RT_HIDDEN;
+                                    if (wi == 0 || is_global) {
+                                        batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_in, sm);
+                                    } else {
+                                        pf_concat_norm_reuse_a_bf16_kernel<<<sm, 256, 0, rt->stream>>>(mf, pf->d_ctrl_in, sm);
+                                    }
+                                    int grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[ci], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
+                                    if (grc != 0) return grc;
+                                    grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[ci], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
+                                    if (grc != 0) return grc;
+                                    apply_loop_control_fg_rmsnorm_bf16_kernel<<<sm, 256, 0, rt->stream>>>(cf, mf, pf->d_ctrl_fg, gammas[wi], outs[wi], sm);
+                                }
                             }
                         }
                         return 0;
@@ -4918,18 +4968,18 @@ static int pf_run_visit(
                 bx_k = pf->d_norm_k;
                 bx_v = pf->d_norm_v;
             } else {
-            float* inp_q = pf->d_cur;
-            float* inp_k = pf->d_cur;
-            float* inp_v = pf->d_cur;
+            float* inp_q = cur_in;
+            float* inp_k = cur_in;
+            float* inp_v = cur_in;
             if (phys > 0) {
                 int q_cnt = is_global ? 3 : 1;
                 if (use_fast_dm) {
                     launch_pf_depth_mix_multi_q(
-                        pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
+                        blocks_p, cur_in, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
                         num_blocks, q_cnt, M, rt->stream);
                 } else {
                     batch_depth_mix_kernel<<<dim3(q_cnt, M), 256, 0, rt->stream>>>(
-                        pf->d_blocks, pf->d_cur, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
+                        blocks_p, cur_in, rt->attn_res_attn_q[phys - 1], pf->d_mixed,
                         num_blocks, q_cnt, M, RT_HIDDEN);
                 }
                 inp_q = pf->d_mixed;
@@ -5157,13 +5207,13 @@ static int pf_run_visit(
         int attn_add_a = 1;
         if (phys % 6 == 0) {
             batch_rms_norm_f32_to_f32_kernel<<<M, 256, 0, rt->stream>>>(
-                pf->d_cur, pf->d_blocks + (size_t)num_blocks * M * RT_HIDDEN, M, RT_HIDDEN);
+                cur_in, blocks_p + (size_t)num_blocks * M * RT_HIDDEN, M, RT_HIDDEN);
             num_blocks++;
             attn_add_a = 0;
         }
         launch_pf_sconv4_residual_add_parallel(
             pf->d_wo_out, L.attn_sconv, nullptr, st_visit + (2 * RT_KV_DIM) * 3,
-            pf->d_cur, attn_add_a, M, RT_HIDDEN, 1, inv_s5, rt->stream);
+            cur_out, attn_add_a, M, RT_HIDDEN, 1, inv_s5, rt->stream);
     }
 
     // 11. MoE FFN (Fused DepthMix+RMSNorm on pass 0 + L2-staged BM=128 TC GEMMs!)
@@ -5173,12 +5223,12 @@ static int pf_run_visit(
         if (pass_idx == 0) {
             if (use_fast_dm) {
                 launch_pf_depth_mix_multi_q_rmsnorm_bf16(
-                    pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys],
+                    blocks_p, cur_out, rt->attn_res_mlp_q[phys],
                     L.mlp_norm, nullptr, nullptr, pf->d_norm_q, nullptr, nullptr,
                     num_blocks, 1, M, rt->stream);
             } else {
                 batch_depth_mix_rmsnorm_bf16_kernel<<<M, 256, 0, rt->stream>>>(
-                    pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], L.mlp_norm,
+                    blocks_p, cur_out, rt->attn_res_mlp_q[phys], L.mlp_norm,
                     pf->d_norm_q, num_blocks, M, RT_HIDDEN);
             }
         } else {
@@ -5188,18 +5238,30 @@ static int pf_run_visit(
             if (ctrl_win > 0 && mlp_win > 0 && pass_bank_n >= 0 && pass_bank_n <= 4 && num_blocks <= 8 &&
                 !(ls && ls->loaded) && L.ctrl_down[3] && L.ctrl_fg[3] &&
                 pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg && !pf_legacy_dm_ctrl_enabled()) {
+                const bool fuse_in_mlp = pf_ctrl_fuse_in_enabled() && (mlp_win <= PF_MAX) && (num_blocks <= 4);
                 rc = pf_run_ctrl_window_maybe_graphed(
                     rt, visit, 1, M, num_blocks, pass_bank_n, mlp_win, [&]() -> int {
                         for (int m0 = 0; m0 < M; m0 += mlp_win) {
                             int sm = (m0 + mlp_win <= M) ? mlp_win : (M - m0);
-                            launch_pf_depth_mix_multi_q_window(
-                                pf->d_bank, pf->d_bank_out, rt->loop_msg_q[phys - 6], pf->d_msgs,
-                                pass_bank_n, 3, 1, M, sm, m0, sm, rt->stream);
-                            launch_pf_depth_mix_multi_q_window(
-                                pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
-                                num_blocks, 0, 1, M, sm, m0, sm, rt->stream);
-                            batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(
-                                pf->d_mixed, pf->d_msgs, pf->d_ctrl_in, sm);
+                            if (fuse_in_mlp) {
+                                launch_pf_dm_ctrl_input(
+                                    bank_p, bank_out_p, rt->loop_msg_q[phys - 6],
+                                    pf->d_msgs, pf->d_ctrl_in,
+                                    pass_bank_n, 1, false, 3, 1, M, sm, m0, sm, rt->stream);
+                                launch_pf_dm_ctrl_input(
+                                    blocks_p, cur_out, rt->attn_res_mlp_q[phys],
+                                    pf->d_mixed, pf->d_ctrl_in,
+                                    num_blocks, 0, false, 0, 1, M, sm, m0, sm, rt->stream);
+                            } else {
+                                launch_pf_depth_mix_multi_q_window(
+                                    bank_p, bank_out_p, rt->loop_msg_q[phys - 6], pf->d_msgs,
+                                    pass_bank_n, 3, 1, M, sm, m0, sm, rt->stream);
+                                launch_pf_depth_mix_multi_q_window(
+                                    blocks_p, cur_out, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                                    num_blocks, 0, 1, M, sm, m0, sm, rt->stream);
+                                batch_concat_two_rmsnorm_bf16_kernel<<<dim3(2, sm), 256, 0, rt->stream>>>(
+                                    pf->d_mixed, pf->d_msgs, pf->d_ctrl_in, sm);
+                            }
                             int grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_in, L.ctrl_down[3], pf->d_ctrl_mid, sm, 64, 4608, 1.0f, 0.0f);
                             if (grc != 0) return grc;
                             grc = pf_cublas_gemm_bf16(rt->cublas, pf->d_ctrl_mid, L.ctrl_fg[3], pf->d_ctrl_fg, sm, 2 * RT_HIDDEN, 64, 1.0f, 0.0f);
@@ -5213,11 +5275,11 @@ static int pf_run_visit(
             } else {
                 if (use_fast_dm) {
                     launch_pf_depth_mix_multi_q(
-                        pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                        blocks_p, cur_out, rt->attn_res_mlp_q[phys], pf->d_mixed,
                         num_blocks, 1, M, rt->stream);
                 } else {
                     batch_depth_mix_kernel<<<dim3(1, M), 256, 0, rt->stream>>>(
-                        pf->d_blocks, pf->d_cur, rt->attn_res_mlp_q[phys], pf->d_mixed,
+                        blocks_p, cur_out, rt->attn_res_mlp_q[phys], pf->d_mixed,
                         num_blocks, 1, M, RT_HIDDEN);
                 }
                 rc = pf_run_loop_control_rmsnorm_bf16(rt, pf, M, phys, 3, active_slot, pf->d_mixed, pf->d_msgs + (size_t)3 * M * RT_HIDDEN, L.mlp_norm, pf->d_norm_q, pf->d_mixed + (size_t)M * RT_HIDDEN);
@@ -5228,7 +5290,7 @@ static int pf_run_visit(
 
     const bool fuse_post = pf_fused_moe_sconv4_enabled() &&
                            M >= 128 && M <= PF_MAX && RT_HIDDEN == 2304 &&
-                           pf->d_y_slots && pf->d_top8_w && pf->d_moe_out && pf->d_cur &&
+                           pf->d_y_slots && pf->d_top8_w && pf->d_moe_out && cur_out &&
                            L.mlp_sconv && st_visit;
     rc = pf_run_moe_layer_pal4(
         rt->cublas, pf, pf->d_norm_q,
@@ -5244,11 +5306,11 @@ static int pf_run_visit(
             launch_pf_fused_moe_reduce_sconv4_res(
                 pf->d_y_slots, pf->d_top8_w, L.mlp_sconv,
                 st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3,
-                pf->d_moe_out, pf->d_cur, M, inv_s5, rt->stream);
+                pf->d_moe_out, cur_out, M, inv_s5, rt->stream);
         } else {
             launch_pf_sconv4_residual_add_parallel(
                 pf->d_moe_out, L.mlp_sconv, nullptr, st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3,
-                pf->d_cur, 1, M, RT_HIDDEN, 1, inv_s5, rt->stream);
+                cur_out, 1, M, RT_HIDDEN, 1, inv_s5, rt->stream);
         }
     }
     return 0;
@@ -5328,7 +5390,13 @@ static int prefill_chunk_impl(
     }
 
     int prelude_nblk = num_blocks;
-    {
+    const bool use_bank_alias = pf_bank_alias_enabled() && (prelude_nblk == 1) && pf->d_prelude && pf->d_bank && pf->d_bank_out;
+    if (use_bank_alias) {
+        // R254F (Astra C3 C5): Block 0 is immutable after prelude; copy B0 once into d_bank[0]
+        // and alias (cur_in, cur_out, blocks, bank, bank_out) across passes -> 1 copy vs 10!
+        RtScopedEv _t(_prof, rt->stream, PFP_BANK_MEMCPY);
+        cudaMemcpyAsync(pf->d_bank, pf->d_blocks, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+    } else {
         RtScopedEv _t(_prof, rt->stream, PFP_BANK_MEMCPY);
         cudaMemcpyAsync(pf->d_prelude, pf->d_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
         cudaMemcpyAsync(pf->d_prelude_blk, pf->d_blocks, (size_t)prelude_nblk * m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
@@ -5336,7 +5404,34 @@ static int prefill_chunk_impl(
 
     for (int pass = 0; pass < 3; ++pass) {
         int bank_n = 0;
-        if (pass > 0) {
+        float* pass_cur_in = pf->d_cur;
+        float* pass_cur_out = pf->d_cur;
+        float* pass_blocks = pf->d_blocks;
+        float* pass_bank = pf->d_bank;
+        float* pass_bank_out = pf->d_bank_out;
+        if (use_bank_alias) {
+            if (pass == 0) {
+                pass_cur_in = pf->d_cur;      // untouched prelude P_cur (read-only at ip=6)
+                pass_cur_out = pf->d_prelude; // pass 0 output O0
+                pass_blocks = pf->d_blocks;   // [B0, P_cur, B2_0]
+            } else if (pass == 1) {
+                bank_n = num_blocks - (prelude_nblk + 1);
+                num_blocks = prelude_nblk;
+                pass_cur_in = pf->d_cur;      // untouched prelude P_cur (read-only at ip=6)
+                pass_cur_out = pf->d_bank_out;// pass 1 output O1
+                pass_blocks = pf->d_bank;     // [B0, P_cur, B2_1]
+                pass_bank = pf->d_blocks + (size_t)(prelude_nblk + 1) * M * RT_HIDDEN; // B2_0
+                pass_bank_out = pf->d_prelude;// O0
+            } else {
+                bank_n = num_blocks - (prelude_nblk + 1);
+                num_blocks = prelude_nblk;
+                pass_cur_in = pf->d_cur;      // untouched prelude P_cur (read-only at ip=6; overwritten after)
+                pass_cur_out = pf->d_cur;     // pass 2 final output O2
+                pass_blocks = pf->d_blocks;   // [B0, P_cur, B2_2]
+                pass_bank = pf->d_bank + (size_t)(prelude_nblk + 1) * M * RT_HIDDEN;   // B2_1
+                pass_bank_out = pf->d_bank_out;// O1
+            }
+        } else if (pass > 0) {
             RtScopedEv _t(_prof, rt->stream, PFP_BANK_MEMCPY);
             bank_n = num_blocks - (prelude_nblk + 1);
             if (bank_n > 0) {
@@ -5361,16 +5456,18 @@ static int prefill_chunk_impl(
                 RtScopedEv _t(_prof, rt->stream, PFP_DM_CTRL_NORM_ATTN);
                 if (!pf_legacy_dm_ctrl_enabled() && bank_n <= 4) {
                     launch_pf_depth_mix_multi_q(
-                        pf->d_bank, pf->d_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
+                        pass_bank, pass_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
                         bank_n, 4, M, rt->stream);
                 } else {
                     batch_depth_mix_kernel<<<dim3(4, M), 256, 0, rt->stream>>>(
-                        pf->d_bank, pf->d_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
+                        pass_bank, pass_bank_out, rt->loop_msg_q[ip - 6], pf->d_msgs,
                         bank_n, 4, M, RT_HIDDEN);
                 }
             }
+            float* ip_cur_in = (use_bank_alias && ip == 6) ? pass_cur_in : pass_cur_out;
             rc = pf_run_visit(rt, pf, M, pos_base, visit++, ip, pass, adapter_slot, seq_slot, use_seq_bt, num_blocks,
-                              skip_outer_msgs ? bank_n : -1);
+                              skip_outer_msgs ? bank_n : -1,
+                              ip_cur_in, pass_cur_out, pass_blocks, pass_bank, pass_bank_out);
             if (rc != 0) return rc;
         }
     }

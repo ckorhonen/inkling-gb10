@@ -2913,6 +2913,7 @@ __device__ __noinline__ uint2 pf_scalepal4_fix_esc8(
     int n_abs,
     int k_blk0
 ) {
+    if (!esc_pairs) return sc_u2;
     uint32_t global_row = static_cast<uint32_t>(expert_id) * static_cast<uint32_t>(N_TOTAL)
                         + static_cast<uint32_t>(n_abs);
     uint32_t beg = __ldg(row_esc_off + global_row);
@@ -8245,6 +8246,176 @@ void launch_pf_depth_mix_multi_q_window(
         default: break;
     }
     #undef DISPATCH_DMW
+}
+
+// R254F (Astra C3 C1+C2): Fuse windowed DepthMix with bit-exact 256-thr 9-elem concat RMSNorm
+// and exact-order parallel warp-0 reduction (REG:54-56, STACK:0, LOCAL:0).
+template <int B_CONST, int HALF, bool REPLICATE_A>
+__global__ __launch_bounds__(576, 2) void pf_dm_ctrl_input_kernel(
+    const float* __restrict__ block_stack, // [B_CONST, src_stride_M, 2304]
+    const float* __restrict__ cur,         // [src_stride_M, 2304]
+    const float* __restrict__ queries,     // [q_start + Q, 2304]
+    float* __restrict__ dst_f32,           // [Q, dst_stride_M, 2304]
+    __nv_bfloat16* __restrict__ ctrl_in,   // [3 if REPLICATE_A else Q, dst_stride_M, 4608]
+    int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows
+) {
+    int local_m = blockIdx.x;
+    if (local_m >= rows) return;
+    int m = row_off + local_m;
+    int tid = threadIdx.x; // 0..575
+    int wid = tid >> 5;    // 0..17
+    int lane = tid & 31;
+    constexpr int H = PF_HIDDEN;      // 2304
+    constexpr int H4 = PF_HIDDEN / 4; // 576
+    constexpr float RMS_EPS = 1e-6f;
+    constexpr int BV_N = (B_CONST > 0) ? B_CONST : 1;
+
+    const float4* cur4 = reinterpret_cast<const float4*>(cur + (size_t)m * H);
+    const float4* stack4 = reinterpret_cast<const float4*>(block_stack);
+    size_t m_off4 = (size_t)m * (size_t)H4;
+    size_t b_stride4 = (size_t)src_stride_M * (size_t)H4;
+
+    float4 cv = cur4[tid];
+    float cur_sq = cv.x * cv.x + cv.y * cv.y + cv.z * cv.z + cv.w * cv.w;
+    float4 bv[BV_N];
+    #pragma unroll
+    for (int b = 0; b < B_CONST; ++b) {
+        bv[b] = stack4[(size_t)b * b_stride4 + m_off4 + (size_t)tid];
+    }
+
+    __shared__ float s_warp[18][B_CONST + 2];
+    __shared__ float s_w[B_CONST + 1];
+    __shared__ float s_inv_rms;
+    __shared__ __align__(16) float norm_v[2304];
+    __shared__ float norm_part[8];
+    __shared__ float norm_inv;
+
+    float sq_w = pf_dm_warp_sum(cur_sq);
+    if (lane == 0) s_warp[wid][B_CONST + 1] = sq_w;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 18; ++w) tot += s_warp[w][B_CONST + 1];
+        s_inv_rms = rsqrtf(tot / (float)H + RMS_EPS);
+    }
+    __syncthreads();
+    float inv_rms = s_inv_rms;
+    float inv_sqrt_d = rsqrtf((float)H);
+
+    for (int q = 0; q < Q; ++q) {
+        float4 qv = __ldg(reinterpret_cast<const float4*>(queries + (size_t)(q_start + q) * H) + tid);
+        float d_cur = cv.x * qv.x + cv.y * qv.y + cv.z * qv.z + cv.w * qv.w;
+        float dw = pf_dm_warp_sum(d_cur);
+        if (lane == 0) s_warp[wid][B_CONST] = dw;
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            float db = bv[b].x * qv.x + bv[b].y * qv.y + bv[b].z * qv.z + bv[b].w * qv.w;
+            float bw = pf_dm_warp_sum(db);
+            if (lane == 0) s_warp[wid][b] = bw;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            constexpr unsigned FULL = 0xffffffffu;
+            float score = 0.0f;
+            if (lane <= B_CONST) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 18; ++w) dot += s_warp[w][lane];
+                score = (lane == B_CONST) ? (dot * inv_rms * inv_sqrt_d) : (dot * inv_sqrt_d);
+            }
+            float mx = -INFINITY;
+            #pragma unroll
+            for (int b = 0; b <= B_CONST; ++b) mx = fmaxf(mx, __shfl_sync(FULL, score, b));
+            float ex = (lane <= B_CONST) ? expf(score - mx) : 0.0f;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int b = 0; b <= B_CONST; ++b) sum += __shfl_sync(FULL, ex, b);
+            float inv = 1.0f / sum;
+            if (lane <= B_CONST) s_w[lane] = ex * inv;
+        }
+        __syncthreads();
+
+        float w_cur = inv_rms * s_w[B_CONST];
+        float4 acc = make_float4(cv.x * w_cur, cv.y * w_cur, cv.z * w_cur, cv.w * w_cur);
+        #pragma unroll
+        for (int b = 0; b < B_CONST; ++b) {
+            float wb = s_w[b];
+            acc.x = fmaf(bv[b].x, wb, acc.x);
+            acc.y = fmaf(bv[b].y, wb, acc.y);
+            acc.z = fmaf(bv[b].z, wb, acc.z);
+            acc.w = fmaf(bv[b].w, wb, acc.w);
+        }
+        // Keep exact raw FP32 values for gated apply kernel.
+        reinterpret_cast<float4*>(dst_f32 + ((size_t)q * dst_stride_M + local_m) * H)[tid] = acc;
+        reinterpret_cast<float4*>(norm_v)[tid] = acc;
+        __syncthreads();
+
+        // Exact match to batch_concat_two_rmsnorm_bf16_kernel (256 thr x 9 sequential fmaf).
+        if (tid < 256) {
+            float sq = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                float x = norm_v[tid + j * 256];
+                sq = fmaf(x, x, sq);
+            }
+            sq = pf_dm_warp_sum(sq);
+            if (lane == 0) norm_part[tid >> 5] = sq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total += norm_part[w];
+            norm_inv = rsqrtf(total / (float)H + RMS_EPS);
+        }
+        __syncthreads();
+        const float inv = norm_inv;
+        const uint2 packed = make_uint2(
+            pf_pack_bf16x2(acc.x * inv, acc.y * inv),
+            pf_pack_bf16x2(acc.z * inv, acc.w * inv));
+        constexpr int copies = REPLICATE_A ? 3 : 1;
+        #pragma unroll
+        for (int j = 0; j < copies; ++j) {
+            const int ci = REPLICATE_A ? j : q;
+            __nv_bfloat16* dst = ctrl_in + ((size_t)ci * dst_stride_M + local_m) * (2 * H) + HALF * H;
+            reinterpret_cast<uint2*>(dst)[tid] = packed;
+        }
+        if (q + 1 < Q) __syncthreads();
+    }
+}
+
+void launch_pf_dm_ctrl_input(
+    const float* block_stack, const float* cur, const float* queries,
+    float* dst_f32, __nv_bfloat16* ctrl_in,
+    int B, int half, bool replicate_a,
+    int q_start, int Q,
+    int src_stride_M, int dst_stride_M, int row_off, int rows,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || Q <= 0 || B < 0 || B > 4) return;
+    auto go = [&](auto bc_tag) {
+        constexpr int BC = decltype(bc_tag)::value;
+        if (half == 1) {
+            pf_dm_ctrl_input_kernel<BC, 1, false><<<rows, 576, 0, stream>>>(
+                block_stack, cur, queries, dst_f32, ctrl_in, q_start, Q, src_stride_M, dst_stride_M, row_off, rows);
+        } else if (replicate_a) {
+            pf_dm_ctrl_input_kernel<BC, 0, true><<<rows, 576, 0, stream>>>(
+                block_stack, cur, queries, dst_f32, ctrl_in, q_start, Q, src_stride_M, dst_stride_M, row_off, rows);
+        } else {
+            pf_dm_ctrl_input_kernel<BC, 0, false><<<rows, 576, 0, stream>>>(
+                block_stack, cur, queries, dst_f32, ctrl_in, q_start, Q, src_stride_M, dst_stride_M, row_off, rows);
+        }
+    };
+    switch (B) {
+        case 0: go(std::integral_constant<int, 0>{}); break;
+        case 1: go(std::integral_constant<int, 1>{}); break;
+        case 2: go(std::integral_constant<int, 2>{}); break;
+        case 3: go(std::integral_constant<int, 3>{}); break;
+        case 4: go(std::integral_constant<int, 4>{}); break;
+        default: break;
+    }
 }
 
 void launch_pf_fused_ctrl_full_rmsnorm_bf16(
