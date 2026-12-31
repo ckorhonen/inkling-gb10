@@ -3887,6 +3887,235 @@ __global__ __launch_bounds__(512, 1) void pf_nvfp4_tc_128x256_ldm_w2_wl_kernel(
         w2_amax, w2_outer_denom, y_slots);
 }
 
+// R254E (Astra C3 W2): Dedicated 512-thread BM=128 x BN=128 x BK=128 ldmatrix.x4 NVFP4 W2
+//   - 4x4 warp grid (32x32 warp tile, 32 FP32 acc/thr), 2 stages, 37,920 B dynamic SMEM (2 CTAs/SM!).
+//   - __launch_bounds__(512, 2) targets <=64 regs/thr; uint4 swizzled epilogue reuses expired X SMEM.
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false>
+__global__ __launch_bounds__(512, 2) void pf_nvfp4_tc_128_ldm_w2_wl_kernel(
+    const uint8_t* __restrict__ inter_fp4,
+    const uint8_t* __restrict__ inter_sc,
+    const float* __restrict__ inter_rscale,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_slots,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w2_fp4,
+    const uint8_t* __restrict__ w2_scale,
+    const uint8_t* __restrict__ w2_pal,
+    const uint8_t* __restrict__ w2_nibbles,
+    const uint32_t* __restrict__ w2_row_esc_off,
+    const uint16_t* __restrict__ w2_esc_pairs,
+    const float* __restrict__ w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* __restrict__ y_slots
+) {
+    constexpr int BM = 128;
+    constexpr int BN = 128;
+    constexpr int BK = 128;
+    constexpr int BKB = 64;
+    constexpr int BKS = 8;
+    constexpr int K_TOTAL = PF_INTER;
+    constexpr int N_TOTAL = PF_HIDDEN;
+    constexpr int K_BYTES = K_TOTAL >> 1; // 576
+    constexpr int K_SC = K_TOTAL >> 4;    // 72
+    constexpr int NK_STEPS = K_TOTAL / BK; // 9
+
+    constexpr int OFF_X    = 0;
+    constexpr int OFF_W    = 16384;
+    constexpr int OFF_XS   = 32768;
+    constexpr int OFF_WS   = 34816;
+    constexpr int OFF_IDX  = 36864;
+    constexpr int OFF_RS   = 37376;
+    constexpr int OFF_META = 37888;
+    constexpr int OFF_PAL  = 37904;
+
+    extern __shared__ __align__(16) unsigned char sm[];
+    uint8_t* sx_base = sm + OFF_X;
+    uint8_t* sw_base = sm + OFF_W;
+    uint8_t* sxs_base = sm + OFF_XS;
+    uint8_t* sws_base = sm + OFF_WS;
+    int32_t* s_idx = reinterpret_cast<int32_t*>(sm + OFF_IDX);
+    float* s_x_rs = reinterpret_cast<float*>(sm + OFF_RS);
+    int32_t* s_meta = reinterpret_cast<int32_t*>(sm + OFF_META);
+    uint8_t* s_pal = sm + OFF_PAL;
+
+    const int w_idx = blockIdx.y;
+    if (w_idx >= __ldg(num_tiles)) return;
+
+    uint32_t item = __ldg(worklist + w_idx);
+    int e = static_cast<int>(item >> 16);
+    int mb = static_cast<int>(item & 0xFFFFu) * BM;
+    int off = __ldg(exp_offsets + e);
+    int tile_m = min(BM, __ldg(exp_offsets + e + 1) - off - mb);
+    if (tile_m <= 0) return;
+
+    const int n_base = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wid >> 2;
+    const int wn = wid & 3;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int q = lane >> 3;
+    const int u = lane & 7;
+
+    if (tid == 0) {
+        s_meta[0] = e;
+        s_meta[1] = off;
+        s_meta[2] = mb;
+        s_meta[3] = tile_m;
+    }
+    if (tid < tile_m) {
+        s_idx[tid] = __ldg(exp_slots + off + mb + tid);
+        s_x_rs[tid] = __ldg(inter_rscale + off + mb + tid);
+    }
+    if constexpr (USE_PAL4) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w2_pal + (size_t)e * SCALEPAL4_PALETTE_STRIDE));
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* w_exp = w2_fp4 + (size_t)e * N_TOTAL * K_BYTES + (size_t)n_base * K_BYTES;
+    const uint8_t* s_exp = USE_PAL4 ? nullptr : (w2_scale + (size_t)e * N_TOTAL * K_SC);
+    const uint8_t* nib_exp = USE_PAL4
+        ? (TRANSPOSED_NIB
+            ? (w2_nibbles + (size_t)e * (K_TOTAL >> 7) * (N_TOTAL * 4))
+            : (w2_nibbles + (size_t)e * N_TOTAL * (K_TOTAL >> 5)))
+        : nullptr;
+
+    const int copy_r = tid >> 2;
+    const int copy_c = (tid & 3) << 4;
+    const int swz = pf_ldm_swizzle64(copy_r);
+    const bool row_ok = (copy_r < tile_m);
+    const int x_row_id = row_ok ? (off + mb + copy_r) : 0;
+
+    auto issue = [&](int buf, int k_base) {
+        uint8_t* sx = sx_base + buf * (BM * BKB);
+        uint8_t* sw = sw_base + buf * (BN * BKB);
+        uint8_t* sxs = sxs_base + buf * (BM * BKS);
+        uint8_t* sws = sws_base + buf * (BN * BKS);
+        const int kb = k_base >> 1;
+
+        pf_cp_async_16b_zero(sx + copy_r * BKB + (copy_c ^ swz),
+                             inter_fp4 + (size_t)x_row_id * K_BYTES + kb + copy_c, row_ok ? 16 : 0);
+        pf_cp_async_16b_zero(sw + copy_r * BKB + (copy_c ^ swz),
+                             w_exp + (size_t)copy_r * K_BYTES + kb + copy_c, 16);
+        pf_cp_async_commit();
+
+        if (tid < BM) {
+            if (tid < tile_m) {
+                *reinterpret_cast<uint2*>(sxs + tid * BKS) =
+                    __ldg(reinterpret_cast<const uint2*>(inter_sc + (size_t)(off + mb + tid) * K_SC + (k_base >> 4)));
+            } else {
+                *reinterpret_cast<uint2*>(sxs + tid * BKS) = make_uint2(0u, 0u);
+            }
+            *reinterpret_cast<uint2*>(sws + tid * BKS) = pf_load_w_sc8_u2<USE_PAL4, TRANSPOSED_NIB>(
+                s_exp, s_pal, nib_exp, w2_row_esc_off, w2_esc_pairs,
+                n_base + tid, k_base, N_TOTAL, K_TOTAL, e);
+        }
+    };
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    issue(0, 0);
+    for (int st = 0; st < NK_STEPS; ++st) {
+        int next = st + 1;
+        if (next < NK_STEPS) {
+            issue(next & 1, next * BK);
+            pf_cp_async_wait1();
+        } else {
+            pf_cp_async_wait_all();
+        }
+        __syncthreads();
+        const int buf = st & 1;
+        if (wm * 32 < s_meta[3]) {
+            const uint8_t* sx = sx_base + buf * (BM * BKB);
+            const uint8_t* sw = sw_base + buf * (BN * BKB);
+            const uint8_t* sxs = sxs_base + buf * (BM * BKS);
+            const uint8_t* sws = sws_base + buf * (BN * BKS);
+            #pragma unroll 1
+            for (int ks = 0; ks < 2; ++ks) {
+                const int koff = ks * 32;
+                uint32_t a[2][4], sa[2];
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    int ar = wm * 32 + mt * 16 + u + 8 * (q & 1);
+                    int ac = koff + 16 * (q >> 1);
+                    pf_ldmatrix_x4_early(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
+                                         sx + ar * BKB + (ac ^ pf_ldm_swizzle64(ar)));
+                    int sr = wm * 32 + mt * 16 + g + ((t & 1) << 3);
+                    sa[mt] = *reinterpret_cast<const uint32_t*>(sxs + sr * BKS + ks * 4);
+                }
+                #pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    int br = wn * 32 + p * 16 + u + 8 * (q >> 1);
+                    int bc = koff + 16 * (q & 1);
+                    uint32_t b0, b1, b2, b3;
+                    pf_ldmatrix_x4_early(b0, b1, b2, b3,
+                                         sw + br * BKB + (bc ^ pf_ldm_swizzle64(br)));
+                    uint32_t be[2] = {b0, b1};
+                    uint32_t bo[2] = {b2, b3};
+                    int c = wn * 32 + p * 16 + g;
+                    uint32_t se = *reinterpret_cast<const uint32_t*>(sws + c * BKS + ks * 4);
+                    uint32_t so = *reinterpret_cast<const uint32_t*>(sws + (c + 8) * BKS + ks * 4);
+                    #pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        pf_mma_m16n8k64_nvfp4_f32(acc[mt][2 * p], a[mt], be, sa[mt], se);
+                        pf_mma_m16n8k64_nvfp4_f32(acc[mt][2 * p + 1], a[mt], bo, sa[mt], so);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Swizzled uint4 epilogue reusing expired X SMEM (1,024 B/warp).
+    const int ep_tm = s_meta[3];
+    if (wm * 32 < ep_tm) {
+        const float gscale = (w2_outer_denom > 0.0f) ? (__ldg(w2_amax + s_meta[0]) / w2_outer_denom) : 1.0f;
+        unsigned char* warp_epi = sm + wid * 1024;
+        uint32_t* epi = reinterpret_cast<uint32_t*>(warp_epi);
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int rr = g + 8 * h;
+                const int r = wm * 32 + mt * 16 + rr;
+                const float gs = (r < ep_tm) ? (gscale * s_x_rs[r]) : 0.0f;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int chunk = nt ^ ((rr >> 1) & 3);
+                    epi[rr * 16 + chunk * 4 + t] = (r < ep_tm)
+                        ? pf_pack_bf16x2(acc[mt][nt][2 * h] * gs, acc[mt][nt][2 * h + 1] * gs)
+                        : 0u;
+                }
+            }
+            __syncwarp();
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int rr = 8 * j + (lane >> 2);
+                const int v = lane & 3;
+                const int r = wm * 32 + mt * 16 + rr;
+                if (r < ep_tm) {
+                    const int chunk = v ^ ((rr >> 1) & 3);
+                    const uint4 data = reinterpret_cast<const uint4*>(warp_epi)[rr * 4 + chunk];
+                    const int col = blockIdx.x * 128 + wn * 32 + v * 8;
+                    *reinterpret_cast<uint4*>(y_slots + (size_t)s_idx[r] * PF_HIDDEN + col) = data;
+                }
+            }
+            __syncwarp();
+        }
+    }
+}
+
 // R228/R254C: MXFP8 BM=128, BN=128, BK=64, 3-stage dynamic SMEM (50.0 KiB), 512 thr (16w), 98.2 TFLOPS standalone
 //   FUSE_W13_QUANT=true overlays expired X SMEM (24,576 B) with qbf[128][72] (18,432 B) and preserves exact
 //   FP32 SiTU -> BF16 RN -> BF16->FP32 -> UE8M0 group-32 -> E4M3 quantization (zero extra VRAM traffic).
@@ -4419,6 +4648,15 @@ int pf_run_moe_layer_pal4(
         }
         const bool use_ldm_w2  = (!is_mxfp8) && bm128 && (ldm_st > 0) && ((ldm_mode & 1) != 0);
         const bool use_ldm_w13 = (!is_mxfp8) && bm128 && (ldm_st > 0) && ((ldm_mode & 2) != 0);
+        static std::atomic<int> w2_128_ldm_a{-1};
+        int w2_128_ldm_env = w2_128_ldm_a.load(std::memory_order_relaxed);
+        if (w2_128_ldm_env < 0) {
+            const char* ev = getenv("INKLING_PF_NVFP4_W2_128_LDM");
+            w2_128_ldm_env = (ev && ev[0] == '1' && ev[1] == '\0') ? 1 : 0;
+            w2_128_ldm_a.store(w2_128_ldm_env, std::memory_order_relaxed);
+        }
+        const bool use_w2_128_ldm = (!is_mxfp8) && bm128 && (w2_128_ldm_env != 0) && !use_ldm_w2;
+        constexpr size_t kNvfp4W2_128LdmSmem = 37920;
         const int wl_bm = bm128 ? 128 : PF_BIG_BM;
         const int max_tiles = (n_pairs < (n_pairs / wl_bm + PF_NUM_EXPERTS))
             ? n_pairs : (n_pairs / wl_bm + PF_NUM_EXPERTS);
@@ -4665,6 +4903,18 @@ int pf_run_moe_layer_pal4(
                                 w2_amax, w2_outer_denom, pf->d_y_slots);
                         } else if (use_ldm_w2) {
                             pf_nvfp4_tc_128x256_ldm_w2_wl_kernel<true, false><<<g_w2_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
+                                pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                w2_amax, w2_outer_denom, pf->d_y_slots);
+                        } else if (use_w2_128_ldm && do_w2_t) {
+                            pf_nvfp4_tc_128_ldm_w2_wl_kernel<true, true><<<g_w2, 512, kNvfp4W2_128LdmSmem, stream>>>(
+                                pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles_t, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                w2_amax, w2_outer_denom, pf->d_y_slots);
+                        } else if (use_w2_128_ldm) {
+                            pf_nvfp4_tc_128_ldm_w2_wl_kernel<true, false><<<g_w2, 512, kNvfp4W2_128LdmSmem, stream>>>(
                                 pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
                                 pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
                                 w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
