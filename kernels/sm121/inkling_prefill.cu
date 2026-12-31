@@ -5737,6 +5737,36 @@ __device__ __forceinline__ float pf_fa_rel_dot16(
     return acc;
 }
 
+__device__ __forceinline__ float pf_fa_rel_dot16_smem(
+    const __nv_bfloat16* s_r_row,
+    const __nv_bfloat16* s_proj_row
+) {
+    uint4 r0 = *reinterpret_cast<const uint4*>(s_r_row);
+    uint4 r1 = *reinterpret_cast<const uint4*>(s_r_row + 8);
+    uint4 p0 = *reinterpret_cast<const uint4*>(s_proj_row);
+    uint4 p1 = *reinterpret_cast<const uint4*>(s_proj_row + 8);
+    const __nv_bfloat162* r0_2 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const __nv_bfloat162* r1_2 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    const __nv_bfloat162* p0_2 = reinterpret_cast<const __nv_bfloat162*>(&p0);
+    const __nv_bfloat162* p1_2 = reinterpret_cast<const __nv_bfloat162*>(&p1);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 rf = __bfloat1622float2(r0_2[i]);
+        float2 pf = __bfloat1622float2(p0_2[i]);
+        acc = fmaf(rf.x, pf.x, acc);
+        acc = fmaf(rf.y, pf.y, acc);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 rf = __bfloat1622float2(r1_2[i]);
+        float2 pf = __bfloat1622float2(p1_2[i]);
+        acc = fmaf(rf.x, pf.x, acc);
+        acc = fmaf(rf.y, pf.y, acc);
+    }
+    return acc;
+}
+
 template <bool IS_SWA>
 __device__ __forceinline__ void pf_fa_compute_tile_tc(
     const uint32_t (&q_reg)[8][4],
@@ -6320,7 +6350,7 @@ __device__ __forceinline__ float pf_ex2f(float x) {
     return r;
 }
 
-template <bool IS_SWA, bool SKIP_ONE = false, bool FORCE_FAR = false, bool SWA_INTERIOR = false>
+template <bool IS_SWA, bool SKIP_ONE = false, bool FORCE_FAR = false, bool SWA_INTERIOR = false, bool REL_STAGE = false>
 __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     const uint32_t (&q_reg)[8][4],
     const __nv_bfloat16 (*s_k)[PF_FA2_STRIDE],
@@ -6335,7 +6365,8 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     float& m_run0, float& m_run1,
     float& l_run0, float& l_run1,
     float (&o_acc)[16][4],
-    int g, int t, int lane
+    int g, int t, int lane,
+    const __nv_bfloat16 (*s_proj)[24] = nullptr, int proj_d_base = 0
 ) {
     constexpr float LOG2E = 1.44269504088896340736f;
     float inv_sqrt_d_log2 = inv_sqrt_d * LOG2E;
@@ -6412,8 +6443,12 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
                         int pos = sub_t_base + ti;
                         int d0 = cur_pos0 - pos;
                         int d1 = cur_pos1 - pos;
-                        float rb0 = pf_fa_rel_dot16(r_row0, rel_proj_t + (size_t)d0 * 16) * LOG2E + neg_sink0_log2;
-                        float rb1 = pf_fa_rel_dot16(r_row1, rel_proj_t + (size_t)d1 * 16) * LOG2E + neg_sink1_log2;
+                        float rb0 = (REL_STAGE
+                            ? pf_fa_rel_dot16_smem(r_row0, s_proj[d0 - proj_d_base])
+                            : pf_fa_rel_dot16(r_row0, rel_proj_t + (size_t)d0 * 16)) * LOG2E + neg_sink0_log2;
+                        float rb1 = (REL_STAGE
+                            ? pf_fa_rel_dot16_smem(r_row1, s_proj[d1 - proj_d_base])
+                            : pf_fa_rel_dot16(r_row1, rel_proj_t + (size_t)d1 * 16)) * LOG2E + neg_sink1_log2;
                         float sc0 = fmaf(s_acc[c][j], inv_sqrt_d_log2, rb0);
                         float sc1 = fmaf(s_acc[c][2 + j], inv_sqrt_d_log2, rb1);
                         s_acc[c][j] = sc0;
@@ -6434,7 +6469,9 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
                         bool v0 = (ti < sub_len) && (m0 < M) && (d0 >= 0) && (d0 < 1024);
                         bool v1 = (ti < sub_len) && (m1 < M) && (d1 >= 0) && (d1 < 1024);
                         if (v0) {
-                            float rb0 = pf_fa_rel_dot16(r_row0, rel_proj_t + (size_t)d0 * 16) * LOG2E + neg_sink0_log2;
+                            float rb0 = (REL_STAGE
+                                ? pf_fa_rel_dot16_smem(r_row0, s_proj[d0 - proj_d_base])
+                                : pf_fa_rel_dot16(r_row0, rel_proj_t + (size_t)d0 * 16)) * LOG2E + neg_sink0_log2;
                             float sc = fmaf(s_acc[c][j], inv_sqrt_d_log2, rb0);
                             s_acc[c][j] = sc;
                             tile_m0 = fmaxf(tile_m0, sc);
@@ -6442,7 +6479,9 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
                             s_acc[c][j] = -INFINITY;
                         }
                         if (v1) {
-                            float rb1 = pf_fa_rel_dot16(r_row1, rel_proj_t + (size_t)d1 * 16) * LOG2E + neg_sink1_log2;
+                            float rb1 = (REL_STAGE
+                                ? pf_fa_rel_dot16_smem(r_row1, s_proj[d1 - proj_d_base])
+                                : pf_fa_rel_dot16(r_row1, rel_proj_t + (size_t)d1 * 16)) * LOG2E + neg_sink1_log2;
                             float sc = fmaf(s_acc[c][2 + j], inv_sqrt_d_log2, rb1);
                             s_acc[c][2 + j] = sc;
                             tile_m1 = fmaxf(tile_m1, sc);
@@ -6581,7 +6620,24 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     }
 }
 
-template <bool IS_SWA, bool TILED, bool SKIP_ONE = false, bool ONE_BAR = false, bool SPLIT_FAR = false>
+constexpr size_t PF_FA2_SWA_REL_SMEM_BYTES = PF_FA2_SMEM_BYTES + 2 * 128 * 24 * sizeof(__nv_bfloat16); // 88,064 B
+
+__device__ __forceinline__ void pf_fa2_load_rel_proj_async(
+    __nv_bfloat16 (*s_proj)[24],
+    const __nv_bfloat16* __restrict__ rel_proj_t,
+    int d_base
+) {
+    if (threadIdx.x < 256) {
+        int i = threadIdx.x >> 1;
+        int h = threadIdx.x & 1;
+        int d = d_base + i;
+        bool valid = (static_cast<unsigned>(d) < 1024u);
+        const __nv_bfloat16* src = valid ? (rel_proj_t + (size_t)d * 16 + h * 8) : rel_proj_t;
+        pf_cp_async_16b_zero(&s_proj[i][h * 8], src, valid ? 16 : 0);
+    }
+}
+
+template <bool IS_SWA, bool TILED, bool SKIP_ONE = false, bool ONE_BAR = false, bool SPLIT_FAR = false, bool REL_STAGE = false>
 __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ r_cur,
@@ -6676,6 +6732,9 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
             fa2_smem + 2 * PF_FA2_KV_BLK * PF_FA2_STRIDE);
         auto s_r = reinterpret_cast<__nv_bfloat16 (*)[3][16]>(
             fa2_smem + 4 * PF_FA2_KV_BLK * PF_FA2_STRIDE);
+        auto s_proj = reinterpret_cast<__nv_bfloat16 (*)[128][24]>(
+            fa2_smem + 4 * PF_FA2_KV_BLK * PF_FA2_STRIDE + PF_FA2_Q_BLK * 3 * 16);
+        const int q_first = pos_base + blk_q_start;
 
         {
             int r_idx = threadIdx.x;
@@ -6708,6 +6767,9 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
         int buf = 0;
 
         pf_fa2_load_kv_async<IS_SWA>(s_k[buf], s_v[buf], k_cache, v_cache, TILED ? nullptr : block_table, kvh, cur_pg, cur_tb, cur_tl);
+        if constexpr (IS_SWA && REL_STAGE) {
+            pf_fa2_load_rel_proj_async(s_proj[buf], rel_proj_t, q_first - (TILED ? (k_start + cur_tb) : cur_tb) - 63);
+        }
         pf_fa2_cp_async_commit();
 
         if constexpr (ONE_BAR) {
@@ -6774,6 +6836,9 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
                 bool has_nxt = pf_fa2_advance_tile(nxt_pg, nxt_tb, nxt_tl, loop_start, local_end_max, p_last);
                 if (has_nxt) {
                     pf_fa2_load_kv_async<IS_SWA>(s_k[buf ^ 1], s_v[buf ^ 1], k_cache, v_cache, TILED ? nullptr : block_table, kvh, nxt_pg, nxt_tb, nxt_tl);
+                    if constexpr (IS_SWA && REL_STAGE) {
+                        pf_fa2_load_rel_proj_async(s_proj[buf ^ 1], rel_proj_t, q_first - (TILED ? (k_start + nxt_tb) : nxt_tb) - 63);
+                    }
                     pf_fa2_cp_async_commit();
                 }
                 if (warp_active) {
@@ -6781,11 +6846,12 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
                     if (t_base <= (pos_base + min(M - 1, m_base + 15)) &&
                         (!IS_SWA || (t_base + cur_tl - 1) > (pos_base + m_base - 1024))) {
                         if constexpr (IS_SWA) {
-                            pf_fa2_compute_tile_tc<true, SKIP_ONE, false, true>(
+                            pf_fa2_compute_tile_tc<true, SKIP_ONE, false, true, REL_STAGE>(
                                 q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
                                 m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
                                 cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
-                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane,
+                                REL_STAGE ? s_proj[buf] : nullptr, REL_STAGE ? (q_first - t_base - 63) : 0);
                         } else {
                             pf_fa2_compute_tile_tc<false, SKIP_ONE>(
                                 q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
@@ -6920,6 +6986,32 @@ static void pf_fa2_ensure_smem() {
     }
 }
 
+static bool pf_fa2_swa_rel_stage_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_PF_FA2_SWA_REL_STAGE");
+        return (env && env[0] == '1' && env[1] == '\0');
+    }();
+    return en;
+}
+
+static bool pf_fa2_ensure_swa_rel_smem() {
+    static std::atomic<int> state{0};
+    int cur = state.load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
+    cudaError_t e = cudaFuncSetAttribute(
+        pf_causal_attn_bf16_tc_fast_kernel<true, false, false, true, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(PF_FA2_SWA_REL_SMEM_BYTES));
+    if (e != cudaSuccess) {
+        fprintf(stderr, "[WARN] pf_fa2_swa_rel_stage cudaFuncSetAttribute failed: %s\n", cudaGetErrorString(e));
+        cudaGetLastError();
+        state.store(-1, std::memory_order_release);
+        return false;
+    }
+    state.store(1, std::memory_order_release);
+    return true;
+}
+
 void launch_pf_attn_bf16(
     const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
     const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
@@ -6934,7 +7026,11 @@ void launch_pf_attn_bf16(
         pf_fa2_ensure_smem();
         const bool one_bar = pf_fa2_1bar_enabled();
         if (is_swa) {
-            if (one_bar) {
+            if (one_bar && pf_fa2_swa_rel_stage_enabled() && pf_fa2_ensure_swa_rel_smem()) {
+                pf_causal_attn_bf16_tc_fast_kernel<true, false, false, true, false, true><<<grid, PF_FA2_THR, PF_FA2_SWA_REL_SMEM_BYTES, stream>>>(
+                    q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
+                    pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);
+            } else if (one_bar) {
                 pf_causal_attn_bf16_tc_fast_kernel<true, false, false, true><<<grid, PF_FA2_THR, PF_FA2_SMEM_BYTES, stream>>>(
                     q, r_cur, rel_proj_t, sinks, k_cache, v_cache, block_table,
                     pos_base, M, 0, 0, 1, 1, nullptr, nullptr, nullptr, out, gate);

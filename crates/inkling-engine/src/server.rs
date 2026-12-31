@@ -276,9 +276,9 @@ fn ms_spec_budget_c68() -> usize {
             return 0;
         }
         match raw {
-            24 | 28 | 32 => raw,
+            24 | 28 | 32 | 36 | 40 | 48 | 56 | 64 => raw,
             _ => {
-                eprintln!("[WARN] INKLING_MS_BUDGET_C68={} unsupported (expected 24|28|32); disabling", raw);
+                eprintln!("[WARN] INKLING_MS_BUDGET_C68={} unsupported (expected 24|28|32|36|40|48|56|64); disabling", raw);
                 0
             }
         }
@@ -308,7 +308,7 @@ fn ms_spec_budget_c68_max_l() -> usize {
         std::env::var("INKLING_MS_BUDGET_C68_MAX_K")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map(|k| (k + 1).clamp(4, 8))
+            .map(|k| k.min(7) + 1)
             .unwrap_or(4)
     })
 }
@@ -395,6 +395,49 @@ fn parse_ms_spec_prefill_k(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(2)
         .min(7)
+}
+
+const MS_DP_R253D: usize = 4;
+
+fn ms_r253d_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("INKLING_MS_VERIFY_CURVE").as_deref() == Ok("r253d"))
+}
+
+fn ms_r253d_floor() -> usize {
+    static FLOOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("INKLING_MS_TOTAL_FLOOR")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(64)
+    })
+}
+
+/// R255: Opt-in zero-allocation cooldown policy for short C6-C8 (`legacy` = 2->3, `4_1` = 4->1, `off` = disabled).
+fn ms_zero_alloc_cd_mode() -> usize {
+    static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("INKLING_MS_ZERO_ALLOC_CD").ok().as_deref() {
+        Some("4_1") => 1,
+        Some("off") => 2,
+        _ => 0,
+    })
+}
+
+/// R255 (Astra C3 W3): Short-context C6-C8 measured MT4+MB2+G4 verify+commit curve (eliminates fake 22->23 & 31->32 cliffs).
+#[inline]
+fn ms_r253d_verify_commit_ms(t: usize) -> f64 {
+    let x = t.clamp(1, 64) as f64;
+    let verify = match t {
+        0..=8 => ms_spec_est_verify_ms(t, false),
+        9..=15 => 48.5 + (x - 8.0) * 2.5,
+        16..=28 => 68.5 + (x - 16.0) * (27.9 / 12.0),
+        29..=42 => 96.4 + (x - 28.0) * (25.0 / 14.0),
+        _ => 121.4 + (x - 42.0) * (30.5 / 14.0),
+    };
+    let commit = 0.50 + 0.042 * x;
+    verify + commit
 }
 
 /// Estimated GB10 multi-seq speculative verify + commit wall time (ms) for total ragged rows `t_total`.
@@ -683,16 +726,26 @@ fn allocate_ms_spec_lengths_bounded(
         dp = next;
     }
 
+    let first_t = if mode == MS_DP_R253D {
+        let feasible = caps.iter().sum::<usize>().min(max_t);
+        ms_r253d_floor().max(min_sum).min(feasible)
+    } else {
+        min_sum
+    };
     let mut best_tps = f64::NEG_INFINITY;
-    let mut best_t = min_sum;
+    let mut best_t = first_t;
     let mut best_g = 0usize;
-    for t in min_sum..=max_t {
+    for t in first_t..=max_t {
         for gt4 in 0..2usize {
             let exp_acc = dp[t][gt4];
             if !exp_acc.is_finite() {
                 continue;
             }
-            let prior_v = ms_spec_est_verify_ms(t, gt4 != 0);
+            let prior_v = if mode == MS_DP_R253D {
+                ms_r253d_verify_commit_ms(t)
+            } else {
+                ms_spec_est_verify_ms(t, gt4 != 0)
+            };
             let est_v = lat_tracker
                 .map(|lt| lt.estimate(t, gt4 != 0, prior_v))
                 .unwrap_or(prior_v);
@@ -2352,7 +2405,46 @@ fn engine_worker(
                 }
 
                 let shared16 = ms_spec_shared16_mode();
-                let chosen_ls = if use_budget_c68 {
+                let short_fit = ms_r253d_enabled()
+                    && adaptive_spec
+                    && prefilling.is_empty()
+                    && shared16 == 0
+                    && (6..=8).contains(&b)
+                    && step_items.iter().all(|it| it.pos < 4096)
+                    && (budget_c68 == 0 || (use_budget_c68 && ms_spec_budget_c68_mode() == 2));
+                let measured_draft_cost = if neural_calls == 0 {
+                    0.0
+                } else if batch_draft && (4..=8).contains(&neural_calls) {
+                    let prior = [0.0, 2.6, 3.9, 4.8, 5.74, 6.79, 7.52, 8.31, 8.60][neural_calls];
+                    if ms_prof_draft_ms.is_finite() && ms_prof_draft_ms > 0.0 {
+                        ms_prof_draft_ms.clamp(prior * 0.75, prior * 1.35)
+                    } else {
+                        prior
+                    }
+                } else {
+                    draft_cost_ms
+                };
+                let chosen_ls = if short_fit {
+                    let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
+                    let caps: Vec<usize> = cands
+                        .iter()
+                        .map(|c| {
+                            let n = c.surv.iter().take_while(|p| p.is_finite() && **p > 0.0).count();
+                            c.avail_l.min(n + 1)
+                        })
+                        .collect();
+                    allocate_ms_spec_lengths_bounded(
+                        &caps,
+                        &surv_refs,
+                        measured_draft_cost,
+                        ms_lat_tracker.as_ref(),
+                        MS_DP_R253D,
+                        if use_budget_c68 { budget_c68 } else { 64 },
+                        if use_budget_c68 { c68_max_l } else { 8 },
+                        1,
+                        false,
+                    )
+                } else if use_budget_c68 {
                     let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
                     let c68_mode = ms_spec_budget_c68_mode();
                     allocate_ms_spec_lengths_bounded(
@@ -2651,12 +2743,19 @@ fn engine_worker(
                             item.dflash_cooldown = 0;
                         }
                     } else if attempted_neural_vec[i] {
-                        // R223/Astra P2#5: Repeatedly paying for neural drafts allocated 0 spec rows
-                        // triggers bounded cooldown without distorting verified acceptance EMA.
-                        item.dflash_zero_alloc_streak = item.dflash_zero_alloc_streak.saturating_add(1);
-                        if item.dflash_zero_alloc_streak >= 2 {
-                            item.dflash_cooldown = 3;
+                        // R223/Astra P2#5 + R255: Opt-in short C6-C8 zero-alloc cooldown control.
+                        let short_c68 = (6..=8).contains(&b) && prefilling.is_empty() && item.pos < 4096;
+                        let cd_mode = if short_c68 { ms_zero_alloc_cd_mode() } else { 0 };
+                        if cd_mode == 2 {
                             item.dflash_zero_alloc_streak = 0;
+                            item.dflash_cooldown = 0;
+                        } else {
+                            item.dflash_zero_alloc_streak = item.dflash_zero_alloc_streak.saturating_add(1);
+                            let (trigger, cd_steps) = if cd_mode == 1 { (4u8, 1u8) } else { (2u8, 3u8) };
+                            if item.dflash_zero_alloc_streak >= trigger {
+                                item.dflash_cooldown = cd_steps;
+                                item.dflash_zero_alloc_streak = 0;
+                            }
                         }
                     }
                     let commit_n = if finished || item.client_closed.load(Ordering::Acquire) {
