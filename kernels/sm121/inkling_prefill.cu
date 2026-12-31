@@ -1416,6 +1416,7 @@ __global__ void pf_reduce_slots_to_bf16_kernel(
 //   - Writes only last min(M, 3) rows (guarded r >= 3) into tail_bf16 for race-free state update.
 //   - SMEM = 131*128*2 (z) + 131*8*4 (sw) = 37,728 bytes.
 // ---------------------------------------------------------------------------
+template<bool VEC_RES>
 __global__ void pf_fused_moe_reduce_sconv4_res_kernel(
     const __nv_bfloat16* __restrict__ y_slots, // [M * 8, 2304]
     const float* __restrict__ top8_w,          // [M, 8]
@@ -1503,15 +1504,34 @@ __global__ void pf_fused_moe_reduce_sconv4_res_kernel(
         }
         for (int r = begin; r < end; ++r) {
             size_t row_off = (size_t)(m0 + r) * PF_HIDDEN + ch_base;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float x3 = __bfloat162float(z[r + 3][lane * 4 + j]);
-                float y = h0[j] * w0[j] + h1[j] * w1[j] + h2[j] * w2[j] + x3 * w3[j];
-                float rounded = __bfloat162float(__float2bfloat16((x3 + y) * inv_s5));
-                res_cur_f32[row_off + j] = res_cur_f32[row_off + j] + rounded;
-                h0[j] = h1[j];
-                h1[j] = h2[j];
-                h2[j] = x3;
+            if constexpr (VEC_RES) {
+                float4 residual = *reinterpret_cast<const float4*>(res_cur_f32 + row_off);
+                float rounded[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float x3 = __bfloat162float(z[r + 3][lane * 4 + j]);
+                    float y = h0[j] * w0[j] + h1[j] * w1[j] + h2[j] * w2[j] + x3 * w3[j];
+                    rounded[j] = __bfloat162float(__float2bfloat16((x3 + y) * inv_s5));
+                    h0[j] = h1[j];
+                    h1[j] = h2[j];
+                    h2[j] = x3;
+                }
+                residual.x = residual.x + rounded[0];
+                residual.y = residual.y + rounded[1];
+                residual.z = residual.z + rounded[2];
+                residual.w = residual.w + rounded[3];
+                *reinterpret_cast<float4*>(res_cur_f32 + row_off) = residual;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float x3 = __bfloat162float(z[r + 3][lane * 4 + j]);
+                    float y = h0[j] * w0[j] + h1[j] * w1[j] + h2[j] * w2[j] + x3 * w3[j];
+                    float rounded = __bfloat162float(__float2bfloat16((x3 + y) * inv_s5));
+                    res_cur_f32[row_off + j] = res_cur_f32[row_off + j] + rounded;
+                    h0[j] = h1[j];
+                    h1[j] = h2[j];
+                    h2[j] = x3;
+                }
             }
         }
     }
@@ -7776,9 +7796,18 @@ void launch_pf_fused_moe_reduce_sconv4_res(
     int M, float inv_sqrt_scale, cudaStream_t stream
 ) {
     if (M <= 0) return;
+    static const bool vec_res = []() {
+        const char* ev = getenv("INKLING_PF_SCONV4_VEC");
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
+    }();
     dim3 grid(PF_HIDDEN / 128, (M + 127) / 128);
-    pf_fused_moe_reduce_sconv4_res_kernel<<<grid, 256, 0, stream>>>(
-        y_slots, top8_w, w_stat, state, tail_bf16, res_cur_f32, M, inv_sqrt_scale);
+    if (vec_res) {
+        pf_fused_moe_reduce_sconv4_res_kernel<true><<<grid, 256, 0, stream>>>(
+            y_slots, top8_w, w_stat, state, tail_bf16, res_cur_f32, M, inv_sqrt_scale);
+    } else {
+        pf_fused_moe_reduce_sconv4_res_kernel<false><<<grid, 256, 0, stream>>>(
+            y_slots, top8_w, w_stat, state, tail_bf16, res_cur_f32, M, inv_sqrt_scale);
+    }
     pf_sconv4_update_state_kernel<<<(PF_HIDDEN + 255) / 256, 256, 0, stream>>>(
         tail_bf16, state, M, PF_HIDDEN);
 }
