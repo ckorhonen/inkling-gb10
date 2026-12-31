@@ -5257,7 +5257,7 @@ pub fn load_dflash2_v5(
                         }
                     }
                     // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in greedy-only BatchSamMatcher.
-                    // Only replace the full draft when SAM actually produces an extension beyond conf_l (P2-R02).
+                    // Replace trailing low-confidence slots when SAM extends past conf_l (P2-R02).
                     if bsam.enabled && b <= 8 {
                         let max_total = if b <= 4 { 32usize } else { 64usize };
                         let mut cur_total: usize = seg_lens.iter().sum();
@@ -5275,12 +5275,12 @@ pub fn load_dflash2_v5(
                                 bsam.max_k,
                                 bsam.max_pos,
                             ) {
-                                if merged.len() > seg_lens[idx] || merged.len() > conf_l {
+                                if merged.len() > conf_l {
                                     let old_l = seg_lens[idx];
                                     let base_total = cur_total.saturating_sub(old_l);
                                     let room = max_total.saturating_sub(base_total);
                                     let new_l = merged.len().min(room).max(conf_l);
-                                    if new_l > old_l {
+                                    if new_l > conf_l && new_l <= max_l {
                                         seg_drafts[idx][..new_l].copy_from_slice(&merged[..new_l]);
                                         seg_lens[idx] = new_l;
                                         cur_total = base_total + new_l;

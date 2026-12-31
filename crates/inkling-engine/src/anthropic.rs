@@ -1283,7 +1283,7 @@ pub(crate) fn handle_messages(
         ) {
             Ok(res) => {
                 let raw_text = meta.tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                let (rc, text, tcs, matched_stop, _hit_marker) =
+                let (rc, text, tcs, matched_stop, hit_marker) =
                     crate::server::split_inkling_output_with_stop(
                         &raw_text,
                         false,
@@ -1335,7 +1335,7 @@ pub(crate) fn handle_messages(
                     }));
                 }
 
-                let stopped = res.hit_eos || raw_text.contains("<|content_model_end_sampling|>");
+                let stopped = res.hit_eos || hit_marker || raw_text.contains("<|content_model_end_sampling|>");
                 let stop_reason = if matched_stop.is_some() {
                     "stop_sequence"
                 } else if emitted_tools > 0 && stopped {

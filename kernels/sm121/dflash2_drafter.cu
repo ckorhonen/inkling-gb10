@@ -8341,14 +8341,14 @@ int dflash_set_recent_vocab(DFlashDrafterGpu* df, const int32_t* tokens_host, in
     memcpy(df->h_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
     cudaError_t e1 = cudaMemcpyAsync(df->d_recent_ids, df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     if (e1 != cudaSuccess) {
-        cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
+        (void)cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
         df->last_recent_n = -1;
         return -1;
     }
     *df->h_recent_n = out_n;
     cudaError_t e2 = cudaMemcpyAsync(df->d_recent_n, df->h_recent_n, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     if (e2 != cudaSuccess) {
-        cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
+        (void)cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
         df->last_recent_n = -1;
         return -1;
     }
@@ -8404,14 +8404,14 @@ int dflash_set_recent_vocab_slot(DFlashDrafterGpu* df, int seq_slot, const int32
     memcpy(h_dst, buf, D5_RECENT_CAP * sizeof(int32_t));
     cudaError_t e1 = cudaMemcpyAsync(d_dst, h_dst, D5_RECENT_CAP * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     if (e1 != cudaSuccess) {
-        cudaMemsetAsync(df->d_b_recent_n + seq_slot, 0, sizeof(int32_t), stream);
+        (void)cudaMemsetAsync(df->d_b_recent_n + seq_slot, 0, sizeof(int32_t), stream);
         df->last_b_recent_n[seq_slot] = -1;
         return -1;
     }
     df->h_b_recent_n[seq_slot] = out_n;
     cudaError_t e2 = cudaMemcpyAsync(df->d_b_recent_n + seq_slot, df->h_b_recent_n + seq_slot, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     if (e2 != cudaSuccess) {
-        cudaMemsetAsync(df->d_b_recent_n + seq_slot, 0, sizeof(int32_t), stream);
+        (void)cudaMemsetAsync(df->d_b_recent_n + seq_slot, 0, sizeof(int32_t), stream);
         df->last_b_recent_n[seq_slot] = -1;
         return -1;
     }

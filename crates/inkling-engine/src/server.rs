@@ -4420,22 +4420,25 @@ fn top_token_entry_bytes(tokenizer: &Tokenizer, tid: u32) -> (String, Vec<u8>) {
 }
 
 /// Phase-aware nonstreaming parser with stop matching applied ONLY to visible content (P1-R07).
+/// Delegates directly to `split_inkling_output_with_phase` when `stop_seqs` is empty so
+/// zero-stop responses remain byte-identical to prior releases (preserving `.trim()`).
 pub(crate) fn split_inkling_output_with_stop(
     raw_text: &str,
     ignore_eos: bool,
     start_in_text: bool,
     stop_seqs: &[String],
 ) -> (Option<String>, String, Vec<ParsedToolCall>, Option<String>, bool) {
+    if stop_seqs.is_empty() {
+        let (rc, c, tcs) = split_inkling_output_with_phase(raw_text, ignore_eos, start_in_text);
+        let hit_marker = !ignore_eos && raw_text.contains("<|content_model_end_sampling|>");
+        return (rc, c, tcs, None, hit_marker);
+    }
     let mut parser = if start_in_text {
         InklingStreamParser::new_in_text(ignore_eos)
     } else {
         InklingStreamParser::new(ignore_eos)
     };
-    let mut sm = if stop_seqs.is_empty() {
-        None
-    } else {
-        Some(StopMatcher::new(stop_seqs.to_vec()))
-    };
+    let mut sm = Some(StopMatcher::new(stop_seqs.to_vec()));
     let mut rc_acc = String::new();
     let mut vis_acc = String::new();
     let mut tcs_acc: Vec<ParsedToolCall> = Vec::new();
@@ -4473,8 +4476,13 @@ pub(crate) fn split_inkling_output_with_stop(
         }
     }
     let hit_marker = parser.hit_stop_marker();
-    let rc_opt = if rc_acc.is_empty() { None } else { Some(rc_acc) };
-    (rc_opt, vis_acc, tcs_acc, matched_stop, hit_marker)
+    let r_trim = rc_acc.trim().to_string();
+    let c_out = if start_in_text {
+        vis_acc
+    } else {
+        vis_acc.trim().to_string()
+    };
+    (if r_trim.is_empty() { None } else { Some(r_trim) }, c_out, tcs_acc, matched_stop, hit_marker)
 }
 
 fn truncate_logprobs_to_visible_bytes(lp_entries: &mut Vec<Value>, vis_len: usize) {
@@ -5888,7 +5896,7 @@ fn handle_client(
                 ) {
                     Ok(res) => {
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let (reasoning_content, text, raw_tcs, matched_stop_opt, _hit_marker) =
+                        let (reasoning_content, text, raw_tcs, matched_stop_opt, hit_marker) =
                             split_inkling_output_with_stop(&raw_text, req.ignore_eos, force_text_prefix, &stop_seqs);
                         let matched_stop = matched_stop_opt.is_some();
                         let mut tool_calls: Vec<ParsedToolCall> = raw_tcs
@@ -5931,7 +5939,7 @@ fn handle_client(
                         }
                         let stopped = matched_stop
                             || (!req.ignore_eos
-                                && (res.hit_eos || raw_text.contains("<|content_model_end_sampling|>")));
+                                && (res.hit_eos || hit_marker || raw_text.contains("<|content_model_end_sampling|>")));
                         let finish_reason = if stopped && emitted_tc > 0 && !matched_stop {
                             "tool_calls"
                         } else if stopped {
