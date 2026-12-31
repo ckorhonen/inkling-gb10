@@ -261,35 +261,106 @@ fn ms_spec_shared16_mode() -> usize {
     })
 }
 
-fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
-    static K_C2: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
-    static K_C4: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
-    static K_C6: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
-    static K_C8: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
-    let parse = |name: &str, def: usize| {
-        match std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()) {
-            Some(v) => (v.min(7), true),
-            None => (def, false),
+fn ms_spec_budget_c68() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var("INKLING_MS_BUDGET_C68")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if raw == 0 {
+            return 0;
         }
+        if ms_spec_shared16_mode() > 0 {
+            eprintln!("[WARN] INKLING_MS_BUDGET_C68={} ignored because INKLING_MS_SHARED16>0", raw);
+            return 0;
+        }
+        match raw {
+            24 | 28 | 32 => raw,
+            _ => {
+                eprintln!("[WARN] INKLING_MS_BUDGET_C68={} unsupported (expected 24|28|32); disabling", raw);
+                0
+            }
+        }
+    })
+}
+
+fn ms_spec_budget_c68_mode() -> usize {
+    static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("INKLING_MS_BUDGET_C68_MODE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+        {
+            2 => 2,
+            3 => 3,
+            _ => 1,
+        }
+    })
+}
+
+fn ms_spec_draft_k_info_with(
+    batch_size: usize,
+    raw_overrides: [Option<usize>; 4],
+    shared16: usize,
+    budget_c68: usize,
+    adaptive: bool,
+) -> (usize, bool) {
+    let bucket = if batch_size <= 2 {
+        0
+    } else if batch_size <= 4 {
+        1
+    } else if batch_size <= 6 {
+        2
+    } else {
+        3
+    };
+    if let Some(v) = raw_overrides[bucket] {
+        return (v.min(7), true);
+    }
+    let def = if batch_size <= 2 {
+        5usize
+    } else if batch_size <= 4 {
+        3usize
+    } else if batch_size == 5 || batch_size > 8 {
+        if shared16 > 0 && adaptive { 7usize } else { 0usize }
+    } else if budget_c68 > 0 && adaptive {
+        3usize
+    } else if shared16 > 0 && adaptive {
+        7usize
+    } else {
+        0usize
+    };
+    (def, false)
+}
+
+fn ms_spec_draft_k_info(batch_size: usize) -> (usize, bool) {
+    static K_C2: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static K_C4: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static K_C6: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static K_C8: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let parse_raw = |name: &str| {
+        std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(7))
     };
     // R226e: Empirical win from Arm A (with short_pf_streak batch admission):
     // C>=6 routes directly to CUDA-graphed forward_multi_seq (BATCH C=8 199.1 tok/s),
     // lifting HTTP Conc C=8 from 136.6 -> 148.4 tok/s (+8.7%) with 0-ULP parity.
     // R243: INKLING_MS_SHARED16=1/2 enables bounded T=16 unequal-width spec through C8 (adaptive only).
-    let def_hi = if ms_spec_shared16_mode() > 0 && ms_spec_adaptive_enabled() {
-        7usize
-    } else {
-        0usize
-    };
-    if batch_size <= 2 {
-        *K_C2.get_or_init(|| parse("INKLING_MS_SPEC_K_C2", 5))
-    } else if batch_size <= 4 {
-        *K_C4.get_or_init(|| parse("INKLING_MS_SPEC_K_C4", 3))
-    } else if batch_size <= 6 {
-        *K_C6.get_or_init(|| parse("INKLING_MS_SPEC_K_C6", def_hi))
-    } else {
-        *K_C8.get_or_init(|| parse("INKLING_MS_SPEC_K_C8", def_hi))
-    }
+    // R251: Cache raw overrides ONLY so B=5, B=6..=8, and B>8 never pollute each other's defaults.
+    let overrides = [
+        *K_C2.get_or_init(|| parse_raw("INKLING_MS_SPEC_K_C2")),
+        *K_C4.get_or_init(|| parse_raw("INKLING_MS_SPEC_K_C4")),
+        *K_C6.get_or_init(|| parse_raw("INKLING_MS_SPEC_K_C6")),
+        *K_C8.get_or_init(|| parse_raw("INKLING_MS_SPEC_K_C8")),
+    ];
+    ms_spec_draft_k_info_with(
+        batch_size,
+        overrides,
+        ms_spec_shared16_mode(),
+        ms_spec_budget_c68(),
+        ms_spec_adaptive_enabled(),
+    )
 }
 
 fn ms_spec_adaptive_enabled() -> bool {
@@ -437,34 +508,38 @@ fn allocate_ms_spec_lengths_online(
     lens
 }
 
-/// R243: Bounded T=16 shared-budget unequal-width verifier allocator for C2..=C8.
-/// Mode 1: top-survival marginal greedy fill up to `MAX_T=16` (Ferguson `compact_rows`-style)
-/// with `floor = 2` for `B <= 4` and `floor = 1` for `B >= 5`.
-/// Mode 2: exact DP constrained to `total <= 16` and same per-owner floor.
-fn allocate_ms_spec_lengths_shared16(
+/// R243/R251: Parameterized bounded shared-budget unequal-width verifier allocator.
+/// Mode 1: frontier max-heap greedy fill up to `max_t` (with per-owner `min_floor` & `max_per_seq`).
+/// Mode 2: exact DP constrained to `total <= max_t` and same per-owner bounds.
+fn allocate_ms_spec_lengths_bounded(
     max_l: &[usize],
     surv: &[&[f64]],
     draft_cost_ms: f64,
     lat_tracker: Option<&crate::online_budget::MultiSeqLatencyTracker>,
     mode: usize,
+    max_t: usize,
+    max_per_seq: usize,
+    min_floor: usize,
+    floor_only_on_invalid: bool,
 ) -> Vec<usize> {
     let b = max_l.len();
     if b == 0 {
         return Vec::new();
     }
-    const MAX_T: usize = 16;
-    if b > MAX_T {
+    let max_t = max_t.min(64);
+    if b > max_t {
         return vec![1usize; b];
     }
-    let caps: Vec<usize> = max_l.iter().map(|&m| m.clamp(1, 8)).collect();
-    let min_floor = if b <= 4 { 2usize } else { 1usize };
+    let max_per_seq = max_per_seq.clamp(1, 8);
+    let min_floor = min_floor.clamp(1, max_per_seq);
+    let caps: Vec<usize> = max_l.iter().map(|&m| m.clamp(1, max_per_seq)).collect();
 
     if mode == 1 {
         let mut lens: Vec<usize> = caps.iter().map(|&c| c.min(min_floor)).collect();
         let mut used: usize = lens.iter().sum();
-        if used > MAX_T {
+        if used > max_t {
             for l in lens.iter_mut().rev() {
-                while used > MAX_T && *l > 1 {
+                while used > max_t && *l > 1 {
                     *l -= 1;
                     used -= 1;
                 }
@@ -485,7 +560,10 @@ fn allocate_ms_spec_lengths_shared16(
             }
         }
         if !any_valid {
-            let mut rem = MAX_T - used;
+            if floor_only_on_invalid {
+                return lens;
+            }
+            let mut rem = max_t - used;
             while rem > 0 {
                 let mut progressed = false;
                 for i in 0..b {
@@ -500,7 +578,7 @@ fn allocate_ms_spec_lengths_shared16(
             }
             return lens;
         }
-        while used < MAX_T {
+        while used < max_t {
             let Some((_, std::cmp::Reverse(i))) = heap.pop() else {
                 break;
             };
@@ -520,20 +598,20 @@ fn allocate_ms_spec_lengths_shared16(
 
     let mins: Vec<usize> = caps.iter().map(|&c| c.min(min_floor)).collect();
     let min_sum: usize = mins.iter().sum();
-    if min_sum > MAX_T {
+    if min_sum > max_t {
         return mins;
     }
-    let mut dp = [[f64::NEG_INFINITY; 2]; MAX_T + 1];
+    let mut dp = vec![[f64::NEG_INFINITY; 2]; max_t + 1];
     dp[0][0] = 0.0;
-    let mut choice = vec![[[0u8; 2]; MAX_T + 1]; b];
-    let mut prev_gt4 = vec![[[0u8; 2]; MAX_T + 1]; b];
+    let mut choice = vec![vec![[0u8; 2]; max_t + 1]; b];
+    let mut prev_gt4 = vec![vec![[0u8; 2]; max_t + 1]; b];
     let mut rem_mins = vec![0usize; b];
     for i in (0..b).rev() {
         rem_mins[i] = if i + 1 < b { rem_mins[i + 1] + mins[i + 1] } else { 0 };
     }
 
     for i in 0..b {
-        let mut next = [[f64::NEG_INFINITY; 2]; MAX_T + 1];
+        let mut next = vec![[f64::NEG_INFINITY; 2]; max_t + 1];
         let cap_i = caps[i];
         let lo_i = mins[i];
         let mut gain = [0.0f64; 9];
@@ -544,13 +622,13 @@ fn allocate_ms_spec_lengths_shared16(
             gain[l] = gain[l - 1] + sv;
         }
         let rem_min = rem_mins[i];
-        for t in 0..=(MAX_T - rem_min) {
+        for t in 0..=(max_t - rem_min) {
             for gt4 in 0..2usize {
                 let cur = dp[t][gt4];
                 if !cur.is_finite() {
                     continue;
                 }
-                let hi = cap_i.min(MAX_T - rem_min - t);
+                let hi = cap_i.min(max_t - rem_min - t);
                 for l in lo_i..=hi {
                     let nt = t + l;
                     let ng = if gt4 != 0 || l > 4 { 1 } else { 0 };
@@ -569,7 +647,7 @@ fn allocate_ms_spec_lengths_shared16(
     let mut best_tps = f64::NEG_INFINITY;
     let mut best_t = min_sum;
     let mut best_g = 0usize;
-    for t in min_sum..=MAX_T {
+    for t in min_sum..=max_t {
         for gt4 in 0..2usize {
             let exp_acc = dp[t][gt4];
             if !exp_acc.is_finite() {
@@ -602,6 +680,18 @@ fn allocate_ms_spec_lengths_shared16(
         g = pg;
     }
     lens
+}
+
+/// R243: Bounded T=16 shared-budget unequal-width verifier allocator for C2..=C8.
+fn allocate_ms_spec_lengths_shared16(
+    max_l: &[usize],
+    surv: &[&[f64]],
+    draft_cost_ms: f64,
+    lat_tracker: Option<&crate::online_budget::MultiSeqLatencyTracker>,
+    mode: usize,
+) -> Vec<usize> {
+    let min_floor = if max_l.len() <= 4 { 2usize } else { 1usize };
+    allocate_ms_spec_lengths_bounded(max_l, surv, draft_cost_ms, lat_tracker, mode, 16, 8, min_floor, false)
 }
 
 /// Convert raw DFlash2 per-position probs/margins into calibrated prefix survival probabilities `S(1..=k)`.
@@ -2012,30 +2102,49 @@ fn engine_worker(
         // R222: Batched Linear Speculative Decoding (C >= 1) via ragged shared-KV verify + accepted-only commit!
         // Bypass to un-speculated forward_multi_seq when ms_spec_draft_k(B) == 0 (empirically faster at C >= 6
         // until batched multi-seq drafting removes sequential drafter overhead).
-        // R223/Astra P2#7: Compute effective speculative cap BEFORE dispatch so explicit
-        // INKLING_MS_SPEC_PREFILL_K and INKLING_MS_SPEC_K_C* overrides are always honored.
-        let (eff_base_k, _eff_k_explicit) = if prefilling.is_empty() {
-            ms_spec_draft_k_info(active.len())
-        } else {
-            (ms_spec_prefill_k(), true)
-        };
-        if !defer_decode_for_short_pf && !active.is_empty() && use_ms_spec && eff_base_k > 0 {
-            let mut step_items: Vec<ActiveSeq> = Vec::with_capacity(active.len());
+        // R251: Drain closed clients BEFORE computing active.len(), eff_base_k, and use_budget_c68.
+        if !defer_decode_for_short_pf && !active.is_empty() {
+            let mut kept: Vec<ActiveSeq> = Vec::with_capacity(active.len());
             for item in active.drain(..) {
                 if item.client_closed.load(Ordering::Acquire) {
                     let _ = sched.finish_sequence(item.seq_id);
                     continue;
                 }
-                step_items.push(item);
+                kept.push(item);
             }
+            active = kept;
+        }
+        // R223/Astra P2#7: Compute effective speculative cap BEFORE dispatch so explicit
+        // INKLING_MS_SPEC_PREFILL_K and INKLING_MS_SPEC_K_C* overrides are always honored.
+        let adaptive_spec = ms_spec_adaptive_enabled();
+        let budget_c68 = ms_spec_budget_c68();
+        let (raw_base_k, eff_k_explicit) = if prefilling.is_empty() {
+            ms_spec_draft_k_info(active.len())
+        } else {
+            (ms_spec_prefill_k(), true)
+        };
+        let use_budget_c68 = budget_c68 > 0
+            && adaptive_spec
+            && prefilling.is_empty()
+            && !eff_k_explicit
+            && (6..=8).contains(&active.len())
+            && active.iter().all(|it| it.pos < 4096)
+            && active.iter().any(|it| it.dflash_valid);
+        let eff_base_k = if budget_c68 > 0
+            && prefilling.is_empty()
+            && !eff_k_explicit
+            && (6..=8).contains(&active.len())
+            && !use_budget_c68
+        {
+            0usize
+        } else {
+            raw_base_k
+        };
+        if !defer_decode_for_short_pf && !active.is_empty() && use_ms_spec && eff_base_k > 0 {
+            let mut step_items: Vec<ActiveSeq> = active.drain(..).collect();
             if !step_items.is_empty() {
                 let b = step_items.len();
-                let adaptive_spec = ms_spec_adaptive_enabled();
-                let (base_k, k_is_explicit) = if prefilling.is_empty() {
-                    ms_spec_draft_k_info(b)
-                } else {
-                    (ms_spec_prefill_k(), true)
-                };
+                let (base_k, k_is_explicit) = (eff_base_k, eff_k_explicit);
                 // R223: Two-phase collect-then-allocate across all B sequences.
                 struct CandDraft {
                     tokens: [u32; 8],
@@ -2052,14 +2161,15 @@ fn engine_worker(
 
                 for (i, item) in step_items.iter_mut().enumerate() {
                     let tokens_left = item.max_tokens.saturating_sub(item.out.len()).max(1);
-                    let reserve_rest = b - 1 - i;
-                    let max_t_here = 64usize.saturating_sub(i + reserve_rest).max(1);
-                    let max_k_cap = if adaptive_spec && prefilling.is_empty() && !k_is_explicit {
+                    let max_per_seq = if use_budget_c68 { 4usize } else { 8usize };
+                    let max_k_cap = if use_budget_c68 {
+                        3usize
+                    } else if adaptive_spec && prefilling.is_empty() && !k_is_explicit {
                         base_k.max(if b <= 4 || ms_spec_shared16_mode() > 0 { 7 } else { base_k })
                     } else {
                         base_k
                     };
-                    let desired_l = (1 + max_k_cap).min(tokens_left).min(max_t_here).min(8);
+                    let desired_l = (1 + max_k_cap).min(tokens_left).min(max_per_seq);
                     let max_l = ms_spec_max_l_for_pos(item.pos, desired_l, max_kv_toks);
 
                     let mut cand = CandDraft {
@@ -2182,7 +2292,21 @@ fn engine_worker(
                 }
 
                 let shared16 = ms_spec_shared16_mode();
-                let chosen_ls = if adaptive_spec && prefilling.is_empty() && b >= 1 {
+                let chosen_ls = if use_budget_c68 {
+                    let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
+                    let c68_mode = ms_spec_budget_c68_mode();
+                    allocate_ms_spec_lengths_bounded(
+                        &max_ls,
+                        &surv_refs,
+                        draft_cost_ms,
+                        ms_lat_tracker.as_ref(),
+                        if c68_mode == 2 { 2 } else { 1 },
+                        budget_c68,
+                        4,
+                        1,
+                        c68_mode == 3,
+                    )
+                } else if adaptive_spec && prefilling.is_empty() && b >= 1 {
                     let surv_refs: Vec<&[f64]> = cands.iter().map(|c| &c.surv[..]).collect();
                     static LONG_DP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let long_dp = *LONG_DP.get_or_init(|| std::env::var("INKLING_MS_LONG_DP").ok().as_deref() != Some("0"));
@@ -2265,7 +2389,20 @@ fn engine_worker(
                     max_ls.clone()
                 };
 
-                let mut toks: Vec<u32> = Vec::with_capacity(64);
+                // R251: Pre-copy & pre-FFI invariant checks with verified direct fallback before mutation.
+                let step_max_t = if use_budget_c68 {
+                    budget_c68
+                } else if shared16 > 0 && adaptive_spec && prefilling.is_empty() && b >= 2 {
+                    16usize
+                } else {
+                    64usize
+                };
+                let step_max_per_seq = if use_budget_c68 { 4usize } else { 8usize };
+                let pre_copy_ok = chosen_ls.len() == b
+                    && chosen_ls.iter().zip(cands.iter()).all(|(&l, c)| l >= 1 && l <= c.avail_l && l <= step_max_per_seq)
+                    && chosen_ls.iter().sum::<usize>() <= step_max_t;
+
+                let mut toks: Vec<u32> = Vec::with_capacity(step_max_t);
                 let mut sslots: Vec<i32> = Vec::with_capacity(b);
                 let mut seg_starts: Vec<usize> = Vec::with_capacity(b);
                 let mut seg_lens: Vec<usize> = Vec::with_capacity(b);
@@ -2273,17 +2410,120 @@ fn engine_worker(
                 let mut aslots: Vec<i32> = Vec::with_capacity(b);
                 let mut attempted_neural_vec: Vec<bool> = Vec::with_capacity(b);
                 let mut verified_neural_vec: Vec<bool> = Vec::with_capacity(b);
-                for (i, item) in step_items.iter().enumerate() {
-                    let seg_start = toks.len();
-                    let seg_len = chosen_ls[i].clamp(1, cands[i].avail_l).min(64usize.saturating_sub(toks.len() + (b - 1 - i)));
-                    toks.extend_from_slice(&cands[i].tokens[..seg_len]);
-                    sslots.push(item.seq_slot);
-                    seg_starts.push(seg_start);
-                    seg_lens.push(seg_len);
-                    pos_bases.push(item.pos);
-                    aslots.push(item.adapter_slot);
-                    attempted_neural_vec.push(cands[i].used_neural);
-                    verified_neural_vec.push(cands[i].used_neural && seg_len > 1);
+                let mut pre_ffi_ok = pre_copy_ok;
+                if pre_copy_ok {
+                    let mut expected_off = 0usize;
+                    for (i, item) in step_items.iter().enumerate() {
+                        let seg_start = toks.len();
+                        let seg_len = chosen_ls[i];
+                        if seg_start != expected_off || seg_start + seg_len > step_max_t {
+                            pre_ffi_ok = false;
+                            break;
+                        }
+                        toks.extend_from_slice(&cands[i].tokens[..seg_len]);
+                        sslots.push(item.seq_slot);
+                        seg_starts.push(seg_start);
+                        seg_lens.push(seg_len);
+                        pos_bases.push(item.pos);
+                        aslots.push(item.adapter_slot);
+                        attempted_neural_vec.push(cands[i].used_neural);
+                        verified_neural_vec.push(cands[i].used_neural && seg_len > 1);
+                        expected_off += seg_len;
+                    }
+                    if toks.len() > step_max_t || toks.len() != seg_lens.iter().sum::<usize>() {
+                        pre_ffi_ok = false;
+                    }
+                }
+                if !pre_ffi_ok {
+                    eprintln!(
+                        "[WARN] ms_spec plan invariant failed (B={} max_t={} chosen={:?}); falling back to direct forward_multi_seq",
+                        b, step_max_t, chosen_ls
+                    );
+                    let mut d_toks = Vec::with_capacity(b);
+                    let mut d_sslots = Vec::with_capacity(b);
+                    let mut d_pos = Vec::with_capacity(b);
+                    let mut d_aslots = Vec::with_capacity(b);
+                    let mut d_items = Vec::with_capacity(b);
+                    for item in step_items {
+                        let old_pages = sched.kv.get_sequence(item.seq_id).unwrap().global_blocks.len();
+                        match sched.append_tokens(item.seq_id, item.adapter_id, 1) {
+                            Ok(updated) => {
+                                if updated.len() > old_pages {
+                                    let pvec = updated.to_vec();
+                                    if let Err(e) = rt.gpu.set_seq_block_table(item.seq_slot, &pvec) {
+                                        let _ = sched.finish_sequence(item.seq_id);
+                                        let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
+                                        continue;
+                                    }
+                                }
+                                d_toks.push(item.next_tok);
+                                d_sslots.push(item.seq_slot);
+                                d_pos.push(item.pos);
+                                d_aslots.push(item.adapter_slot);
+                                d_items.push(item);
+                            }
+                            Err(e) => {
+                                let _ = sched.finish_sequence(item.seq_id);
+                                let _ = item.event_tx.send(GenEvent::Error(e.to_string()));
+                            }
+                        }
+                    }
+                    if !d_items.is_empty() {
+                        let mut d_argmax = vec![0u32; d_items.len()];
+                        if let Err(e) = rt.gpu.forward_multi_seq(&d_toks, &d_sslots, &d_pos, &d_aslots, true, Some(&mut d_argmax)) {
+                            let msg = e.to_string();
+                            for item in d_items {
+                                let _ = sched.finish_sequence(item.seq_id);
+                                let _ = item.event_tx.send(GenEvent::Error(msg.clone()));
+                            }
+                            abort_all(&mut sched, &mut prefilling, &mut active, &msg);
+                            if let Err(re) = rt.gpu.reset_kv() {
+                                eprintln!("[WORKER] FATAL: reset_kv failed after fallback decode error: {}", re);
+                                return;
+                            }
+                            sched.reset_if_empty();
+                            continue;
+                        }
+                        for (i, mut item) in d_items.into_iter().enumerate() {
+                            let tok = d_argmax[i];
+                            item.out.push(tok);
+                            item.history.push(tok);
+                            item.dflash_valid = false;
+                            item.pos += 1;
+                            item.next_tok = tok;
+                            if !item.ignore_eos && tok == eos {
+                                item.hit_eos = true;
+                            }
+                            let send_ok = !item.client_closed.load(Ordering::Acquire)
+                                && item.event_tx.send(GenEvent::Tokens(vec![tok])).is_ok();
+                            if !send_ok {
+                                let _ = sched.finish_sequence(item.seq_id);
+                                continue;
+                            }
+                            if item.out.len() >= item.max_tokens || item.hit_eos {
+                                let dec_s = item.t_dec.elapsed().as_secs_f64().max(1e-6);
+                                let post_toks = item.out.len().saturating_sub(item.first_emitted);
+                                let decode_tps = post_toks as f64 / dec_s;
+                                let _ = sched.finish_sequence(item.seq_id);
+                                let _ = item.event_tx.send(GenEvent::Done(StreamGenResult {
+                                    generated_tokens: item.out,
+                                    ttft_ms: item.ttft_ms,
+                                    decode_tps,
+                                    mean_accept_len: None,
+                                    mean_verify_m: None,
+                                    sam_hits: 0,
+                                    ext_hits: 0,
+                                    mean_draft_ms: 0.0,
+                                    mean_verify_ms: 0.0,
+                                    cached_prompt_tokens: item.cached_prompt_tokens,
+                                    hit_eos: item.hit_eos,
+                                }));
+                            } else {
+                                active.push(item);
+                            }
+                        }
+                    }
+                    continue;
                 }
 
                 let t_total = toks.len();
@@ -2609,8 +2849,11 @@ fn engine_worker(
                     toks.extend_from_slice(&pf.prompt_ids[..sl]);
                     batch_pfs.push(pf);
                 }
+                let post_b = active.len() + batch_cnt;
                 let want_short_dflash = use_ms_spec
-                    && (batch_cnt <= 4 || ms_spec_draft_k_info(batch_cnt).0 > 0);
+                    && (batch_cnt <= 4
+                        || ms_spec_draft_k_info(batch_cnt).0 > 0
+                        || ms_spec_draft_k_info(post_b).0 > 0);
                 let pf_res = rt.gpu.prefill_short_batch_ex(
                     &toks,
                     &sslots,
@@ -4704,5 +4947,46 @@ mod tests {
         let zsurv: Vec<&[f64]> = vec![&zeros; 8];
         let lz = super::allocate_ms_spec_lengths_shared16(&max8, &zsurv, 5.75, None, 1);
         assert_eq!(lz, vec![2usize; 8]);
+    }
+
+    #[test]
+    fn budget_c68_bounds_and_raw_override_separation() {
+        let hi: [f64; 7] = [0.95, 0.90, 0.80, 0.60, 0.40, 0.20, 0.10];
+        let lo: [f64; 7] = [0.10, 0.05, 0.02, 0.01, 0.0, 0.0, 0.0];
+        let nan_s: [f64; 7] = [f64::NAN; 7];
+        let max4_8 = [4usize; 8];
+        let surv8: Vec<&[f64]> = vec![&hi, &hi, &hi, &lo, &lo, &lo, &lo, &lo];
+        for budget in [24usize, 28usize, 32usize] {
+            for b in [6usize, 7usize, 8usize] {
+                let caps = vec![4usize; b];
+                let srefs: Vec<&[f64]> = surv8[..b].to_vec();
+                let g = super::allocate_ms_spec_lengths_bounded(&caps, &srefs, 5.75, None, 1, budget, 4, 1, false);
+                assert_eq!(g.len(), b);
+                assert!(g.iter().sum::<usize>() <= budget);
+                assert!(g.iter().all(|&x| (1..=4).contains(&x)));
+                let dp = super::allocate_ms_spec_lengths_bounded(&caps, &srefs, 5.75, None, 2, budget, 4, 1, false);
+                assert_eq!(dp.len(), b);
+                assert!(dp.iter().sum::<usize>() <= budget);
+                assert!(dp.iter().all(|&x| (1..=4).contains(&x)));
+            }
+        }
+        // Tails: max_l[i] == 1 must stay 1.
+        let tail_caps = [4usize, 1, 4, 1, 4, 4, 1, 4];
+        let lt = super::allocate_ms_spec_lengths_bounded(&tail_caps, &surv8, 5.75, None, 1, 24, 4, 1, false);
+        assert!(lt[1] == 1 && lt[3] == 1 && lt[6] == 1);
+        assert!(lt.iter().sum::<usize>() <= 24);
+        // Invalid / NaN survivals: mode 3 (floor-only) stays at floor 1.
+        let nrefs: Vec<&[f64]> = vec![&nan_s; 8];
+        let lf = super::allocate_ms_spec_lengths_bounded(&max4_8, &nrefs, 5.75, None, 1, 28, 4, 1, true);
+        assert_eq!(lf, vec![1usize; 8]);
+        let lr = super::allocate_ms_spec_lengths_bounded(&max4_8, &nrefs, 5.75, None, 1, 28, 4, 1, false);
+        assert_eq!(lr.iter().sum::<usize>(), 28);
+        // B=5 vs B=6..=8 vs B>8 separation when raw overrides are None.
+        let none4 = [None; 4];
+        assert_eq!(super::ms_spec_draft_k_info_with(5, none4, 0, 32, true), (0, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(6, none4, 0, 32, true), (3, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(8, none4, 0, 32, true), (3, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(9, none4, 0, 32, true), (0, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(6, none4, 0, 32, false), (0, false));
     }
 }

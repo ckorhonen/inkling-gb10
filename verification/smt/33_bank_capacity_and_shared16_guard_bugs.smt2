@@ -52,3 +52,31 @@
 ))
 (check-sat)
 (pop 1)
+
+; --- Scope 4: R251 BUDGET_C68 conflict guard & B=5/6..8/9 isolation (expected: unsat) ---
+(push 1)
+(declare-const s16 Int)
+(declare-const b68_raw Int)
+(declare-const B2 Int)
+(declare-const adap Bool)
+(declare-const expl Bool)
+(assert (and (>= s16 0) (<= s16 2)))
+(assert (or (= b68_raw 0) (= b68_raw 24) (= b68_raw 28) (= b68_raw 32)))
+(assert (and (>= B2 1) (<= B2 12)))
+; Conflicting SHARED16 > 0 disables BUDGET_C68
+(define-fun b68_eff () Int (ite (> s16 0) 0 b68_raw))
+(define-fun use_b68 () Bool
+  (and (> b68_eff 0) adap (not expl) (>= B2 6) (<= B2 8)))
+; Per-seq cap is 4 under BUDGET_C68, and ineligible B2 in [6,8] without s16 drops to 0 (direct)
+(define-fun max_l_seq () Int (ite use_b68 4 8))
+(assert (or
+    (and (> s16 0) (> b68_eff 0))
+    (and use_b68 (or (< B2 6) (> B2 8)))
+    (and use_b68 (not adap))
+    (and use_b68 expl)
+    (and use_b68 (> max_l_seq 4))
+    (and (> b68_eff 0) (<= B2 5) use_b68)
+    (and (> b68_eff 0) (>= B2 9) use_b68)
+))
+(check-sat)
+(pop 1)

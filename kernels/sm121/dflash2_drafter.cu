@@ -595,6 +595,7 @@ struct D5GraphEntry {
     const __nv_bfloat16* target_embed_norm;
     int g_splits;
     int s_splits;
+    int draft_pos;
 };
 
 struct DFlashFp8Linear {
@@ -4554,13 +4555,14 @@ __global__ void d5_gather_draft_hidden_batch_kernel(
     const __nv_bfloat16* __restrict__ src,
     __nv_bfloat16* __restrict__ dst_bf16,
     __half* __restrict__ dst_h,
-    int B
+    int B,
+    int draft_pos
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int row = blockIdx.y;
-    if (row >= B * D5_DRAFT_POS || i >= D5_HIDDEN) return;
-    int b = row / D5_DRAFT_POS;
-    int p = row % D5_DRAFT_POS;
+    if (row >= B * draft_pos || i >= D5_HIDDEN) return;
+    int b = row / draft_pos;
+    int p = row % draft_pos;
     __nv_bfloat16 v = src[(size_t)(b * D_BLOCK + 1 + p) * D5_HIDDEN + i];
     dst_bf16[(size_t)row * D5_HIDDEN + i] = v;
     if (dst_h) dst_h[(size_t)row * D5_HIDDEN + i] = __float2half(__bfloat162float(v));
@@ -4735,7 +4737,7 @@ __global__ __launch_bounds__(256, 2) void d5_hot_vocab_nvfp4_topk16_batch_stage1
 template <int MT>
 __global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
     const __half* __restrict__ x_h,
-    int B_act,
+    int MD,
     const uint8_t* __restrict__ hot_fp4,
     const uint8_t* __restrict__ hot_scale_blk,
     const float* __restrict__ hot_outer,
@@ -4751,7 +4753,7 @@ __global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
     int lane = threadIdx.x & 31;
     int g = lane >> 2;
     int t = lane & 3;
-    int MD = B_act * D5_DRAFT_POS;
+    if (MD > M_MAX) MD = M_MAX;
     int num_chunks = gridDim.x;
     int stride_rows = num_chunks * WARPS * 8;
     int n_blks = K >> 4;
@@ -4903,6 +4905,17 @@ __global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
     }
 }
 
+static int d5_head_trim_k_for_batch(const DFlashDrafterGpu* df, int B) {
+    static const int trim_k = []() {
+        const char* ev = getenv("INKLING_D5_HEAD_TRIM_K");
+        return (ev && ev[0] == '3' && ev[1] == '\0') ? 3 : 0;
+    }();
+    if (trim_k == 3 && B >= 6 && df->use_nvfp4 && d5_head_mma_enabled()) {
+        return 3;
+    }
+    return D5_DRAFT_POS;
+}
+
 __global__ void d5_select_step_f32_batch_kernel(
     D5DraftOutput* __restrict__ outs,
     const int32_t* __restrict__ top_ids,
@@ -4917,12 +4930,20 @@ __global__ void d5_select_step_f32_batch_kernel(
 ) {
     int b = blockIdx.x;
     D5DraftOutput* out = outs + b;
+    int32_t anchor = d_b_state[b].anchor_tok;
     d5_select_step_f32_body(
         out->tokens, &out->mean_margin, out->pos_probs, out->pos_margins,
         top_ids + (size_t)b * M * D5_SEL_TOPK,
         top_vals + (size_t)b * M * D5_SEL_TOPK,
         h_proj + (size_t)b * M * D5_SEL_RANK,
-        pred_cb, succ_cb, softcap, d_b_state[b].anchor_tok, M, vocab_valid, sel_scale);
+        pred_cb, succ_cb, softcap, anchor, M, vocab_valid, sel_scale);
+    if (threadIdx.x == 0) {
+        for (int p = M; p < D5_DRAFT_POS; ++p) {
+            out->tokens[p + 1] = anchor;
+            out->pos_probs[p] = 0.0f;
+            out->pos_margins[p] = 0.0f;
+        }
+    }
 }
 
 static void d5_emit_draft_batch_graph_body(
@@ -4936,7 +4957,8 @@ static void d5_emit_draft_batch_graph_body(
     bool do_kprof = false
 ) {
     int M_tot = B * D_BLOCK;
-    int MD_tot = B * D5_DRAFT_POS;
+    int draft_pos = d5_head_trim_k_for_batch(df, B);
+    int MD_tot = B * draft_pos;
     cudaEvent_t ev[6] = {};
     float attn_ms = 0.0f;
     if (do_kprof) {
@@ -5049,7 +5071,7 @@ static void d5_emit_draft_batch_graph_body(
     batch_rms_norm_f32_to_bf16_kernel<<<M_tot, 256, 0, stream>>>(
         df->b_cur, df->final_norm, df->b_norm, M_tot, D5_HIDDEN);
     d5_gather_draft_hidden_batch_kernel<<<dim3((D5_HIDDEN + 255) / 256, MD_tot), 256, 0, stream>>>(
-        df->b_norm, df->b_h_draft, df->use_nvfp4 ? df->b_h_draft_h : nullptr, B);
+        df->b_norm, df->b_h_draft, df->use_nvfp4 ? df->b_h_draft_h : nullptr, B, draft_pos);
     if (do_kprof) cudaEventRecord(ev[1], stream);
 
     if (df->use_nvfp4) {
@@ -5061,22 +5083,22 @@ static void d5_emit_draft_batch_graph_body(
             btile_a.store(btile, std::memory_order_relaxed);
         }
         if (d5_head_mma_enabled() && B >= 2) {
-            for (int b0 = 0; b0 < B; b0 += 4) {
-                int ch = (B - b0 < 4) ? (B - b0) : 4;
-                if (ch <= 2) {
+            for (int m0 = 0; m0 < MD_tot; m0 += 32) {
+                int ch_m = (MD_tot - m0 < 32) ? (MD_tot - m0) : 32;
+                if (ch_m <= 16) {
                     d5_hot_vocab_nvfp4_mma_stage1_kernel<1><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
-                        df->b_h_draft_h + (size_t)b0 * D5_DRAFT_POS * D5_HIDDEN, ch,
+                        df->b_h_draft_h + (size_t)m0 * D5_HIDDEN, ch_m,
                         df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
                         df->hot_vocab_n, D5_HIDDEN,
-                        df->b_topk_s1_vals + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK,
-                        df->b_topk_s1_ids + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+                        df->b_topk_s1_vals + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK,
+                        df->b_topk_s1_ids + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK);
                 } else {
                     d5_hot_vocab_nvfp4_mma_stage1_kernel<2><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
-                        df->b_h_draft_h + (size_t)b0 * D5_DRAFT_POS * D5_HIDDEN, ch,
+                        df->b_h_draft_h + (size_t)m0 * D5_HIDDEN, ch_m,
                         df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
                         df->hot_vocab_n, D5_HIDDEN,
-                        df->b_topk_s1_vals + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK,
-                        df->b_topk_s1_ids + (size_t)b0 * D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+                        df->b_topk_s1_vals + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK,
+                        df->b_topk_s1_ids + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK);
                 }
             }
         } else if (btile == 4 && B >= 3) {
@@ -5118,7 +5140,7 @@ static void d5_emit_draft_batch_graph_body(
     launch_dense_gemm_bf16(df->b_h_draft, df->v5_sel_hidden_proj, df->b_h_proj, MD_tot, D5_SEL_RANK, D5_HIDDEN, 1, stream);
     d5_select_step_f32_batch_kernel<<<B, 256, 0, stream>>>(
         df->d_b_out, df->b_topk_ids, df->b_topk_vals, df->b_h_proj,
-        df->v5_sel_pred_cb, df->v5_sel_succ_cb, df->v5_softcap, df->d_b_state, D5_DRAFT_POS, D_FULL_VOCAB, d5_sel_scale());
+        df->v5_sel_pred_cb, df->v5_sel_succ_cb, df->v5_softcap, df->d_b_state, draft_pos, D_FULL_VOCAB, d5_sel_scale());
     if (do_kprof) {
         cudaEventRecord(ev[3], stream);
         cudaEventSynchronize(ev[3]);
@@ -5190,9 +5212,10 @@ int dflash_draft_block8_batch_seq(
         d5_emit_draft_batch_graph_body(df, target_embed, target_embed_norm, B, g_splits, s_splits, stream, true);
         run_err = cudaPeekAtLastError();
     } else {
+        int draft_pos = d5_head_trim_k_for_batch(df, B);
         D5GraphEntry& ge = df->b_graphs[B - 1][bucket];
         if (ge.valid && ge.target_embed == target_embed && ge.target_embed_norm == target_embed_norm &&
-            ge.g_splits == g_splits && ge.s_splits == s_splits) {
+            ge.g_splits == g_splits && ge.s_splits == s_splits && ge.draft_pos == draft_pos) {
             run_err = cudaGraphLaunch(ge.exec, stream);
         } else {
             if (ge.valid && ge.exec) {
@@ -5209,7 +5232,7 @@ int dflash_draft_block8_batch_seq(
                         cudaGraphDestroy(graph);
                         ge.valid = true; ge.exec = exec;
                         ge.target_embed = target_embed; ge.target_embed_norm = target_embed_norm;
-                        ge.g_splits = g_splits; ge.s_splits = s_splits;
+                        ge.g_splits = g_splits; ge.s_splits = s_splits; ge.draft_pos = draft_pos;
                         run_err = cudaGraphLaunch(ge.exec, stream);
                     } else {
                         cudaGraphDestroy(graph);

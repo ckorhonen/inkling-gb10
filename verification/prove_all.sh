@@ -20,11 +20,11 @@ for f in verification/smt/*.smt2; do
   q_count="$(printf '%s\n' "$non_empty" | wc -l | tr -d ' ')"
   actual="$(printf '%s' "$non_empty" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
   case "$base" in
-    27_ms_shared16_allocator.smt2) expected="unsat sat" ;;
+    27_ms_shared16_allocator.smt2) expected="unsat sat unsat" ;;
     30_kv12s_overflow_fail_closed.smt2) expected="unsat sat" ;;
     31_softcap_tie_collapse_and_cert_head.smt2) expected="sat unsat" ;;
     32_fouroversix_1536_scale_bounds.smt2) expected="unsat sat" ;;
-    33_bank_capacity_and_shared16_guard_bugs.smt2) expected="sat sat unsat" ;;
+    33_bank_capacity_and_shared16_guard_bugs.smt2) expected="sat sat unsat unsat" ;;
     *) expected="" ;;
   esac
   echo "  [z3] ${base} -> ${q_count}q (${actual})"
