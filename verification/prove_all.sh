@@ -41,12 +41,12 @@ cargo run -q --locked --bin inkling-gb10 -- verify-smt --out-dir "$work_dir/expo
 cmp "$work_dir/exported/25_long_dp_and_route_prof.smt2" verification/smt/25_long_dp_and_route_prof.smt2
 echo "  Exported theorem 25 matches the checked-in proof byte-for-byte."
 
-# 57 theorem IDs, with four separate theorem-54 files: exactly 60 files.
+# 58 theorem IDs, with four separate theorem-54 files: exactly 61 files.
 # The fixed manifest checks coverage as well as exact ordered query signatures.
 shopt -s nullglob
 proof_files=(verification/smt/*.smt2)
-if [[ "${#proof_files[@]}" -ne 60 ]]; then
-  echo "ERROR: expected exactly 60 SMT files covering 01..57, found ${#proof_files[@]}" >&2
+if [[ "${#proof_files[@]}" -ne 61 ]]; then
+  echo "ERROR: expected exactly 61 SMT files covering 01..58, found ${#proof_files[@]}" >&2
   exit 1
 fi
 proved=0
@@ -136,12 +136,13 @@ done <<'THEOREMS'
 55_exppal3_lane_tail_roundtrip.smt2|unsat
 56_softcap_safe_pruning_and_tiebreak.smt2|unsat unsat
 57_bf11_mxscalepal2_roundtrip.smt2|unsat unsat unsat unsat unsat unsat unsat
+58_ddtree_swa40_winning_path_commit.smt2|unsat
 THEOREMS
-if [[ "$proved" -ne 60 || "$queries" -ne 79 ]]; then
-  echo "ERROR: expected exactly 60 theorem files and 79 query results, got $proved files/$queries queries" >&2
+if [[ "$proved" -ne 61 || "$queries" -ne 80 ]]; then
+  echo "ERROR: expected exactly 61 theorem files and 80 query results, got $proved files/$queries queries" >&2
   exit 1
 fi
-echo "  Verified $proved/60 standalone SMT files (79 exact query results)."
+echo "  Verified $proved/61 standalone SMT files (80 exact query results)."
 
 # Every *_sat file is required. Most emit just 'sat'; five also emit fixed
 # get-value results, compared exactly after whitespace normalization.

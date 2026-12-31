@@ -55,6 +55,13 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_exppal3.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_head_score.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_prefill.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("pf_wgemm_w13.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("pf_swa_tc_bias.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_gate_fused_ctrl.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_pf_swa_direct.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("sector_moe_tr32.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("sector_moe_mxfp8_tr32.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_sector_moe.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_vision.cuh").display());
     for f in &cu_files {
         println!("cargo:rerun-if-changed={}", kernels_dir.join(f).display());
@@ -96,6 +103,13 @@ fn main() {
         "inkling_exppal3.cuh",
         "inkling_head_score.cuh",
         "inkling_prefill.cuh",
+        "pf_wgemm_w13.cuh",
+        "pf_swa_tc_bias.cuh",
+        "inkling_gate_fused_ctrl.cuh",
+        "inkling_pf_swa_direct.cuh",
+        "sector_moe_tr32.cuh",
+        "sector_moe_mxfp8_tr32.cuh",
+        "inkling_sector_moe.cuh",
         "inkling_vision.cuh",
     ];
     let latest_hdr_mtime = headers

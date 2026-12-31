@@ -230,6 +230,29 @@ impl SafeTensorsFile {
         validate_dflash2_v5_tensors(&self.tensors, self.data_base..self.mmap.len())
     }
 
+    /// Returns true if the checkpoint contains any `loop_controller.*` tensors
+    /// (Apache-2.0 `cfkydev/Inkling-2-Mini-Looped-DFlash2` 86-tensor layout).
+    pub fn has_loop_controller(&self) -> bool {
+        self.tensors
+            .keys()
+            .any(|name| name.starts_with("loop_controller."))
+    }
+
+    /// Auto-dispatch safetensors validation for either:
+    /// - standard `v5`/`v7`/`v8` DFlash2 (**exact 81 BF16 tensors** -> `Ok(false)`), or
+    /// - `Looped-DFlash2` with `loop_controller.*` (**exact 86 BF16 tensors** -> `Ok(true)`).
+    ///
+    /// Preserves strict `P0-08` 81-tensor validation whenever `loop_controller.*` is absent.
+    pub fn validate_dflash2_v5_or_looped(&self) -> Result<bool, WeightError> {
+        if self.has_loop_controller() {
+            validate_dflash2_looped_tensors(&self.tensors, self.data_base..self.mmap.len())?;
+            Ok(true)
+        } else {
+            validate_dflash2_v5_tensors(&self.tensors, self.data_base..self.mmap.len())?;
+            Ok(false)
+        }
+    }
+
     /// Audit that a checkpoint matches the exact `Inkling-2-Mini` (`inkling2_loop`) NVFP4 layout.
     pub fn audit_inkling2_mini(&self) -> Result<CheckpointAudit, WeightError> {
         let mut moe_bytes = 0u64;
@@ -327,12 +350,27 @@ fn dflash2_v5_schema() -> BTreeMap<String, Vec<usize>> {
     schema
 }
 
-fn validate_dflash2_v5_tensors(
+fn dflash2_looped_schema() -> BTreeMap<String, Vec<usize>> {
+    // 81 standard DFlash2 tensors + 5 Apache-2.0 Looped-DFlash2 `loop_controller.*` tensors = 86.
+    let mut schema = dflash2_v5_schema();
+    for (name, shape) in [
+        ("loop_controller.msg_norm.weight", vec![2304]),
+        ("loop_controller.down.weight", vec![64, 4608]),
+        ("loop_controller.forget.weight", vec![2304, 64]),
+        ("loop_controller.gain.weight", vec![2304, 64]),
+        ("loop_controller.step_emb", vec![3, 2304]),
+    ] {
+        schema.insert(name.to_string(), shape);
+    }
+    schema
+}
+
+fn validate_dflash2_schema_tensors(
     tensors: &BTreeMap<String, TensorInfo>,
     payload: std::ops::Range<usize>,
+    schema: &BTreeMap<String, Vec<usize>>,
 ) -> Result<(), WeightError> {
-    let schema = dflash2_v5_schema();
-    for (name, expected_shape) in &schema {
+    for (name, expected_shape) in schema {
         let info = tensors
             .get(name)
             .ok_or_else(|| WeightError::MissingTensor(name.clone()))?;
@@ -385,6 +423,24 @@ fn validate_dflash2_v5_tensors(
         )));
     }
     Ok(())
+}
+
+fn validate_dflash2_v5_tensors(
+    tensors: &BTreeMap<String, TensorInfo>,
+    payload: std::ops::Range<usize>,
+) -> Result<(), WeightError> {
+    let schema = dflash2_v5_schema();
+    debug_assert_eq!(schema.len(), 81);
+    validate_dflash2_schema_tensors(tensors, payload, &schema)
+}
+
+fn validate_dflash2_looped_tensors(
+    tensors: &BTreeMap<String, TensorInfo>,
+    payload: std::ops::Range<usize>,
+) -> Result<(), WeightError> {
+    let schema = dflash2_looped_schema();
+    debug_assert_eq!(schema.len(), 86);
+    validate_dflash2_schema_tensors(tensors, payload, &schema)
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +611,90 @@ mod tests {
         assert!(matches!(
             validate_metadata(&tensors),
             Err(WeightError::InvalidFormat(message)) if message.contains("fc.weight")
+        ));
+    }
+
+    #[test]
+    fn dflash2_looped_accepts_exact_86_tensor_bf16_schema_and_preserves_81() {
+        let base81 = dflash2_v7_metadata();
+        assert_eq!(base81.len(), 81);
+        // Auto-dispatch on 81-tensor header must still succeed via strict 81-tensor check.
+        assert!(!validate_dflash2_v5_tensors(&base81, 0..989_966_848)
+            .map(|_| false)
+            .unwrap());
+
+        // Append exact 5 Looped-DFlash2 BF16 tensors -> 86 total.
+        let mut looped = base81.clone();
+        let mut offset = 989_966_848usize;
+        let extras = [
+            ("loop_controller.msg_norm.weight", vec![2304usize]),
+            ("loop_controller.down.weight", vec![64, 4608]),
+            ("loop_controller.forget.weight", vec![2304, 64]),
+            ("loop_controller.gain.weight", vec![2304, 64]),
+            ("loop_controller.step_emb", vec![3, 2304]),
+        ];
+        for (name, shape) in &extras {
+            let nbytes = shape.iter().product::<usize>() * 2;
+            looped.insert(
+                (*name).to_string(),
+                TensorInfo {
+                    name: (*name).to_string(),
+                    dtype: DType::BF16,
+                    shape: shape.clone(),
+                    data_start: offset,
+                    data_end: offset + nbytes,
+                },
+            );
+            offset += nbytes;
+        }
+        assert_eq!(looped.len(), 86);
+        validate_dflash2_looped_tensors(&looped, 0..offset).unwrap();
+        // Standard 81-tensor validator must reject 86-tensor header.
+        assert!(matches!(
+            validate_dflash2_v5_tensors(&looped, 0..offset),
+            Err(WeightError::UnexpectedTensor(name)) if name.starts_with("loop_controller.")
+        ));
+
+        // Missing any single loop_controller tensor (e.g. 85 tensors) must fail.
+        for (name, _) in &extras {
+            let mut partial = looped.clone();
+            partial.remove(*name);
+            assert!(matches!(
+                validate_dflash2_looped_tensors(&partial, 0..offset),
+                Err(WeightError::MissingTensor(actual)) if actual == *name
+            ));
+        }
+
+        // Wrong dtype (F16) on a loop_controller tensor must fail.
+        let mut bad_dtype = looped.clone();
+        bad_dtype
+            .get_mut("loop_controller.down.weight")
+            .unwrap()
+            .dtype = DType::F16;
+        assert!(matches!(
+            validate_dflash2_looped_tensors(&bad_dtype, 0..offset),
+            Err(WeightError::DtypeMismatch { name, expected: DType::BF16, actual: DType::F16 })
+                if name == "loop_controller.down.weight"
+        ));
+
+        // Wrong shape on step_emb must fail.
+        let mut bad_shape = looped.clone();
+        bad_shape
+            .get_mut("loop_controller.step_emb")
+            .unwrap()
+            .shape = vec![2, 2304];
+        assert!(matches!(
+            validate_dflash2_looped_tensors(&bad_shape, 0..offset),
+            Err(WeightError::ShapeMismatch { name, .. }) if name == "loop_controller.step_emb"
+        ));
+
+        // Extra unexpected tensor on top of 86 must fail.
+        let mut extra = looped;
+        let info = extra["loop_controller.msg_norm.weight"].clone();
+        extra.insert("loop_controller.extra".into(), info);
+        assert!(matches!(
+            validate_dflash2_looped_tensors(&extra, 0..offset),
+            Err(WeightError::UnexpectedTensor(name)) if name == "loop_controller.extra"
         ));
     }
 

@@ -1997,10 +1997,11 @@ __global__ void batch_write_kv12s_kernel(
     int max_spill_slots,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ d_pos_base,
-    int M
+    int M,
+    int m_off
 ) {
     int kvh = blockIdx.x;
-    int m = blockIdx.y;
+    int m = blockIdx.y + m_off;
     if (m >= M) return;
     int is_v = threadIdx.x >> 5; // 0 = K, 1 = V
     int lane = threadIdx.x & 31;
@@ -3575,7 +3576,7 @@ __global__ void cert_build_score_cut_kernel(uint2* ranges, uint32_t* cut) {
 bool cert_screen_requested() {
     static const bool enabled = []() {
         const char* e = std::getenv("INKLING_CERT_EXACT_SOFTCAP");
-        return e && e[0] == '1' && e[1] == '\0';
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     return enabled;
 }
@@ -5866,6 +5867,32 @@ __device__ __forceinline__ int multiseq_splits_for_pos(int pos, int is_swa) {
     return (pos < 1024) ? 6 : ((pos < 16384) ? 24 : 48);
 }
 
+// r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): varlen C4/SWA split-K overrides.
+// Default C4_SPLITS=6, SWA_SPLITS=3 (=0 kill-switch restores legacy split counts).
+int inkling_varlen_c4_splits_override(int B, int pos, int default_splits) {
+    static const int ov = []() {
+        const char* e = getenv("INKLING_VARLEN_C4_SPLITS");
+        if (!e || !e[0]) return 6;
+        int v = atoi(e);
+        if (v <= 0) return 0;
+        return (v < 1) ? 1 : ((v > 48) ? 48 : v);
+    }();
+    if (ov > 0 && B >= 2 && B <= 4 && pos >= 1024) return ov;
+    return default_splits;
+}
+
+int inkling_varlen_swa_splits_override(int B, int default_splits) {
+    static const int ov = []() {
+        const char* e = getenv("INKLING_VARLEN_SWA_SPLITS");
+        if (!e || !e[0]) return 3;
+        int v = atoi(e);
+        if (v <= 0) return 0;
+        return (v < 1) ? 1 : ((v > 16) ? 16 : v);
+    }();
+    if (ov > 0 && B >= 2 && B <= 4) return ov;
+    return default_splits;
+}
+
 // R227: Bit-exact on-the-fly relative bias (eliminates 48 x 75 MB/step rel_bias DRAM writes in C4/C8!).
 __device__ __forceinline__ float b_eval_rel_bias(
     const float* __restrict__ rel_bias,
@@ -5921,6 +5948,7 @@ __global__ __launch_bounds__(96, 4) void multiseq_attn_bf16_stage1_kernel(
     int cur_pos = d_seq_pos[b];
     int seq = d_seq_slots[b];
     int seq_splits = multiseq_splits_for_pos(cur_pos, is_swa);
+    if (seq_splits > max_splits) seq_splits = max_splits;
     size_t base = ((size_t)b * B_Q_HEADS + qh) * max_splits + split;
     if (split >= seq_splits) {
         if (lane == 0) {
@@ -6052,6 +6080,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_attn_kv12s_stage1_kernel(
     int cur_pos = d_seq_pos[b];
     int seq = d_seq_slots[b];
     int seq_splits = multiseq_splits_for_pos(cur_pos, 0);
+    if (seq_splits > max_splits) seq_splits = max_splits;
     size_t base = ((size_t)b * B_Q_HEADS + qh) * max_splits + split;
     if (split >= seq_splits) {
         if (warp_id < 3 && lane == 0) {
@@ -6410,6 +6439,7 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     const bool warp_active = collab_seq ? true : warp_owner;
     int m_base = collab_seq ? 0 : (w_grp * MR_SUB);
     int seq_splits = multiseq_splits_for_pos(pos_base, is_swa);
+    if (seq_splits > max_splits) seq_splits = max_splits;
     if (split >= seq_splits) {
         if (warp_owner && lane == 0) {
             #pragma unroll
@@ -6755,6 +6785,7 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     constexpr bool collab_seq = false;
     int m_base = collab_seq ? 0 : (w_grp * MR_SUB);
     int seq_splits = multiseq_splits_for_pos(pos_base, 0);
+    if (seq_splits > max_splits) seq_splits = max_splits;
     if (split >= seq_splits) {
         if ((collab_seq ? (w_grp == 0) : (m_base < seg_len)) && lane == 0) {
             #pragma unroll

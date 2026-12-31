@@ -468,4 +468,171 @@ mod tests {
         assert!(n >= 1);
         assert_eq!(out[0], 20);
     }
+
+    #[test]
+    fn test_batch_sam_matches_history_with_and_without_anchor() {
+        // Pattern: [10, 20, 30, 40, 50, 60, 70, 80] repeats ending at anchor=50.
+        let mut hist_no_anchor = vec![1, 2, 10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40];
+        let cur = [50u32, 60, 70];
+        let got = batch_sam_match_draft(&hist_no_anchor, 50, &cur, 7, 5, 7, 24576).unwrap();
+        assert_eq!(got, vec![50, 60, 70, 80, 99, 10, 20]);
+
+        // Also works when history already ends with anchor (server.rs invariant).
+        hist_no_anchor.push(50);
+        let got2 = batch_sam_match_draft(&hist_no_anchor, 50, &cur, 7, 5, 7, 24576).unwrap();
+        assert_eq!(got2, vec![50, 60, 70, 80, 99, 10, 20]);
+    }
+
+    #[test]
+    fn test_batch_sam_respects_agreement_and_max_pos_and_min_match() {
+        // Disagreement with neural draft[1] requires ml >= min_match + 2 (7).
+        let hist_short = vec![1, 10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40, 50];
+        // ml == 5 (tokens 10,20,30,40,50). Disagrees (neural predicts 999 instead of 60) -> rejected.
+        assert!(batch_sam_match_draft(&hist_short, 50, &[50, 999], 6, 5, 7, 24576).is_none());
+        // Agrees (neural predicts 60) -> extends draft up to max_l=6!
+        let ok = batch_sam_match_draft(&hist_short, 50, &[50, 60], 6, 5, 7, 24576).unwrap();
+        assert_eq!(ok, vec![50, 60, 70, 80, 99, 10]);
+
+        // Long match (ml == 7) overrides disagreement cleanly up to max_l=6.
+        let hist_long = vec![
+            1, 2, 3, 4, 5, 6, 50, 60, 70, 80, 90, 99,
+            1, 2, 3, 4, 5, 6, 50,
+        ];
+        let ovr = batch_sam_match_draft(&hist_long, 50, &[50, 999], 6, 5, 7, 24576).unwrap();
+        assert_eq!(ovr, vec![50, 60, 70, 80, 90, 99]);
+
+        // max_pos gate disables scan when prefix exceeds limit.
+        assert!(batch_sam_match_draft(&hist_long, 50, &[50, 60], 6, 5, 7, 10).is_none());
+    }
+
+    #[test]
+    fn test_batch_sam_no_underflow_on_short_history() {
+        for len in 0..8 {
+            let h: Vec<u32> = (0..len).map(|i| i as u32).collect();
+            assert!(batch_sam_match_draft(&h, 99, &[99], 8, 3, 7, 24576).is_none());
+        }
+    }
+
+    #[test]
+    fn test_batch_sam_respects_max_l_and_prefers_recent_longest() {
+        // Two occurrences: earlier has match length 5, later has match length 6; max_l clamps total len including anchor.
+        let hist = vec![
+            9, 10, 20, 30, 40, 50, 111, 112, 113, 114,
+            1, 10, 20, 30, 40, 50, 222, 223, 224, 225,
+            1, 10, 20, 30, 40, 50,
+        ];
+        let got = batch_sam_match_draft(&hist, 50, &[50, 222], 4, 5, 7, 24576).unwrap();
+        assert_eq!(got, vec![50, 222, 223, 224]);
+    }
+}
+
+// ============================================================================
+// r258: Opt-in greedy-only BatchSamMatcher (Apache-2.0 transfer)
+// Derived from chafreaky/spark-plug@4d9ee1bf src/inkling_engine/runner.rs:14925-14995
+// Modified: adapted for inkling-gb10 [anchor, d1..] draft layout, history-includes-anchor
+// invariant, underflow guards for min_match == 3, and default-off kill-switch INKLING_BATCH_SAM=0.
+// ============================================================================
+
+/// Configuration for `BatchSamMatcher` (`INKLING_BATCH_SAM=0/1`, default `1`, `=0` kill-switch).
+#[derive(Debug, Clone, Copy)]
+pub struct BatchSamConfig {
+    pub enabled: bool,
+    pub min_match: usize,
+    pub max_k: usize,
+    pub max_pos: usize,
+}
+
+pub fn batch_sam_config() -> BatchSamConfig {
+    static CFG: std::sync::OnceLock<BatchSamConfig> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let enabled = std::env::var("INKLING_BATCH_SAM").ok().as_deref() != Some("0");
+        let min_match = std::env::var("INKLING_BATCH_SAM_MIN_MATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5)
+            .max(3);
+        let max_k = std::env::var("INKLING_BATCH_SAM_MAX_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(7)
+            .clamp(1, 7);
+        let max_pos = std::env::var("INKLING_BATCH_SAM_MAX_POS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24_576);
+        BatchSamConfig {
+            enabled,
+            min_match,
+            max_k,
+            max_pos,
+        }
+    })
+}
+
+/// Fast reverse-scan suffix matcher applied post-`draft_block8_batch_seq` (greedy-only, strictly lossless).
+///
+/// Handles both `history` ending with `anchor` (`server.rs` invariant) and `history` ending immediately
+/// before `anchor`. Returns `Some(vec)` with `vec[0] == anchor` and `vec.len() <= max_l` only when the
+/// matched continuation extends `cur_draft` and passes the agreement / stronger-match guard.
+pub fn batch_sam_match_draft(
+    history: &[u32],
+    anchor: u32,
+    cur_draft: &[u32],
+    max_l: usize,
+    min_match: usize,
+    max_k: usize,
+    max_pos: usize,
+) -> Option<Vec<u32>> {
+    if max_l <= 1 || max_k == 0 {
+        return None;
+    }
+    let min_match = min_match.max(3);
+    let cur_len = if history.last().copied() == Some(anchor) {
+        history.len().checked_sub(1)?
+    } else {
+        history.len()
+    };
+    if cur_len < min_match || cur_len < 2 || (max_pos > 0 && cur_len > max_pos) {
+        return None;
+    }
+    let prev1 = history[cur_len - 1];
+    let prev2 = history[cur_len - 2];
+    let scan_lo = cur_len.saturating_sub(24_576).max(min_match - 1).max(2);
+    let mut best_mlen = 0usize;
+    let mut best_end = 0usize;
+    let mut pos = cur_len.saturating_sub(1);
+    while pos > scan_lo {
+        pos -= 1;
+        if history[pos] == anchor && history[pos - 1] == prev1 && history[pos - 2] == prev2 {
+            let mut ml = 3usize;
+            while ml < 32 && pos >= ml && cur_len >= ml && history[pos - ml] == history[cur_len - ml] {
+                ml += 1;
+            }
+            if ml >= min_match && ml > best_mlen && pos + 1 < cur_len {
+                best_mlen = ml;
+                best_end = pos + 1;
+                if ml >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+    if best_mlen < min_match {
+        return None;
+    }
+    let avail = cur_len.saturating_sub(best_end).min(max_k);
+    let cap_k = max_l.saturating_sub(1).min(avail);
+    let cur_k = cur_draft.len().saturating_sub(1);
+    if cap_k <= cur_k || cap_k == 0 {
+        return None;
+    }
+    let first_cand = history[best_end];
+    let agrees = cur_draft.len() < 2 || cur_draft[1] == first_cand;
+    if !(agrees || best_mlen >= min_match + 2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(1 + cap_k);
+    out.push(anchor);
+    out.extend_from_slice(&history[best_end..best_end + cap_k]);
+    Some(out)
 }

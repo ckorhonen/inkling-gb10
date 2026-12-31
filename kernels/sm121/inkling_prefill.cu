@@ -33,6 +33,9 @@
 #include "inkling_pico12_kv12.cuh"
 #include "inkling_scalepal4.cuh"
 #include "inkling_prefill.cuh"
+#include "inkling_pf_swa_direct.cuh"
+#include "pf_wgemm_w13.cuh"
+#include "pf_swa_tc_bias.cuh"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -4809,6 +4812,13 @@ int pf_run_moe_layer_pal4(
                 constexpr size_t kFp8DynSmem = 3 * 128 * 64 * 2 + 3 * 128 * 2 * 2 + 128 * 4; // 51200 B
                 const bool fuse_mx = fp8_w13_fuse && bm128 && (fp8_st > 0) && (fp8_fuse_st > 0) &&
                                      pf->d_x_ue8m0 && pf->d_inter_ue8m0 && w13_fp4 && w13_scale && w2_fp4 && w2_scale;
+                static const bool wg_w13_mx = []() {
+                    const char* ev = getenv("INKLING_PF_WGEMM_W13");
+                    return !(ev && ev[0] == '0' && ev[1] == '\0');
+                }();
+                const bool use_wg_mx = wg_w13_mx && bm128 && w13_fp4 && w13_scale &&
+                                       pf->d_x_fp8 && pf->d_x_ue8m0 && pf->d_inter_sorted &&
+                                       pf_wgemm::wg_ensure_smem();
                 {
                     ScopedEventTimer _t(_prof, stream, PFP_MOE_MXFP8_W13);
                     pf_quant_to_mxfp8_row_kernel<__nv_bfloat16, PF_HIDDEN><<<M, 128, 0, stream>>>(
@@ -4818,7 +4828,12 @@ int pf_run_moe_layer_pal4(
                         return !(ev && ev[0] == '0' && ev[1] == '\0');
                     }();
                     constexpr size_t kFp8DynSmem2 = 2 * 128 * 64 * 2 + 2 * 128 * 2 * 2 + 128 * 4; // 34304 B
-                    if (fuse_mx && mx_fast) {
+                    if (use_wg_mx) {
+                        pf_wgemm::pf_wgemm_mxfp8_w13_wl_kernel<<<g_w13, pf_wgemm::kNT, pf_wgemm::Mxfp8W13Cfg::SMEM, stream>>>(
+                            pf->d_x_fp8, pf->d_x_ue8m0, pf->d_exp_offsets, pf->d_exp_tokens,
+                            pf->d_moe_worklist, pf->d_moe_num_tiles,
+                            w13_fp4, w13_scale, pf->d_inter_sorted);
+                    } else if (fuse_mx && mx_fast) {
                         pf_mxfp8_tc_128_ldm_s2_w13_q_wl_kernel<<<g_w13, 512, kFp8DynSmem2, stream>>>(
                             pf->d_x_fp8, pf->d_x_ue8m0, pf->d_exp_offsets, pf->d_exp_tokens,
                             pf->d_moe_worklist, pf->d_moe_num_tiles,
@@ -4852,7 +4867,7 @@ int pf_run_moe_layer_pal4(
                     }();
                     constexpr size_t kFp8DynSmem2 = 2 * 128 * 64 * 2 + 2 * 128 * 2 * 2 + 128 * 4;
                     ScopedEventTimer _t(_prof, stream, PFP_MOE_MXFP8_W2);
-                    if (!fuse_mx) {
+                    if (!fuse_mx || use_wg_mx) {
                         pf_quant_to_mxfp8_row_kernel<__nv_bfloat16, PF_INTER><<<n_pairs, 128, 0, stream>>>(
                             pf->d_inter_sorted, pf->d_inter_fp8, pf->d_inter_ue8m0, n_pairs);
                     }
@@ -4999,7 +5014,19 @@ int pf_run_moe_layer_pal4(
                     } else {
                     {
                         ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W13);
-                        if (use_ldm_w13 && do_w13_t) {
+                        static const bool wg_w13_nv = []() {
+                            const char* ev = getenv("INKLING_PF_WGEMM_W13");
+                            return !(ev && ev[0] == '0' && ev[1] == '\0');
+                        }();
+                        if (wg_w13_nv && bm128 && w13_fp4 && w13_scale &&
+                            pf->d_x_fp4 && pf->d_x_sc && pf->d_x_rscale && pf->d_inter_sorted &&
+                            pf_wgemm::wg_ensure_smem()) {
+                            pf_wgemm::pf_wgemm_nvfp4_w13_wl_kernel<<<g_w13, pf_wgemm::kNT, pf_wgemm::Nvfp4W13Cfg::SMEM, stream>>>(
+                                pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w13_fp4, w13_scale, w13_amax, w13_outer_denom,
+                                reinterpret_cast<__half*>(pf->d_inter_sorted));
+                        } else if (use_ldm_w13 && do_w13_t) {
                             pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<true, true><<<g_w13_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
                                 pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
                                 pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
@@ -7469,6 +7496,17 @@ static bool pf_fa2_ensure_swa_rel_smem() {
     return true;
 }
 
+static int pf_swa_direct_mode() {
+    static const int mode = []() {
+        const char* ev = getenv("INKLING_PF_SWA_DIRECT");
+        if (!ev || !ev[0]) return 1; // default ON (kW=4); set INKLING_PF_SWA_DIRECT=0 to disable
+        if (ev[0] == '0' && ev[1] == '\0') return 0;
+        if (ev[0] == '2' && ev[1] == '\0') return 2;
+        return (ev[0] == '1' && ev[1] == '\0') ? 1 : 1;
+    }();
+    return mode;
+}
+
 void launch_pf_attn_bf16(
     const __nv_bfloat16* q, const __nv_bfloat16* r_cur,
     const __nv_bfloat16* rel_proj_t, const __nv_bfloat16* sinks,
@@ -7478,6 +7516,25 @@ void launch_pf_attn_bf16(
     const __nv_bfloat16* gate
 ) {
     if (M <= 0) return;
+    if (is_swa && block_table == nullptr) {
+        const int swa_dir = pf_swa_direct_mode();
+        if (swa_dir > 0) {
+            inkling_swa_direct::launch_pf_swa_direct(
+                q, r_cur, rel_proj_t, sinks, k_cache, v_cache,
+                pos_base, M, out, gate, swa_dir, stream);
+            return;
+        }
+    }
+    if (is_swa) {
+        static const bool swa_tc = []() {
+            const char* ev = getenv("INKLING_PF_SWA_TC_BIAS");
+            return ev && ev[0] == '1' && ev[1] == '\0';
+        }();
+        if (swa_tc && !block_table) {
+            pf_swa_tc::launch_swa_tc_bias(q, r_cur, rel_proj_t, sinks, k_cache, v_cache, pos_base, M, out, gate, stream);
+            return;
+        }
+    }
     dim3 grid((M + PF_FA_Q_BLK - 1) / PF_FA_Q_BLK, PF_KV_HEADS);
     if (!pf_fa_legacy_enabled()) {
         pf_fa2_ensure_smem();
@@ -7801,7 +7858,7 @@ void launch_pf_attn_kv12s_gathered(
                         pf->d_g_kv_k, pf->d_g_kv_v, k_start, k_len);
                     if (!pf_fa_legacy_enabled()) {
                         pf_fa2_ensure_smem();
-                        if (pf_fa2_skip_one_enabled()) {
+                                        if (pf_fa2_skip_one_enabled()) {
                             static const bool g_contig_cp_t = []() {
                                 const char* ev = getenv("INKLING_PF_GLOBAL_CONTIG_CP");
                                 return !(ev && ev[0] == '0' && ev[1] == '\0');
@@ -7940,6 +7997,34 @@ __global__ void pf_sconv4_update_state_kernel(
     state[c * 3 + 2] = n2;
 }
 
+// Inline prefix-cache SConv4 snapshot at offset ckpt_m (1..=M) BEFORE update_state overwrites `state`.
+__global__ void pf_sconv4_save_ckpt_state_kernel(
+    const __nv_bfloat16* __restrict__ cur, // [M, C]
+    const float* __restrict__ prev_state,  // [C, 3] (pre-chunk state, read-only; used only when ckpt_m < 3)
+    float* __restrict__ ckpt_state,        // [C, 3]
+    int ckpt_m, int C
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C || ckpt_m <= 0) return;
+    float n0, n1, n2;
+    if (ckpt_m >= 3) {
+        n0 = __bfloat162float(__ldg(cur + (size_t)(ckpt_m - 3) * C + c));
+        n1 = __bfloat162float(__ldg(cur + (size_t)(ckpt_m - 2) * C + c));
+        n2 = __bfloat162float(__ldg(cur + (size_t)(ckpt_m - 1) * C + c));
+    } else if (ckpt_m == 2) {
+        n0 = prev_state[c * 3 + 2];
+        n1 = __bfloat162float(__ldg(cur + (size_t)0 * C + c));
+        n2 = __bfloat162float(__ldg(cur + (size_t)1 * C + c));
+    } else {
+        n0 = prev_state[c * 3 + 1];
+        n1 = prev_state[c * 3 + 2];
+        n2 = __bfloat162float(__ldg(cur + (size_t)0 * C + c));
+    }
+    ckpt_state[c * 3 + 0] = n0;
+    ckpt_state[c * 3 + 1] = n1;
+    ckpt_state[c * 3 + 2] = n2;
+}
+
 __global__ void pf_write_kv_swa_subtile_kernel(
     const __nv_bfloat16* __restrict__ k_cur,
     const __nv_bfloat16* __restrict__ v_cur,
@@ -7976,24 +8061,34 @@ void launch_pf_write_kv_swa_subtile(
 void launch_pf_sconv4_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, __nv_bfloat16* dst,
-    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream
+    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream,
+    float* ckpt_state, int ckpt_m
 ) {
     if (M <= 0 || C <= 0) return;
     dim3 grid((C + 255) / 256, (M + 15) / 16);
     pf_sconv4_parallel_kernel<false><<<grid, 256, 0, stream>>>(
         cur, w_stat, dyn_taps, state, dst, nullptr, 0, M, C, n_heads, inv_sqrt_scale);
+    if (ckpt_state && ckpt_m > 0 && ckpt_m <= M) {
+        pf_sconv4_save_ckpt_state_kernel<<<(C + 255) / 256, 256, 0, stream>>>(
+            cur, state, ckpt_state, ckpt_m, C);
+    }
     pf_sconv4_update_state_kernel<<<(C + 255) / 256, 256, 0, stream>>>(cur, state, M, C);
 }
 
 void launch_pf_sconv4_residual_add_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, float* res_cur_f32, int add_a,
-    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream
+    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream,
+    float* ckpt_state, int ckpt_m
 ) {
     if (M <= 0 || C <= 0) return;
     dim3 grid((C + 255) / 256, (M + 15) / 16);
     pf_sconv4_parallel_kernel<true><<<grid, 256, 0, stream>>>(
         cur, w_stat, dyn_taps, state, nullptr, res_cur_f32, add_a, M, C, n_heads, inv_sqrt_scale);
+    if (ckpt_state && ckpt_m > 0 && ckpt_m <= M) {
+        pf_sconv4_save_ckpt_state_kernel<<<(C + 255) / 256, 256, 0, stream>>>(
+            cur, state, ckpt_state, ckpt_m, C);
+    }
     pf_sconv4_update_state_kernel<<<(C + 255) / 256, 256, 0, stream>>>(cur, state, M, C);
 }
 
@@ -8001,7 +8096,8 @@ void launch_pf_fused_moe_reduce_sconv4_res(
     const __nv_bfloat16* y_slots, const float* top8_w,
     const __nv_bfloat16* w_stat, float* state,
     __nv_bfloat16* tail_bf16, float* res_cur_f32,
-    int M, float inv_sqrt_scale, cudaStream_t stream
+    int M, float inv_sqrt_scale, cudaStream_t stream,
+    float* ckpt_state, int ckpt_m
 ) {
     if (M <= 0) return;
     static const bool vec_res = []() {
@@ -8015,6 +8111,10 @@ void launch_pf_fused_moe_reduce_sconv4_res(
     } else {
         pf_fused_moe_reduce_sconv4_res_kernel<false><<<grid, 256, 0, stream>>>(
             y_slots, top8_w, w_stat, state, tail_bf16, res_cur_f32, M, inv_sqrt_scale);
+    }
+    if (ckpt_state && ckpt_m > 0 && ckpt_m <= M) {
+        pf_sconv4_save_ckpt_state_kernel<<<(PF_HIDDEN + 255) / 256, 256, 0, stream>>>(
+            tail_bf16, state, ckpt_state, ckpt_m, PF_HIDDEN);
     }
     pf_sconv4_update_state_kernel<<<(PF_HIDDEN + 255) / 256, 256, 0, stream>>>(
         tail_bf16, state, M, PF_HIDDEN);

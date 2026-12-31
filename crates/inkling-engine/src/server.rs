@@ -256,7 +256,7 @@ fn pf_active_chunk_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let env = std::env::var("INKLING_PF_ACTIVE_CHUNK").ok();
-        clamp_pf_chunk(env.as_deref(), 5248)
+        clamp_pf_chunk(env.as_deref(), 7808)
     })
 }
 
@@ -266,6 +266,29 @@ fn pf_idle_chunk_cap() -> usize {
         let env = std::env::var("INKLING_PF_IDLE_CHUNK").ok();
         clamp_pf_chunk(env.as_deref(), 8192)
     })
+}
+
+fn pf_balanced_chunks_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var("INKLING_PF_BALANCED_CHUNKS").ok().as_deref() != Some("0")
+    })
+}
+
+/// Strictly lossless, length-general balanced prefill chunker:
+/// Splits `rem` tokens into `k = ceil(rem / cap)` roughly equal 128-aligned chunks
+/// (each <= `cap`, final chunk holds the exact remainder), preventing skewed tails.
+fn choose_pf_chunk(rem: usize, cap: usize, balanced: bool) -> usize {
+    if rem == 0 || cap == 0 {
+        return 0;
+    }
+    if !balanced || rem <= cap {
+        return rem.min(cap);
+    }
+    let k = (rem + cap - 1) / cap;
+    let even = (rem + k - 1) / k;
+    let aligned = ((even + 127) / 128) * 128;
+    aligned.max(256).min(cap).min(rem)
 }
 
 fn ms_spec_enabled() -> bool {
@@ -2419,6 +2442,17 @@ fn engine_worker(
                 'draft_chunks: for chunk in neural_misses.chunks(8) {
                     if batch_draft && chunk.len() >= 2 {
                         draft_cost_ms += 2.6 + (chunk.len() - 1) as f64 * 0.45;
+                        // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in batched recent-256 cold vocab.
+                        static D5_HOT_RECENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *D5_HOT_RECENT.get_or_init(|| {
+                            std::env::var("INKLING_D5_HOT_RECENT").ok().as_deref() != Some("0")
+                        }) {
+                            for &(idx, slot, _anchor, _pos, _max_l) in chunk {
+                                let hist = &step_items[idx].history;
+                                let tail_start = hist.len().saturating_sub(2048);
+                                rt.gpu.dflash_set_recent_vocab_slot(slot, &hist[tail_start..]);
+                            }
+                        }
                         let b_slots: Vec<i32> = chunk.iter().map(|x| x.1).collect();
                         let b_toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
                         let b_pos: Vec<usize> = chunk.iter().map(|x| x.3).collect();
@@ -2438,6 +2472,40 @@ fn engine_worker(
                                     cands[idx].surv = calibrated_prefix_survival(&probs[k], &margins[k]);
                                     cands[idx].used_neural = true;
                                     max_ls[idx] = valid_l;
+                                }
+                                // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in greedy-only BatchSamMatcher.
+                                let bsam = crate::suffix_automaton::batch_sam_config();
+                                if bsam.enabled && b <= 8 {
+                                    let max_total = if b <= 4 { 32usize } else { 64usize };
+                                    let mut cur_total: usize = cands.iter().map(|c| c.avail_l).sum();
+                                    for &(idx, _slot, anchor, _pos, max_l) in chunk {
+                                        let cur_l = cands[idx].avail_l;
+                                        if let Some(merged) = crate::suffix_automaton::batch_sam_match_draft(
+                                            &step_items[idx].history,
+                                            anchor,
+                                            &cands[idx].tokens[..cur_l],
+                                            max_l,
+                                            bsam.min_match,
+                                            bsam.max_k,
+                                            bsam.max_pos,
+                                        ) {
+                                            let want_l = merged.len();
+                                            let room = max_total.saturating_sub(cur_total);
+                                            let new_l = (cur_l + room).min(want_l);
+                                            if new_l > cur_l {
+                                                cands[idx].tokens[..new_l].copy_from_slice(&merged[..new_l]);
+                                                cands[idx].avail_l = new_l;
+                                                cands[idx].used_sam = true;
+                                                cands[idx].used_neural = false;
+                                                cands[idx].surv = [0.0f64; 7];
+                                                for j in 0..new_l.saturating_sub(1).min(7) {
+                                                    cands[idx].surv[j] = 0.92f64.powi((j + 1) as i32);
+                                                }
+                                                max_ls[idx] = new_l;
+                                                cur_total += new_l - cur_l;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -3247,7 +3315,7 @@ fn engine_worker(
                 // Vision prompts always prefill ALL 0..n-1 tokens via prefill_seq_chunk_ex so every image token
                 // receives its post-RMSNorm embedding override!
                 if has_vision && pf.prefill_pos < n - 1 {
-                    let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
+                    let chunk = choose_pf_chunk(n - 1 - pf.prefill_pos, chunk_cap, pf_balanced_chunks_enabled());
                     let end = pf.prefill_pos + chunk;
                     let inj = end <= rt.drafter_ctx_cap;
                     if let Err(e) = rt.gpu.prefill_seq_chunk_ex(
@@ -3262,7 +3330,7 @@ fn engine_worker(
                         pf.prefill_pos = end;
                     }
                 } else if n.saturating_sub(pf.prefill_pos) >= 17 {
-                    let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
+                    let chunk = choose_pf_chunk(n - 1 - pf.prefill_pos, chunk_cap, pf_balanced_chunks_enabled());
                     let end = pf.prefill_pos + chunk;
                     let inj = end <= rt.drafter_ctx_cap;
                     if let Err(e) = rt.gpu.prefill_seq_chunk_ex(
@@ -3327,7 +3395,7 @@ fn engine_worker(
                     }
                 }
             } else if pf_err.is_none() && (has_vision || n.saturating_sub(pf.prefill_pos) >= 17) {
-                let chunk = (n - 1 - pf.prefill_pos).min(chunk_cap);
+                let chunk = choose_pf_chunk(n - 1 - pf.prefill_pos, chunk_cap, pf_balanced_chunks_enabled());
                 let end = pf.prefill_pos + chunk;
                 if let Err(e) = rt.gpu.prefill_seq_chunk(
                     pf.seq_slot,
@@ -6743,5 +6811,42 @@ mod tests {
         let b = super::next_request_id("chatcmpl");
         assert_ne!(a, b);
         assert!(a.starts_with("chatcmpl-"));
+    }
+
+    #[test]
+    fn choose_pf_chunk_balanced_and_edge_cases() {
+        use super::choose_pf_chunk;
+
+        // Default / unbalanced matches exact greedy cap behavior.
+        assert_eq!(choose_pf_chunk(15476, 7808, false), 7808);
+        assert_eq!(choose_pf_chunk(15476, 8192, false), 8192);
+        assert_eq!(choose_pf_chunk(7668, 8192, false), 7668);
+
+        // Balanced splits 15476 into (7808, 7668) for both cap=7808 and cap=8192.
+        let c1 = choose_pf_chunk(15476, 7808, true);
+        assert_eq!(c1, 7808);
+        assert_eq!(choose_pf_chunk(15476 - c1, 7808, true), 7668);
+
+        let c2 = choose_pf_chunk(15476, 8192, true);
+        assert_eq!(c2, 7808);
+        assert_eq!(choose_pf_chunk(15476 - c2, 8192, true), 7668);
+
+        // 4-chunk balanced split for cap=4096.
+        let mut rem = 15476usize;
+        let mut chunks = Vec::new();
+        while rem > 0 {
+            let c = choose_pf_chunk(rem, 4096, true);
+            assert!(c > 0 && c <= 4096 && c <= rem);
+            chunks.push(c);
+            rem -= c;
+        }
+        assert_eq!(chunks, vec![3968, 3840, 3840, 3828]);
+
+        // Edge cases: zero rem/cap and sub-256 cap.
+        assert_eq!(choose_pf_chunk(0, 8192, true), 0);
+        assert_eq!(choose_pf_chunk(100, 0, true), 0);
+        assert_eq!(choose_pf_chunk(300, 128, true), 128);
+        assert_eq!(choose_pf_chunk(300, 200, true), 200);
+        assert_eq!(choose_pf_chunk(300, 256, true), 256);
     }
 }

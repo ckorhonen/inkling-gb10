@@ -37,6 +37,59 @@ pub fn pf_max_chunk() -> usize {
     })
 }
 
+fn pf_single_pass_8k_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var("INKLING_PF_SINGLE_PASS_8K").ok().as_deref() != Some("0")
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefillChunkPlan {
+    pub start: usize,
+    pub end: usize,
+    /// Optional absolute token offset (`start < ckpt_pos <= end`) to snapshot prefix-cache slot 1 inline.
+    pub ckpt_slot1_pos: Option<usize>,
+}
+
+/// Plans chunked prefill ranges `[start_pos, end_pos)` with chunks `<= max_chunk`.
+/// When `single_pass_8k == true`, avoids splitting a chunk solely for `ckpt_slot1_pos` (`n - 128`),
+/// attaching it inline to the enclosing chunk so zero extra MoE reload (`M=127`) occurs.
+pub(crate) fn plan_prefill_chunks(
+    start_pos: usize,
+    end_pos: usize,
+    max_chunk: usize,
+    ckpt_slot1_pos: Option<usize>,
+    single_pass_8k: bool,
+) -> Vec<PrefillChunkPlan> {
+    let mut out = Vec::new();
+    if start_pos >= end_pos || max_chunk == 0 {
+        return out;
+    }
+    let ckpt = ckpt_slot1_pos.filter(|&c| c > start_pos && c <= end_pos);
+    let mut emit_span = |mut p: usize, span_end: usize, inline_ckpt: Option<usize>| {
+        while p < span_end {
+            let e = (p + max_chunk).min(span_end);
+            let c = inline_ckpt.filter(|&cp| cp > p && cp <= e);
+            out.push(PrefillChunkPlan {
+                start: p,
+                end: e,
+                ckpt_slot1_pos: c,
+            });
+            p = e;
+        }
+    };
+    if single_pass_8k {
+        emit_span(start_pos, end_pos, ckpt);
+    } else if let Some(mid) = ckpt {
+        emit_span(start_pos, mid, Some(mid));
+        emit_span(mid, end_pos, None);
+    } else {
+        emit_span(start_pos, end_pos, None);
+    }
+    out
+}
+
 /// Safe under the SWA-2048 physical ring (Z3 Theorem #14 allows up to M=2048 with <=1024 subtiles).
 pub const MAX_SAM_VERIFY_M: usize = 256;
 
@@ -680,14 +733,58 @@ impl RollingSuffixMatcher {
         None
     }
 
-    /// Schema-free repeating-record & linear/quadratic finite-difference predictor (R20.8a).
-    ///
-    /// Finds a repeating structural template across 3–4 consecutive records separated by a
-    /// `gram4` anchor (period in `[5, 256]`, allowing ±2 token drift for digit-width growth like
-    /// `99 -> 100` or `961 -> 1024`). Requires 100% identical non-digit tokens (>= 4 structural
-    /// tokens, >= 60% of record) and at least one verified progressing numeric field.
-    /// Returns `Some((draft, total_m))` only when at least 7 continuation tokens can be synthesized.
-    pub fn match_repeating_record_16(
+    /// Portions of the opt-in `WideStructured` V2 anchor fallback below are adapted
+/// from `cfkydev/spark-plug` (`4d9ee1bf`, Apache License 2.0),
+/// `src/inkling_engine/wide_drafter.rs`. See `THIRD_PARTY_NOTICES.md`.
+/// Modifications: integrated with `RollingSuffixMatcher` / `DigitCodec`,
+/// gated behind `INKLING_WIDE_STRUCT_V2=0/1` (default `1`, `=0` kill-switch).
+#[inline]
+fn wide_struct_v2_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        !matches!(
+            std::env::var("INKLING_WIDE_STRUCT_V2").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE") | Ok("no")
+        )
+    })
+}
+
+/// LiteTree V2 MoE saturation verify cost model adapted from `cfkydev/spark-plug`
+/// (`4d9ee1bf`, Apache License 2.0), `kernels/dactyl_dflash2_bridge.cu`:
+/// `cost(m) = T0 + alpha * 128 * (1 - (120/128)^m)`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn litetree_v2_cost_ms(m: usize, t0: f32, alpha: f32) -> f32 {
+    let u_m = 128.0f32 * (1.0f32 - (120.0f32 / 128.0f32).powf(m as f32));
+    t0 + alpha * u_m
+}
+
+/// LiteTree V2 high-confidence secondary-branch suppression check.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn litetree_v2_skip_secondary(top1_prob: f32, branch_thr: f32) -> bool {
+    top1_prob >= branch_thr
+}
+
+/// LiteTree V2 calibrated edge probability (`p^conf_pow`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn litetree_v2_cal_prob(p_edge: f32, conf_pow: f32) -> f32 {
+    if conf_pow > 0.0f32 && conf_pow != 1.0f32 {
+        p_edge.clamp(0.0f32, 1.0f32).powf(conf_pow)
+    } else {
+        p_edge
+    }
+}
+
+/// Schema-free repeating-record & linear/quadratic finite-difference predictor (R20.8a).
+///
+/// Finds a repeating structural template across 3–4 consecutive records separated by a
+/// `gram4` anchor (period in `[5, 256]`, allowing ±2 token drift for digit-width growth like
+/// `99 -> 100` or `961 -> 1024`). Requires 100% identical non-digit tokens (>= 4 structural
+/// tokens, >= 60% of record) and at least one verified progressing numeric field.
+/// Returns `Some((draft, total_m))` only when at least 7 continuation tokens can be synthesized.
+pub fn match_repeating_record_16(
         &self,
         history: &[u32],
         anchor_tok: u32,
@@ -1165,6 +1262,359 @@ impl RollingSuffixMatcher {
                 }
             }
         }
+        if Self::wide_struct_v2_enabled() {
+            if let Some((v2_draft, v2_m)) =
+                self.match_repeating_record_16_v2(history, anchor_tok, digits, cap_m)
+            {
+                if best_draft.is_none_or(|(_, bm)| v2_m > bm) {
+                    best_draft = Some((v2_draft, v2_m));
+                }
+            }
+        }
+        best_draft
+    }
+
+    /// Opt-in `WideStructured` V2 repeating-record predictor (`INKLING_WIDE_STRUCT_V2=1`).
+    ///
+    /// Adapted from `cfkydev/spark-plug` (`4d9ee1bf`, Apache License 2.0),
+    /// `src/inkling_engine/wide_drafter.rs`. Expands anchor search depth from `max_back=10`
+    /// to `48` with 3-gram (`>= 2` structural), 2-gram (all structural), and 1-gram (structural,
+    /// requiring 4-record confirmation + advancing numeric field) fallbacks, period drift `<= 6`,
+    /// and record synthesis cap `step <= 80`. Every drafted token is still verified bit-exact
+    /// by the unmodified target model.
+    pub fn match_repeating_record_16_v2(
+        &self,
+        history: &[u32],
+        anchor_tok: u32,
+        digits: &DigitCodec,
+        max_m: usize,
+    ) -> Option<([u32; MAX_SAM_VERIFY_M], usize)> {
+        if digits.tok_to_digits.is_empty() {
+            return None;
+        }
+        let hlen = history.len();
+        let cap_m = max_m.clamp(1, MAX_SAM_VERIFY_M);
+        if hlen < 16 || cap_m < 8 {
+            return None;
+        }
+        let cont_limit = cap_m - 1;
+        let is_struct = |tok: u32| !digits.is_digit_tok(tok);
+
+        // Collect (end, pattern_len) candidates across 3/2/1-gram structural anchors.
+        let mut anchor_cands: Vec<(usize, usize)> = Vec::with_capacity(28);
+        let scan_back3 = 48usize.min(hlen.saturating_sub(4));
+        for back in 0..=scan_back3 {
+            let e = hlen - back;
+            if e < 3 {
+                break;
+            }
+            let pat = &history[e - 3..e];
+            if pat.iter().filter(|&&t| is_struct(t)).count() >= 2 {
+                anchor_cands.push((e, 3));
+                if anchor_cands.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        let scan_back2 = 24usize.min(hlen.saturating_sub(3));
+        for back in 0..=scan_back2 {
+            let e = hlen - back;
+            if e < 2 {
+                break;
+            }
+            let pat = &history[e - 2..e];
+            if pat.iter().all(|&t| is_struct(t)) {
+                anchor_cands.push((e, 2));
+                if anchor_cands.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        let scan_back1 = 16usize.min(hlen.saturating_sub(2));
+        for back in 0..=scan_back1 {
+            let e = hlen - back;
+            if e < 1 {
+                break;
+            }
+            if is_struct(history[e - 1]) {
+                anchor_cands.push((e, 1));
+                if anchor_cands.len() >= 28 {
+                    break;
+                }
+            }
+        }
+        if anchor_cands.is_empty() {
+            return None;
+        }
+
+        let mut recs: [Vec<RecItem>; 4] = [
+            Vec::with_capacity(64),
+            Vec::with_capacity(64),
+            Vec::with_capacity(64),
+            Vec::with_capacity(64),
+        ];
+        let mut tail_items: Vec<RecItem> = Vec::with_capacity(32);
+        let mut rules: Vec<SlotRule> = Vec::with_capacity(64);
+        let mut encoded: Vec<u32> = Vec::with_capacity(MAX_SAM_VERIFY_M);
+        let mut best_draft: Option<([u32; MAX_SAM_VERIFY_M], usize)> = None;
+
+        for (e0, plen) in anchor_cands {
+            let pat = &history[e0 - plen..e0];
+            // Find up to 4 prior occurrences of `pat` separated by [3, 256] tokens, drift <= 6.
+            let mut ends = [0usize; 5];
+            ends[0] = e0;
+            let mut found = 1usize;
+            let mut cur = e0;
+            while found < 5 && cur >= plen + 3 {
+                let min_p = cur.saturating_sub(256).max(plen);
+                let max_p = cur.saturating_sub(3);
+                let mut hit = None;
+                let mut p = max_p;
+                while p >= min_p {
+                    if &history[p - plen..p] == pat {
+                        hit = Some(p);
+                        break;
+                    }
+                    if p == min_p {
+                        break;
+                    }
+                    p -= 1;
+                }
+                if let Some(hp) = hit {
+                    if found >= 2 {
+                        let prev_per = ends[found - 2] - ends[found - 1];
+                        let cur_per = cur - hp;
+                        if prev_per.abs_diff(cur_per) > 6 {
+                            break;
+                        }
+                    }
+                    ends[found] = hp;
+                    found += 1;
+                    cur = hp;
+                } else {
+                    break;
+                }
+            }
+            // Require at least 3 completed records (R2=[e3,e2), R1=[e2,e1), R0=[e1,e0)).
+            if found < 4 {
+                continue;
+            }
+            let (e1, e2, e3) = (ends[1], ends[2], ends[3]);
+            if !Self::parse_items(&history[e1..e0], digits, &mut recs[0])
+                || !Self::parse_items(&history[e2..e1], digits, &mut recs[1])
+                || !Self::parse_items(&history[e3..e2], digits, &mut recs[2])
+                || !Self::parse_items(&history[e0..hlen], digits, &mut tail_items)
+            {
+                continue;
+            }
+            let rlen = recs[0].len();
+            if rlen < 3 || recs[1].len() != rlen || recs[2].len() != rlen || tail_items.len() >= rlen
+            {
+                continue;
+            }
+            let has_r3 = found >= 5
+                && Self::parse_items(&history[ends[4]..e3], digits, &mut recs[3])
+                && recs[3].len() == rlen;
+
+            let mut struct_toks = 0usize;
+            let mut progressing_nums = 0usize;
+            let mut cycle_toks = 0usize;
+            let mut ok = true;
+            rules.clear();
+            for idx in 0..rlen {
+                match (recs[0][idx], recs[1][idx], recs[2][idx]) {
+                    (RecItem::Tok(ta), RecItem::Tok(tb), RecItem::Tok(tc)) => {
+                        if ta == tb && tb == tc {
+                            struct_toks += 1;
+                            rules.push(SlotRule::ConstTok(ta));
+                        } else if ta == tc && has_r3 && recs[3][idx] == RecItem::Tok(tb) {
+                            struct_toks += 1;
+                            cycle_toks += 1;
+                            rules.push(SlotRule::Cycle2Tok(tb, ta));
+                        } else if has_r3 {
+                            if let RecItem::Tok(td) = recs[3][idx] {
+                                if ta == td && ta != tb && tb != tc && ta != tc {
+                                    struct_toks += 1;
+                                    cycle_toks += 1;
+                                    rules.push(SlotRule::Cycle3Tok(tc, tb, ta));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    (
+                        RecItem::Num { val: va, .. },
+                        RecItem::Num { val: vb, .. },
+                        RecItem::Num { val: vc, .. },
+                    ) => {
+                        let mut vals = [vc, vb, va, 0];
+                        let mut nv = 3usize;
+                        if has_r3 {
+                            if let RecItem::Num { val: vd, .. } = recs[3][idx] {
+                                vals = [vd, vc, vb, va];
+                                nv = 4;
+                            }
+                        }
+                        if Self::predict_num_field(&vals[..nv], 1).is_none() {
+                            ok = false;
+                            break;
+                        }
+                        if va != vb || vb != vc {
+                            progressing_nums += 1;
+                        }
+                        rules.push(SlotRule::NumField);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let min_fs = if plen <= 2 { 2 } else { 3 };
+            if plen == 1 && (!has_r3 || progressing_nums == 0) {
+                continue;
+            }
+            if !ok || struct_toks < min_fs || struct_toks * 2 < rlen || (progressing_nums == 0 && cycle_toks == 0) {
+                continue;
+            }
+
+            // Synthesize step 1 and verify the partial current tail [e0, hlen) matches verbatim.
+            encoded.clear();
+            let mut cur_prefix_ok = true;
+            for idx in 0..rlen {
+                match rules[idx] {
+                    SlotRule::ConstTok(t) => encoded.push(t),
+                    SlotRule::Cycle2Tok(s1, _) => encoded.push(s1),
+                    SlotRule::Cycle3Tok(s1, _, _) => encoded.push(s1),
+                    SlotRule::Wildcard => {
+                        cur_prefix_ok = false;
+                        break;
+                    }
+                    SlotRule::NumField => {
+                        let (
+                            RecItem::Num { val: v0, pad_width: pw0 },
+                            RecItem::Num { val: v1, pad_width: pw1 },
+                            RecItem::Num { val: v2, .. },
+                        ) = (recs[0][idx], recs[1][idx], recs[2][idx])
+                        else {
+                            cur_prefix_ok = false;
+                            break;
+                        };
+                        let mut vals = [v2, v1, v0, 0];
+                        let mut nv = 3usize;
+                        if has_r3 {
+                            if let RecItem::Num { val: v3, .. } = recs[3][idx] {
+                                vals = [v3, v2, v1, v0];
+                                nv = 4;
+                            }
+                        }
+                        let Some(next_val) = Self::predict_num_field(&vals[..nv], 1) else {
+                            cur_prefix_ok = false;
+                            break;
+                        };
+                        let pad = match (pw0, pw1) {
+                            (Some(a), Some(b)) if a == b => Some(a as usize),
+                            _ => None,
+                        };
+                        if !digits.encode_number(next_val, pad, &mut encoded) {
+                            cur_prefix_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            let cur_prefix = &history[e0..hlen];
+            if !cur_prefix_ok || cur_prefix.len() > encoded.len() || &encoded[..cur_prefix.len()] != cur_prefix {
+                continue;
+            }
+
+            // Keep continuation after the matched tail prefix, then synthesize steps 2..=80.
+            let mut synth: Vec<u32> = Vec::with_capacity(cont_limit + 32);
+            synth.extend_from_slice(&encoded[cur_prefix.len()..]);
+            let mut rec_step = 2i64;
+            while synth.len() < cont_limit && rec_step <= 80 {
+                let mut step_ok = true;
+                let before_step = synth.len();
+                for idx in 0..rlen {
+                    match rules[idx] {
+                        SlotRule::ConstTok(t) => synth.push(t),
+                        SlotRule::Cycle2Tok(s1, s2) => {
+                            synth.push(if rec_step % 2 == 1 { s1 } else { s2 });
+                        }
+                        SlotRule::Cycle3Tok(s1, s2, s3) => {
+                            synth.push(match (rec_step - 1) % 3 {
+                                0 => s1,
+                                1 => s2,
+                                _ => s3,
+                            });
+                        }
+                        SlotRule::Wildcard => {
+                            step_ok = false;
+                            break;
+                        }
+                        SlotRule::NumField => {
+                            let (
+                                RecItem::Num { val: v0, pad_width: pw0 },
+                                RecItem::Num { val: v1, pad_width: pw1 },
+                                RecItem::Num { val: v2, .. },
+                            ) = (recs[0][idx], recs[1][idx], recs[2][idx])
+                            else {
+                                step_ok = false;
+                                break;
+                            };
+                            let mut vals = [v2, v1, v0, 0];
+                            let mut nv = 3usize;
+                            if has_r3 {
+                                if let RecItem::Num { val: v3, .. } = recs[3][idx] {
+                                    vals = [v3, v2, v1, v0];
+                                    nv = 4;
+                                }
+                            }
+                            let Some(next_val) = Self::predict_num_field(&vals[..nv], rec_step) else {
+                                step_ok = false;
+                                break;
+                            };
+                            let pad = match (pw0, pw1) {
+                                (Some(a), Some(b)) if a == b => Some(a as usize),
+                                _ => None,
+                            };
+                            if !digits.encode_number(next_val, pad, &mut synth) {
+                                step_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if synth.len() >= cont_limit {
+                        break;
+                    }
+                }
+                if !step_ok {
+                    synth.truncate(before_step);
+                    break;
+                }
+                rec_step += 1;
+            }
+            let produced = synth.len().min(cont_limit);
+            if produced >= 7 {
+                let mut draft = [anchor_tok; MAX_SAM_VERIFY_M];
+                draft[1..1 + produced].copy_from_slice(&synth[..produced]);
+                let total_m = 1 + produced;
+                if best_draft.is_none_or(|(_, bm)| total_m > bm) {
+                    best_draft = Some((draft, total_m));
+                    if total_m == cap_m {
+                        return best_draft;
+                    }
+                }
+            }
+        }
         best_draft
     }
 
@@ -1602,6 +2052,91 @@ fn expected_accept_from_probs(probs: &[f32], m: usize) -> f64 {
 /// For neural DFlash2 hits, optionally calibrates per-slot raw probabilities using the
 /// empirical `df-SLDF2x` survival table (`INKLING_VCAP_MODE=calibrated|legacy`).
 /// Preserves 100% bitwise exact greedy parity.
+/// Same as `select_adaptive_verify_width_specdec_cal`, accepting an explicit neural
+/// block cap (`8` for v5/v7/v8, `16` for Looped-DFlash2 `block_size=16`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_adaptive_verify_width_specdec_cal_cap(
+    accepted_ema: f64,
+    used_sam: bool,
+    mean_margin: f32,
+    pos_probs: Option<&[f32]>,
+    pos_margins: Option<&[f32]>,
+    use_calibrated: bool,
+    remaining_tokens: usize,
+    neural_cap: usize,
+) -> usize {
+    let cap_max = if used_sam { MAX_SAM_VERIFY_M } else { neural_cap.clamp(1, 16) };
+    let cap = remaining_tokens.clamp(1, cap_max);
+
+    if used_sam {
+        for &w in &[256usize, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8] {
+            if cap >= w {
+                return w;
+            }
+        }
+        return GRAPH_VERIFY_WIDTHS
+            .iter()
+            .copied()
+            .filter(|&w| w <= cap)
+            .last()
+            .unwrap_or(1);
+    }
+
+    let draft_ms = GB10_DRAFT_MS;
+    if let Some(probs) = pos_probs.filter(|p| !p.is_empty()) {
+        if probs.iter().any(|p| !p.is_finite())
+            || pos_margins.is_some_and(|ms| ms.iter().any(|m| !m.is_finite()))
+            || probs.iter().all(|&p| p <= 0.0)
+        {
+            return 1;
+        }
+        let cal_buf: Vec<f32>;
+        let eff_probs: &[f32] = if use_calibrated {
+            cal_buf = probs
+                .iter()
+                .enumerate()
+                .map(|(k, &raw_p)| {
+                    let marg = pos_margins
+                        .and_then(|ms| ms.get(k).copied())
+                        .unwrap_or(mean_margin);
+                    calibrate_draft_slot_prob(k, raw_p, marg) as f32
+                })
+                .collect();
+            &cal_buf
+        } else {
+            probs
+        };
+        let min_p1 = spec_min_p1_env();
+        if min_p1 > 0.0 && (eff_probs[0] as f64) < min_p1 {
+            return 1;
+        }
+        let mut best_m = 1usize;
+        let mut best_tps = -1.0f64;
+        for &m in &GRAPH_VERIFY_WIDTHS {
+            if m > cap {
+                break;
+            }
+            let exp_acc = expected_accept_from_probs(eff_probs, m);
+            let tps = exp_acc / (draft_ms + gb10_verify_latency_ms(m));
+            if tps > best_tps {
+                best_tps = tps;
+                best_m = m;
+            }
+        }
+        return best_m;
+    }
+
+    select_adaptive_verify_width_specdec_cal(
+        accepted_ema,
+        used_sam,
+        mean_margin,
+        pos_probs,
+        pos_margins,
+        use_calibrated,
+        remaining_tokens,
+    )
+}
+
 pub fn select_adaptive_verify_width_specdec_cal(
     accepted_ema: f64,
     used_sam: bool,
@@ -2243,6 +2778,120 @@ pub struct StreamGenResult {
     pub hit_eos: bool,
 }
 
+/// Auto-detected DFlash2 configuration metadata supporting both standard `v5`/`v7`/`v8`
+/// (`block_size=8`, layers `[1,3]` global) and Apache-2.0 `cfkydev/Inkling-2-Mini-Looped-DFlash2`
+/// (`block_size=16`, all 5 layers `sliding_attention`, `gated_hidden_recurrence` controller).
+/// See `THIRD_PARTY_NOTICES.md`.
+#[derive(Debug, Clone, PartialEq)]
+struct DFlash2ConfigMeta {
+    softcap: f32,
+    mask_token_id: i32,
+    block_size: i32,
+    all_swa: bool,
+    swa_window: i32,
+    has_loop_ctrl: bool,
+    loop_rank: i32,
+    loop_max_loops: i32,
+    loop_h_blend: f32,
+}
+
+fn parse_dflash2_config_meta(cfg_json: &serde_json::Value) -> Result<DFlash2ConfigMeta> {
+    let dcfg = if cfg_json.get("dflash_config").is_some_and(|v| v.is_object()) {
+        &cfg_json["dflash_config"]
+    } else {
+        cfg_json
+    };
+    let softcap = dcfg["final_logit_softcapping"].as_f64().unwrap_or(30.0) as f32;
+    let mask_token_id_i64 = dcfg["mask_token_id"].as_i64().unwrap_or(200_056);
+    let mask_token_id = i32::try_from(mask_token_id_i64)
+        .ok()
+        .filter(|&id| (0..200_058).contains(&id))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid dflash2 mask_token_id={} (expected [0, 200058))",
+                mask_token_id_i64
+            )
+        })?;
+    let block_size_i64 = dcfg
+        .get("block_size")
+        .or_else(|| cfg_json.get("block_size"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(8);
+    let block_size = match block_size_i64 {
+        8 | 16 => block_size_i64 as i32,
+        other => anyhow::bail!("unsupported dflash2 block_size={other} (expected 8 or 16)"),
+    };
+    let layer_types = dcfg
+        .get("layer_types")
+        .or_else(|| cfg_json.get("layer_types"))
+        .and_then(|v| v.as_array());
+    let all_swa = layer_types.is_some_and(|arr| {
+        arr.len() == 5
+            && arr
+                .iter()
+                .all(|x| x.as_str() == Some("sliding_attention"))
+    });
+    let swa_window_i64 = dcfg
+        .get("sliding_window")
+        .or_else(|| cfg_json.get("sliding_window"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(2048);
+    let swa_window = i32::try_from(swa_window_i64)
+        .ok()
+        .filter(|&w| w > 0)
+        .unwrap_or(2048);
+
+    let lc = dcfg
+        .get("loop_controller")
+        .or_else(|| cfg_json.get("loop_controller"))
+        .filter(|v| v.is_object());
+    let (has_loop_ctrl, loop_rank, loop_max_loops, loop_h_blend) = if let Some(lc) = lc {
+        let ty = lc.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ty != "gated_hidden_recurrence" {
+            anyhow::bail!(
+                "unsupported dflash2 loop_controller.type={ty:?} (expected \"gated_hidden_recurrence\")"
+            );
+        }
+        let rank = lc.get("rank").and_then(|v| v.as_i64()).unwrap_or(64) as i32;
+        if rank != 64 {
+            anyhow::bail!("unsupported dflash2 loop_controller.rank={rank} (expected 64)");
+        }
+        let max_loops = lc.get("max_loops").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+        if !(1..=3).contains(&max_loops) {
+            anyhow::bail!(
+                "unsupported dflash2 loop_controller.max_loops={max_loops} (expected 1..=3)"
+            );
+        }
+        let h_blend = (lc.get("h_blend").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32)
+            .clamp(0.0, 1.0);
+        (true, rank, max_loops, h_blend)
+    } else {
+        (false, 0, 0, 1.0)
+    };
+
+    Ok(DFlash2ConfigMeta {
+        softcap,
+        mask_token_id,
+        block_size,
+        all_swa,
+        swa_window,
+        has_loop_ctrl,
+        loop_rank,
+        loop_max_loops,
+        loop_h_blend,
+    })
+}
+
+fn d5_dloop_passes_env(has_loop_ctrl: bool) -> i32 {
+    if !has_loop_ctrl {
+        return 0;
+    }
+    match std::env::var("INKLING_D5_DLOOP_PASSES") {
+        Ok(v) => v.trim().parse::<i32>().unwrap_or(2).clamp(0, 2),
+        Err(_) => 2,
+    }
+}
+
 impl InklingEngineRuntime {
     /// Load `Inkling-2-Mini` (`model-00001-of-00001.safetensors` + `tokenizer.json`) onto GB10
     /// under a formally verified unified memory budget plan.
@@ -2563,91 +3212,131 @@ impl InklingEngineRuntime {
         self.load_dflash(model_dir, hot_vocab_path, ctx_cap)
     }
 
-    /// R11: Load the 5-layer `incoai/Inkling-2-Mini-DFlash2` drafter (`model.safetensors`, 81 tensors),
-    /// quantize its linear layers to FP8 E4M3 on GPU, and build the 64K FP8 hot-vocab head.
-    pub fn load_dflash2_v5(
-        &mut self,
-        drafter_dir: &Path,
-        hot_vocab_path: Option<&Path>,
-        ctx_cap: i32,
-    ) -> Result<()> {
-        let t0 = Instant::now();
-        let cfg_path = drafter_dir.join("config.json");
-        let cfg_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&cfg_path)
-                .with_context(|| format!("failed reading {}", cfg_path.display()))?,
+/// R11: Load the 5-layer `incoai/Inkling-2-Mini-DFlash2` drafter (`model.safetensors`, 81 tensors)
+/// or auto-detected Apache-2.0 `cfkydev/Inkling-2-Mini-Looped-DFlash2` (86 tensors, `block_size=16`),
+/// quantize its linear layers to FP8 E4M3 on GPU, and build the 64K FP8 hot-vocab head.
+pub fn load_dflash2_v5(
+    &mut self,
+    drafter_dir: &Path,
+    hot_vocab_path: Option<&Path>,
+    ctx_cap: i32,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let cfg_path = drafter_dir.join("config.json");
+    let cfg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("failed reading {}", cfg_path.display()))?,
+    )
+    .with_context(|| format!("invalid JSON in {}", cfg_path.display()))?;
+    let meta = parse_dflash2_config_meta(&cfg_json)?;
+
+    let st_path = drafter_dir.join("model.safetensors");
+    let st = SafeTensorsFile::open(&st_path)
+        .with_context(|| format!("failed opening {}", st_path.display()))?;
+    let has_loop_ctrl = st
+        .validate_dflash2_v5_or_looped()
+        .with_context(|| format!("incompatible DFlash2 checkpoint {}", st_path.display()))?;
+    if has_loop_ctrl != meta.has_loop_ctrl {
+        anyhow::bail!(
+            "DFlash2 config/checkpoint mismatch in {}: config loop_controller={}, safetensors loop_controller={}",
+            drafter_dir.display(),
+            meta.has_loop_ctrl,
+            has_loop_ctrl
+        );
+    }
+    let dloop_passes = d5_dloop_passes_env(has_loop_ctrl);
+    let (loop_msg_norm, loop_down, loop_forget, loop_gain, loop_step_emb) = if has_loop_ctrl {
+        (
+            st.tensor_bytes("loop_controller.msg_norm.weight")?.as_ptr(),
+            st.tensor_bytes("loop_controller.down.weight")?.as_ptr(),
+            st.tensor_bytes("loop_controller.forget.weight")?.as_ptr(),
+            st.tensor_bytes("loop_controller.gain.weight")?.as_ptr(),
+            st.tensor_bytes("loop_controller.step_emb")?.as_ptr(),
         )
-        .with_context(|| format!("invalid JSON in {}", cfg_path.display()))?;
-        let dcfg = &cfg_json["dflash_config"];
-        let softcap = dcfg["final_logit_softcapping"].as_f64().unwrap_or(30.0) as f32;
-        let mask_token_id_i64 = dcfg["mask_token_id"].as_i64().unwrap_or(200_056);
-        let mask_token_id = i32::try_from(mask_token_id_i64)
-            .ok()
-            .filter(|&id| (0..200_058).contains(&id))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "invalid dflash2 mask_token_id={} (expected [0, 200058))",
-                    mask_token_id_i64
-                )
-            })?;
+    } else {
+        (
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    let hot_limit = std::env::var("INKLING_HOT_VOCAB_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| (1024..=200_058).contains(&n))
+        .unwrap_or(65_536);
+    let hot_ids = load_hot_vocab_ids(hot_vocab_path, hot_limit)?;
 
-        let st_path = drafter_dir.join("model.safetensors");
-        let st = SafeTensorsFile::open(&st_path)
-            .with_context(|| format!("failed opening {}", st_path.display()))?;
-        st.validate_dflash2_v5()
-            .with_context(|| format!("incompatible DFlash2 checkpoint {}", st_path.display()))?;
-        let hot_limit = std::env::var("INKLING_HOT_VOCAB_LIMIT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| (1024..=200_058).contains(&n))
-            .unwrap_or(65_536);
-        let hot_ids = load_hot_vocab_ids(hot_vocab_path, hot_limit)?;
+    let layer_up = |l: usize| -> Result<InklingDFlash2V5LayerUpload> {
+        let p = format!("layers.{}", l);
+        Ok(InklingDFlash2V5LayerUpload {
+            input_ln: st.tensor_bytes(&format!("{}.input_layernorm.weight", p))?.as_ptr(),
+            post_attn_ln: st.tensor_bytes(&format!("{}.post_attention_layernorm.weight", p))?.as_ptr(),
+            q_proj: st.tensor_bytes(&format!("{}.self_attn.q_proj.weight", p))?.as_ptr(),
+            k_proj: st.tensor_bytes(&format!("{}.self_attn.k_proj.weight", p))?.as_ptr(),
+            v_proj: st.tensor_bytes(&format!("{}.self_attn.v_proj.weight", p))?.as_ptr(),
+            o_proj: st.tensor_bytes(&format!("{}.self_attn.o_proj.weight", p))?.as_ptr(),
+            q_norm: st.tensor_bytes(&format!("{}.self_attn.q_norm.weight", p))?.as_ptr(),
+            k_norm: st.tensor_bytes(&format!("{}.self_attn.k_norm.weight", p))?.as_ptr(),
+            attn_conv_base: st.tensor_bytes(&format!("{}.attention_conv.base_kernel", p))?.as_ptr(),
+            attn_conv_proj: st.tensor_bytes(&format!("{}.attention_conv.kernel_projection.weight", p))?.as_ptr(),
+            mlp_conv_base: st.tensor_bytes(&format!("{}.mlp_conv.base_kernel", p))?.as_ptr(),
+            mlp_conv_proj: st.tensor_bytes(&format!("{}.mlp_conv.kernel_projection.weight", p))?.as_ptr(),
+            gate_proj: st.tensor_bytes(&format!("{}.mlp.gate_proj.weight", p))?.as_ptr(),
+            up_proj: st.tensor_bytes(&format!("{}.mlp.up_proj.weight", p))?.as_ptr(),
+            down_proj: st.tensor_bytes(&format!("{}.mlp.down_proj.weight", p))?.as_ptr(),
+        })
+    };
 
-        let layer_up = |l: usize| -> Result<InklingDFlash2V5LayerUpload> {
-            let p = format!("layers.{}", l);
-            Ok(InklingDFlash2V5LayerUpload {
-                input_ln: st.tensor_bytes(&format!("{}.input_layernorm.weight", p))?.as_ptr(),
-                post_attn_ln: st.tensor_bytes(&format!("{}.post_attention_layernorm.weight", p))?.as_ptr(),
-                q_proj: st.tensor_bytes(&format!("{}.self_attn.q_proj.weight", p))?.as_ptr(),
-                k_proj: st.tensor_bytes(&format!("{}.self_attn.k_proj.weight", p))?.as_ptr(),
-                v_proj: st.tensor_bytes(&format!("{}.self_attn.v_proj.weight", p))?.as_ptr(),
-                o_proj: st.tensor_bytes(&format!("{}.self_attn.o_proj.weight", p))?.as_ptr(),
-                q_norm: st.tensor_bytes(&format!("{}.self_attn.q_norm.weight", p))?.as_ptr(),
-                k_norm: st.tensor_bytes(&format!("{}.self_attn.k_norm.weight", p))?.as_ptr(),
-                attn_conv_base: st.tensor_bytes(&format!("{}.attention_conv.base_kernel", p))?.as_ptr(),
-                attn_conv_proj: st.tensor_bytes(&format!("{}.attention_conv.kernel_projection.weight", p))?.as_ptr(),
-                mlp_conv_base: st.tensor_bytes(&format!("{}.mlp_conv.base_kernel", p))?.as_ptr(),
-                mlp_conv_proj: st.tensor_bytes(&format!("{}.mlp_conv.kernel_projection.weight", p))?.as_ptr(),
-                gate_proj: st.tensor_bytes(&format!("{}.mlp.gate_proj.weight", p))?.as_ptr(),
-                up_proj: st.tensor_bytes(&format!("{}.mlp.up_proj.weight", p))?.as_ptr(),
-                down_proj: st.tensor_bytes(&format!("{}.mlp.down_proj.weight", p))?.as_ptr(),
-            })
-        };
+    let up = InklingDFlash2V5Upload {
+        fc_weight: st.tensor_bytes("fc.weight")?.as_ptr(),
+        hidden_norm: st.tensor_bytes("hidden_norm.weight")?.as_ptr(),
+        final_norm: st.tensor_bytes("norm.weight")?.as_ptr(),
+        layers: [layer_up(0)?, layer_up(1)?, layer_up(2)?, layer_up(3)?, layer_up(4)?],
+        sel_hidden_proj: st.tensor_bytes("candidate_selector.hidden_projection.weight")?.as_ptr(),
+        sel_pred_cb: st.tensor_bytes("candidate_selector.predecessor_codebook")?.as_ptr(),
+        sel_succ_cb: st.tensor_bytes("candidate_selector.successor_codebook")?.as_ptr(),
+        final_logit_softcap: meta.softcap,
+        mask_token_id: meta.mask_token_id,
+        hot_vocab_ids: if hot_ids.is_empty() { std::ptr::null() } else { hot_ids.as_ptr() },
+        hot_vocab_n: hot_ids.len() as i32,
+        block_size: meta.block_size,
+        all_swa: i32::from(meta.all_swa),
+        swa_window: meta.swa_window,
+        has_loop_ctrl: i32::from(has_loop_ctrl),
+        loop_rank: meta.loop_rank,
+        loop_max_loops: meta.loop_max_loops,
+        loop_h_blend: meta.loop_h_blend,
+        dloop_passes,
+        loop_msg_norm,
+        loop_down,
+        loop_forget,
+        loop_gain,
+        loop_step_emb,
+    };
 
-        let up = InklingDFlash2V5Upload {
-            fc_weight: st.tensor_bytes("fc.weight")?.as_ptr(),
-            hidden_norm: st.tensor_bytes("hidden_norm.weight")?.as_ptr(),
-            final_norm: st.tensor_bytes("norm.weight")?.as_ptr(),
-            layers: [layer_up(0)?, layer_up(1)?, layer_up(2)?, layer_up(3)?, layer_up(4)?],
-            sel_hidden_proj: st.tensor_bytes("candidate_selector.hidden_projection.weight")?.as_ptr(),
-            sel_pred_cb: st.tensor_bytes("candidate_selector.predecessor_codebook")?.as_ptr(),
-            sel_succ_cb: st.tensor_bytes("candidate_selector.successor_codebook")?.as_ptr(),
-            final_logit_softcap: softcap,
-            mask_token_id,
-            hot_vocab_ids: if hot_ids.is_empty() { std::ptr::null() } else { hot_ids.as_ptr() },
-            hot_vocab_n: hot_ids.len() as i32,
-        };
-
-        self.gpu.upload_dflash2_v5(&up, ctx_cap)?;
-        self.dflash_loaded = true;
-        self.drafter_kind = "dflash2-v5-fp8";
-        self.drafter_ctx_cap = ctx_cap.max(0) as usize;
+    self.gpu.upload_dflash2_v5(&up, ctx_cap)?;
+    self.dflash_loaded = true;
+    self.drafter_kind = if has_loop_ctrl {
+        "dflash2-looped-fp8"
+    } else {
+        "dflash2-v5-fp8"
+    };
+    self.drafter_ctx_cap = ctx_cap.max(0) as usize;
+    if has_loop_ctrl {
+        eprintln!(
+            "[runtime] Loaded Looped-DFlash2 (block_size={}, all_swa={}, W={}, rank={}, max_loops={}, h_blend={:.3}, dloop_passes={})",
+            meta.block_size, meta.all_swa, meta.swa_window, meta.loop_rank, meta.loop_max_loops, meta.loop_h_blend, dloop_passes
+        );
+    }
         eprintln!(
             "[DFLASH2-V5] Loaded 5-layer FP8 DFlash2DraftModel + {}-token FP8 hot-vocab head (ctx_cap={}, mask_id={}, softcap={:.1}) in {:.2}s",
             if hot_ids.is_empty() { 200_058 } else { hot_ids.len() },
             ctx_cap,
-            mask_token_id,
-            softcap,
+            meta.mask_token_id,
+            meta.softcap,
             t0.elapsed().as_secs_f64()
         );
         Ok(())
@@ -3059,28 +3748,68 @@ impl InklingEngineRuntime {
             self.gpu.reset_kv()?;
         }
 
-        if use_prefix_cache && n >= 256 {
-            let mid = n - 128;
-            if pos < mid {
-                self.prefill_range(prompt_tokens, pos, mid, adapter_slot, inject_dflash_ctx)?;
-                pos = mid;
-                if let Err(e) = self.gpu.save_prefix_ckpt(1) {
-                    self.prefix_cache.invalidate_all();
-                    return Err(e.into());
+        let ckpt_slot1 = (use_prefix_cache && n >= 256).then_some(n - 128);
+        if use_prefix_cache && pf_single_pass_8k_enabled() && n >= 2 && pos < n - 1 {
+            let plan = plan_prefill_chunks(pos, n - 1, pf_max_chunk(), ckpt_slot1, true);
+            for step in plan {
+                let len = step.end - step.start;
+                let inj = inject_dflash_ctx && (step.end <= self.drafter_ctx_cap);
+                if let Some(cp) = step.ckpt_slot1_pos {
+                    let ckpt_m = cp - step.start;
+                    if let Err(e) = self.gpu.prefill_chunk_ckpt(
+                        &prompt_tokens[step.start..step.end],
+                        step.start,
+                        adapter_slot,
+                        inj,
+                        1,
+                        ckpt_m,
+                    ) {
+                        self.prefix_cache.invalidate_all();
+                        return Err(e.into());
+                    }
+                    self.prefix_cache.record_save(1, &prompt_tokens[..cp], adapter_slot, cache_salt);
+                } else if len >= 64 {
+                    if let Err(e) = self.gpu.prefill_chunk(
+                        &prompt_tokens[step.start..step.end],
+                        step.start,
+                        adapter_slot,
+                        inj,
+                    ) {
+                        self.prefix_cache.invalidate_all();
+                        return Err(e.into());
+                    }
+                } else {
+                    self.prefill_range(prompt_tokens, step.start, step.end, adapter_slot, inject_dflash_ctx)?;
                 }
-                self.prefix_cache.record_save(1, &prompt_tokens[..mid], adapter_slot, cache_salt);
             }
-        }
-
-        if use_prefix_cache && n >= 2 && pos < n - 1 {
-            self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
             if let Err(e) = self.gpu.save_prefix_ckpt(0) {
                 self.prefix_cache.invalidate_all();
                 return Err(e.into());
             }
             self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
-        } else if !use_prefix_cache && n > 1 {
-            self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
+        } else {
+            if let Some(mid) = ckpt_slot1 {
+                if pos < mid {
+                    self.prefill_range(prompt_tokens, pos, mid, adapter_slot, inject_dflash_ctx)?;
+                    pos = mid;
+                    if let Err(e) = self.gpu.save_prefix_ckpt(1) {
+                        self.prefix_cache.invalidate_all();
+                        return Err(e.into());
+                    }
+                    self.prefix_cache.record_save(1, &prompt_tokens[..mid], adapter_slot, cache_salt);
+                }
+            }
+
+            if use_prefix_cache && n >= 2 && pos < n - 1 {
+                self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
+                if let Err(e) = self.gpu.save_prefix_ckpt(0) {
+                    self.prefix_cache.invalidate_all();
+                    return Err(e.into());
+                }
+                self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
+            } else if !use_prefix_cache && n > 1 {
+                self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
+            }
         }
 
         let mut argmax = [0u32; 1];
@@ -3098,9 +3827,17 @@ impl InklingEngineRuntime {
             return Err(e.into());
         }
         // Fail closed before emitting the first token if any KV12S spill pool overflowed during prefill.
-        if let Err(e) = self.gpu.check_kv12s_overflow() {
-            self.prefix_cache.invalidate_all();
-            return Err(e.into());
+        // When INKLING_SKIP_DUP_OVF_SYNC!=0 (default 1, =0 kill-switch), rely on forward_batch having already
+        // synced and returned -20 if any KV12S spill pool overflowed (inkling_runtime.cu:3824-3834).
+        static SKIP_DUP_OVF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_dup_ovf = *SKIP_DUP_OVF.get_or_init(|| {
+            std::env::var("INKLING_SKIP_DUP_OVF_SYNC").ok().as_deref() != Some("0")
+        });
+        if !skip_dup_ovf {
+            if let Err(e) = self.gpu.check_kv12s_overflow() {
+                self.prefix_cache.invalidate_all();
+                return Err(e.into());
+            }
         }
         Ok((argmax[0], 0, cached_prompt_tokens))
     }
@@ -3335,7 +4072,13 @@ impl InklingEngineRuntime {
         let mut total_draft_ms = 0.0f64;
         let mut total_verify_ms = 0.0f64;
         let mut accepted_ema = 5.0f64;
-        let is_v5 = self.drafter_kind == "dflash2-v5-fp8";
+        let is_v5 =
+            self.drafter_kind == "dflash2-v5-fp8" || self.drafter_kind == "dflash2-looped-fp8";
+        let drafter_blk = if is_v5 {
+            self.gpu.dflash_block_size().clamp(8, 16)
+        } else {
+            MAX_VERIFY_M
+        };
         let sam_cap_m = if is_v5 { sam_max_m_env() } else { MAX_VERIFY_M };
         let max_kv_toks = (self.budget.allocated_global_kv_pages as usize) * 128;
         let ddtree_auto_margin: Option<f32> = match std::env::var("INKLING_DDTREE_AUTO_MARGIN") {
@@ -3366,6 +4109,8 @@ impl InklingEngineRuntime {
             let mut used_sam_record = false;
             let mut used_draft = false;
             let mut mean_margin = 0.0f32;
+            let mut looped16_probs: Option<[f32; 15]> = None;
+            let mut looped16_margins: Option<[f32; 15]> = None;
             let mut tree_opt = None;
 
             if enable_sam {
@@ -3395,8 +4140,8 @@ impl InklingEngineRuntime {
                 }
             }
 
-            // Fail-safe guard: never attend drafter past its allocated ctx_cap (v3 or v5).
-            let drafter_oob = self.drafter_ctx_cap == 0 || pos + MAX_VERIFY_M >= self.drafter_ctx_cap;
+            // Fail-safe guard: never attend drafter past its allocated ctx_cap (v3, v5, or looped-16).
+            let drafter_oob = self.drafter_ctx_cap == 0 || pos + drafter_blk >= self.drafter_ctx_cap;
             if !used_sam && !drafter_oob {
                 used_draft = true;
                 {
@@ -3430,6 +4175,34 @@ impl InklingEngineRuntime {
                                 auto_tree_on = false;
                             }
                             tree_opt = Some(tree);
+                        }
+                        Err(e) => {
+                            self.prefix_cache.invalidate_all();
+                            return Err(e.into());
+                        }
+                    }
+                } else if drafter_blk == 16 {
+                    // Looped-DFlash2 P0 fix: fetch ALL 16 draft tokens + 15 probs/margins
+                    // so Pass-1's refined [lp+1..16) tail reaches target verification!
+                    match self.gpu.draft_block16_conf(anchor_tok, pos, last_f_rnn_idx) {
+                        Ok((toks, probs15, margins15, margin)) => {
+                            draft_block[..16].copy_from_slice(&toks);
+                            looped16_probs = Some(probs15);
+                            looped16_margins = Some(margins15);
+                            mean_margin = margin;
+                            if mean_margin.is_finite() {
+                                margin_ema = 0.7 * margin_ema + 0.3 * mean_margin;
+                                if let Some(thr) = ddtree_auto_margin {
+                                    auto_tree_on = if auto_tree_on {
+                                        margin_ema <= thr + 0.15
+                                    } else {
+                                        margin_ema < thr - 0.15
+                                    };
+                                }
+                            } else {
+                                margin_ema = 3.0;
+                                auto_tree_on = false;
+                            }
                         }
                         Err(e) => {
                             self.prefix_cache.invalidate_all();
@@ -3646,6 +4419,20 @@ impl InklingEngineRuntime {
                 }
             } else if !used_sam && drafter_oob {
                 1
+            } else if !used_sam && looped16_probs.is_some() {
+                let p15 = looped16_probs.as_ref().unwrap();
+                let m15 = looped16_margins.as_ref().unwrap();
+                let desired = select_adaptive_verify_width_specdec_cal_cap(
+                    accepted_ema,
+                    false,
+                    mean_margin,
+                    Some(p15.as_slice()),
+                    Some(m15.as_slice()),
+                    vcap_calibrated_enabled(),
+                    remaining.min(16),
+                    16,
+                );
+                cap_verify_m_for_pos(pos, desired, max_kv_toks)
             } else {
                 let (pos_probs, pos_margins) = if !used_sam {
                     (
@@ -4403,6 +5190,17 @@ impl InklingEngineRuntime {
             // R225/Astra P1#2: Chunk neural misses in batches of <= 8 so >8 concurrent misses never abort.
             for chunk in neural_misses.chunks(8) {
                 if use_batch_draft && chunk.len() >= 2 {
+                    // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in batched recent-256 cold vocab.
+                    static D5_HOT_RECENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *D5_HOT_RECENT.get_or_init(|| {
+                        std::env::var("INKLING_D5_HOT_RECENT").ok().as_deref() != Some("0")
+                    }) {
+                        for &(idx, slot, _anchor, _pos, _max_l) in chunk {
+                            let hist = &active[idx].history;
+                            let tail_start = hist.len().saturating_sub(2048);
+                            self.gpu.dflash_set_recent_vocab_slot(slot, &hist[tail_start..]);
+                        }
+                    }
                     let b_slots: Vec<i32> = chunk.iter().map(|x| x.1).collect();
                     let b_toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
                     let b_pos: Vec<usize> = chunk.iter().map(|x| x.3).collect();
@@ -4416,6 +5214,32 @@ impl InklingEngineRuntime {
                         );
                         seg_drafts[idx][..max_l].copy_from_slice(&drafts[k][..max_l]);
                         seg_lens[idx] = max_l;
+                    }
+                    // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in greedy-only BatchSamMatcher.
+                    let bsam = crate::suffix_automaton::batch_sam_config();
+                    if bsam.enabled && b <= 8 {
+                        let max_total = if b <= 4 { 32usize } else { 64usize };
+                        let mut cur_total: usize = seg_lens.iter().sum();
+                        for &(idx, _slot, anchor, _pos, max_l) in chunk {
+                            let cur_l = seg_lens[idx];
+                            if let Some(merged) = crate::suffix_automaton::batch_sam_match_draft(
+                                &active[idx].history,
+                                anchor,
+                                &seg_drafts[idx][..cur_l],
+                                max_l,
+                                bsam.min_match,
+                                bsam.max_k,
+                                bsam.max_pos,
+                            ) {
+                                let room = max_total.saturating_sub(cur_total);
+                                let new_l = (cur_l + room).min(merged.len());
+                                if new_l > cur_l {
+                                    seg_drafts[idx][..new_l].copy_from_slice(&merged[..new_l]);
+                                    seg_lens[idx] = new_l;
+                                    cur_total += new_l - cur_l;
+                                }
+                            }
+                        }
                     }
                 } else {
                     for &(idx, slot, anchor, pos, max_l) in chunk {
@@ -4979,6 +5803,59 @@ mod tests {
         assert_eq!(pc.find_best_hit(&prompt_b, -1, Some("run-1")), None);
         assert_eq!(PREFIX_CACHE_MAX_DELTA, 768);
         assert!(PREFIX_CACHE_MAX_DELTA + MAX_SAM_VERIFY_M <= 1024);
+    }
+
+    #[test]
+    fn single_pass_8k_chunk_planner_eliminates_m127_tail_and_preserves_ckpt() {
+        use super::plan_prefill_chunks;
+
+        // Legacy mode splits 8191 into [8064, 127].
+        let legacy = plan_prefill_chunks(0, 8191, 8192, Some(8064), false);
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0].end - legacy[0].start, 8064);
+        assert_eq!(legacy[0].ckpt_slot1_pos, Some(8064));
+        assert_eq!(legacy[1].end - legacy[1].start, 127);
+        assert_eq!(legacy[1].ckpt_slot1_pos, None);
+
+        // Single-pass 8K mode emits zero tiny <=256 tail chunks across all target prompt lengths
+        // while attaching the exact slot-1 checkpoint offset (n - 128) inline.
+        for &end in &[8191usize, 15476, 32767, 65535, 131071, 262143] {
+            let n = end + 1;
+            let mid = n - 128;
+            let plan = plan_prefill_chunks(0, end, 8192, Some(mid), true);
+            assert!(!plan.is_empty());
+            assert_eq!(plan.first().unwrap().start, 0);
+            assert_eq!(plan.last().unwrap().end, end);
+            let mut ckpts = Vec::new();
+            let mut prev = 0usize;
+            for step in &plan {
+                assert_eq!(step.start, prev);
+                let len = step.end - step.start;
+                assert!(len > 256 && len <= 8192, "unexpected chunk len {len} for end={end}");
+                if let Some(cp) = step.ckpt_slot1_pos {
+                    assert!(cp > step.start && cp <= step.end);
+                    ckpts.push(cp);
+                }
+                prev = step.end;
+            }
+            assert_eq!(ckpts, vec![mid], "exact slot-1 ckpt missing for end={end}");
+            assert_eq!(plan.len(), (end + 8191) / 8192, "unexpected pass count for end={end}");
+        }
+
+        // Exact 8191 is strictly [8191] inline ckpt; exact 32767 is strictly [8192, 8192, 8192, 8191].
+        let p8 = plan_prefill_chunks(0, 8191, 8192, Some(8064), true);
+        let lens8: Vec<usize> = p8.iter().map(|s| s.end - s.start).collect();
+        assert_eq!(lens8, vec![8191]);
+        assert_eq!(p8[0].ckpt_slot1_pos, Some(8064));
+        let p32 = plan_prefill_chunks(0, 32767, 8192, Some(32640), true);
+        let lens32: Vec<usize> = p32.iter().map(|s| s.end - s.start).collect();
+        assert_eq!(lens32, vec![8192, 8192, 8192, 8191]);
+        assert_eq!(p32[3].ckpt_slot1_pos, Some(32640));
+
+        // Partial cache hit at slot 1 (pos = 8064) resumes cleanly with no redundant slot-1 ckpt.
+        let warm = plan_prefill_chunks(8064, 8191, 8192, Some(8064), true);
+        assert_eq!(warm.len(), 1);
+        assert_eq!((warm[0].start, warm[0].end, warm[0].ckpt_slot1_pos), (8064, 8191, None));
     }
 
     #[test]
@@ -5569,6 +6446,183 @@ mod tests {
         let mut s3 = RollingSuffixMatcher::new();
         s3.sync_before_query_with_digits(&p, &dc);
         assert!(s3.match_repeating_record_16(&p, 102, &dc, 64).is_none());
+    }
+
+    #[test]
+    fn looped_dflash2_verify_width_uses_all_16_slots_and_preserves_v8_cap8() {
+        let p15 = [0.99f32; 15];
+        let m15 = [5.0f32; 15];
+        // Looped-DFlash2 (`neural_cap=16`) selects M=16 when all 15 draft slots are confident.
+        let m_loop = super::select_adaptive_verify_width_specdec_cal_cap(
+            12.0, false, 5.0, Some(&p15), Some(&m15), false, 64, 16,
+        );
+        assert_eq!(m_loop, 16, "expected full M=16 verify width for Looped-DFlash2");
+
+        // Standard v5/v7/v8 (`neural_cap=8`) stays strictly capped at M=8.
+        let m_v8 = super::select_adaptive_verify_width_specdec_cal_cap(
+            12.0, false, 5.0, Some(&p15), Some(&m15), false, 64, 8,
+        );
+        assert_eq!(m_v8, 8, "expected v5/v7/v8 neural verify capped at M=8");
+
+        // Non-finite confidence fails closed to M=1.
+        let mut bad = p15;
+        bad[10] = f32::NAN;
+        assert_eq!(
+            super::select_adaptive_verify_width_specdec_cal_cap(
+                12.0, false, 5.0, Some(&bad), Some(&m15), false, 64, 16,
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn dflash2_config_meta_detects_v7_and_looped_and_rejects_bad_block_size() {
+        let v7_cfg: serde_json::Value = serde_json::json!({
+            "dflash_config": {
+                "block_size": 8,
+                "final_logit_softcapping": 30.0,
+                "mask_token_id": 200056,
+                "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention", "sliding_attention"],
+                "sliding_window": 2048
+            }
+        });
+        let m7 = super::parse_dflash2_config_meta(&v7_cfg).unwrap();
+        assert_eq!(m7.block_size, 8);
+        assert!(!m7.all_swa);
+        assert!(!m7.has_loop_ctrl);
+
+        let looped_cfg: serde_json::Value = serde_json::json!({
+            "block_size": 16,
+            "sliding_window": 2048,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+            "dflash_config": {
+                "block_size": 16,
+                "final_logit_softcapping": 30.0,
+                "mask_token_id": 200056,
+                "loop_controller": {
+                    "type": "gated_hidden_recurrence",
+                    "rank": 64,
+                    "max_loops": 3,
+                    "h_blend": 0.5
+                }
+            }
+        });
+        let ml = super::parse_dflash2_config_meta(&looped_cfg).unwrap();
+        assert_eq!(ml.block_size, 16);
+        assert!(ml.all_swa);
+        assert_eq!(ml.swa_window, 2048);
+        assert!(ml.has_loop_ctrl);
+        assert_eq!(ml.loop_rank, 64);
+        assert_eq!(ml.loop_max_loops, 3);
+        assert!((ml.loop_h_blend - 0.5).abs() < 1e-6);
+
+        let bad_bs: serde_json::Value = serde_json::json!({
+            "dflash_config": { "block_size": 12, "mask_token_id": 200056 }
+        });
+        assert!(super::parse_dflash2_config_meta(&bad_bs).is_err());
+
+        let bad_rank: serde_json::Value = serde_json::json!({
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 200056,
+                "loop_controller": { "type": "gated_hidden_recurrence", "rank": 32 }
+            }
+        });
+        assert!(super::parse_dflash2_config_meta(&bad_rank).is_err());
+    }
+
+    #[test]
+    fn wide_struct_v2_recovers_deep_tail_and_123gram_anchors() {
+        let dc = make_test_digit_codec();
+        let d = |n: u32| 10_000 + n;
+        const OPEN: u32 = 1;
+        const MID: u32 = 2;
+        const CLOSE: u32 = 3;
+        const SEP: u32 = 4;
+        const S1: u32 = 5;
+        const S2: u32 = 6;
+        const S3: u32 = 7;
+        const S4: u32 = 8;
+        const S5: u32 = 9;
+
+        // Build 4 complete records followed by a 13-token partial tail (> V1 max_back=10!).
+        // Only V2's max_back=48 + 3/2/1-gram anchor fallback reaches the record delimiter.
+        let mut h = Vec::new();
+        for n in 1..=4u32 {
+            h.extend_from_slice(&[
+                OPEN, d(n), MID, d(n * 2), S1, S2, S3, S4, S5, SEP, S1, S2, S3, S4, S5, CLOSE,
+            ]);
+        }
+        // 13-token partial tail matching record 5 up through S4:
+        let tail = [OPEN, d(5), MID, d(10), S1, S2, S3, S4, S5, SEP, S1, S2, S3];
+        h.extend_from_slice(&tail);
+        let mut sam = RollingSuffixMatcher::new();
+        sam.sync_before_query_with_digits(&h, &dc);
+
+        // V1 (4-gram, max_back=10) still works only if an interior 4-gram repeats inside the last 10 tokens.
+        // Instead verify V2 synthesizes exact record-5 tail + record-6 start verbatim.
+        let (draft, m) = sam
+            .match_repeating_record_16_v2(&h, S3, &dc, 32)
+            .expect("WideStructured V2 should match deep 13-token partial tail");
+        assert!(m >= 16, "expected >=16 drafted tokens, got {m}");
+        assert_eq!(draft[0], S3);
+        assert_eq!(
+            &draft[1..10],
+            &[S4, S5, CLOSE, OPEN, d(6), MID, d(12), S1, S2]
+        );
+
+        // Verify 1-gram anchor fallback with 4 complete records + advancing numeric field.
+        // Each record has only a single structural delimiter `OPEN` followed by progressing digits.
+        let mut h1 = Vec::new();
+        for n in 10..=13u32 {
+            h1.extend_from_slice(&[OPEN, d(n), MID, d(n + 20), CLOSE]);
+        }
+        h1.extend_from_slice(&[OPEN, d(14)]);
+        let mut sam1 = RollingSuffixMatcher::new();
+        sam1.sync_before_query_with_digits(&h1, &dc);
+        let (d1, m1) = sam1
+            .match_repeating_record_16_v2(&h1, d(14), &dc, 24)
+            .expect("WideStructured V2 should match with 1/2/3-gram structural anchors");
+        assert_eq!(m1, 24);
+        assert_eq!(
+            &d1[1..9],
+            &[MID, d(34), CLOSE, OPEN, d(15), MID, d(35), CLOSE]
+        );
+
+        // Verify V2 rejects incidental non-arithmetic prose.
+        let prose = vec![
+            S1, d(20), SEP, d(5), S2, S3, d(12), S4,
+            S1, d(21), SEP, d(7), S2, S3, d(19), S4,
+            S1, d(22), SEP, d(4), S2, S3, d(8), S4,
+            S1, d(23), SEP, d(9), S2, S3,
+        ];
+        let mut sp = RollingSuffixMatcher::new();
+        sp.sync_before_query_with_digits(&prose, &dc);
+        assert!(sp.match_repeating_record_16_v2(&prose, S3, &dc, 32).is_none());
+    }
+
+    #[test]
+    fn litetree_v2_cost_and_branch_threshold_formulas() {
+        // MoE saturation curve: T0=11.0, alpha=0.40, U(m)=128*(1-(120/128)^m).
+        let c1 = super::RollingSuffixMatcher::litetree_v2_cost_ms(1, 11.0, 0.40);
+        let c4 = super::RollingSuffixMatcher::litetree_v2_cost_ms(4, 11.0, 0.40);
+        let c8 = super::RollingSuffixMatcher::litetree_v2_cost_ms(8, 11.0, 0.40);
+        let c16 = super::RollingSuffixMatcher::litetree_v2_cost_ms(16, 11.0, 0.40);
+        assert!((c1 - 14.2).abs() < 1e-4, "expected c1=14.2, got {c1}");
+        assert!(c1 < c4 && c4 < c8 && c8 < c16, "cost curve must be strictly increasing");
+        // Concave diminishing marginal cost (MoE expert overlap saturation).
+        assert!((c8 - c4) > (c16 - c8) / 2.0 && (c8 - c4) / 4.0 < (c4 - c1) / 3.0);
+
+        // High-confidence skip threshold 0.93.
+        assert!(!super::RollingSuffixMatcher::litetree_v2_skip_secondary(0.929, 0.93));
+        assert!(super::RollingSuffixMatcher::litetree_v2_skip_secondary(0.93, 0.93));
+        assert!(super::RollingSuffixMatcher::litetree_v2_skip_secondary(0.99, 0.93));
+
+        // Confidence power calibration 1.3.
+        let p_hi = super::RollingSuffixMatcher::litetree_v2_cal_prob(0.9, 1.3);
+        let p_lo = super::RollingSuffixMatcher::litetree_v2_cal_prob(0.3, 1.3);
+        assert!(p_hi < 0.9 && p_lo < 0.3);
+        assert!((p_hi / 0.9) > (p_lo / 0.3), "conf_pow=1.3 must penalize low-conf edges harder");
     }
 
     use super::validate_ilora_abi_entry;

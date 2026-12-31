@@ -324,6 +324,20 @@ pub struct InklingDFlash2V5Upload {
     pub mask_token_id: i32,
     pub hot_vocab_ids: *const i32,
     pub hot_vocab_n: i32,
+    // Optional Looped-DFlash2 fields (zero/null => legacy v5/v7/v8 block_size=8 path).
+    pub block_size: i32,
+    pub all_swa: i32,
+    pub swa_window: i32,
+    pub has_loop_ctrl: i32,
+    pub loop_rank: i32,
+    pub loop_max_loops: i32,
+    pub loop_h_blend: f32,
+    pub dloop_passes: i32,
+    pub loop_msg_norm: *const u8,
+    pub loop_down: *const u8,
+    pub loop_forget: *const u8,
+    pub loop_gain: *const u8,
+    pub loop_step_emb: *const u8,
 }
 
 /// R16: Dynamic best-first Markov draft tree (B <= 16, max depth <= 7).
@@ -562,6 +576,17 @@ extern "C" {
         out_draft8_host: *mut i32,
         out_mean_margin_host: *mut f32,
     ) -> i32;
+    fn inkling_runtime_dflash_block_size(handle: *mut c_void) -> i32;
+    fn inkling_runtime_draft_block16_conf(
+        handle: *mut c_void,
+        anchor_tok: i32,
+        anchor_pos: i32,
+        last_f_rnn_idx: i32,
+        out_draft16_host: *mut i32,
+        out_probs15_host: *mut f32,
+        out_margins15_host: *mut f32,
+        out_mean_margin_host: *mut f32,
+    ) -> i32;
     fn inkling_runtime_dflash_last_draft_confidences(
         handle: *mut c_void,
         out_probs: *mut f32,
@@ -574,6 +599,12 @@ extern "C" {
     ) -> i32;
     fn inkling_runtime_dflash_set_recent_vocab(
         handle: *mut c_void,
+        tokens_host: *const i32,
+        count: i32,
+    ) -> i32;
+    fn inkling_runtime_dflash_set_recent_vocab_slot(
+        handle: *mut c_void,
+        seq_slot: i32,
         tokens_host: *const i32,
         count: i32,
     ) -> i32;
@@ -615,6 +646,16 @@ extern "C" {
         pos_base: i32,
         adapter_slot: i32,
         inject_dflash_ctx: i32,
+    ) -> i32;
+    fn inkling_runtime_prefill_chunk_ckpt(
+        handle: *mut c_void,
+        tokens_host: *const i32,
+        count: i32,
+        pos_base: i32,
+        adapter_slot: i32,
+        inject_dflash_ctx: i32,
+        ckpt_slot: i32,
+        ckpt_m: i32,
     ) -> i32;
     fn inkling_runtime_prefill_chunk_logprobs(
         handle: *mut c_void,
@@ -1642,6 +1683,53 @@ impl GpuRuntime {
         }
     }
 
+    /// Chunked prefill (`1..=8192` tokens) with an optional inline prefix-cache checkpoint
+    /// saved strictly after offset `ckpt_m - 1` (`1..=count`) without splitting the pass.
+    pub fn prefill_chunk_ckpt(
+        &mut self,
+        tokens: &[u32],
+        pos_base: usize,
+        adapter_slot: i32,
+        inject_dflash_ctx: bool,
+        ckpt_slot: i32,
+        ckpt_m: usize,
+    ) -> Result<(), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            const VOCAB: u32 = 200_058;
+            let count = tokens.len();
+            if !(1..=8192).contains(&count) || tokens.iter().any(|&t| t >= VOCAB) {
+                return Err(CudaError::InvalidArgument);
+            }
+            if !(0..=1).contains(&ckpt_slot) || ckpt_m == 0 || ckpt_m > count {
+                return Err(CudaError::InvalidArgument);
+            }
+            let pos_i32 = i32::try_from(pos_base).map_err(|_| CudaError::InvalidArgument)?;
+            let count_i32 = i32::try_from(count).map_err(|_| CudaError::InvalidArgument)?;
+            let ckpt_m_i32 = i32::try_from(ckpt_m).map_err(|_| CudaError::InvalidArgument)?;
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let rc = unsafe {
+                inkling_runtime_prefill_chunk_ckpt(
+                    self.handle,
+                    toks_i32.as_ptr(),
+                    count_i32,
+                    pos_i32,
+                    adapter_slot,
+                    if inject_dflash_ctx { 1 } else { 0 },
+                    ckpt_slot,
+                    ckpt_m_i32,
+                )
+            };
+            map_cuda_rc(rc)?;
+            Ok(())
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (tokens, pos_base, adapter_slot, inject_dflash_ctx, ckpt_slot, ckpt_m);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
     /// Exact BF16-unembed teacher-forced prompt logprobs (`ln P(next_tok | prefix)`) for fidelity verification.
     pub fn prefill_chunk_logprobs(
         &mut self,
@@ -1744,6 +1832,56 @@ impl GpuRuntime {
         }
     }
 
+    /// Return the active DFlash2 draft block size (`8` for v5/v7/v8, `16` for Looped-DFlash2).
+    pub fn dflash_block_size(&self) -> usize {
+        #[cfg(has_cuda_sm121)]
+        {
+            let v = unsafe { inkling_runtime_dflash_block_size(self.handle) };
+            if v == 16 { 16 } else { 8 }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            8
+        }
+    }
+
+    /// Draft all 16 tokens (`[anchor, d1..d15]`) + 15 per-position probs/margins for Looped-DFlash2.
+    pub fn draft_block16_conf(
+        &mut self,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        last_f_rnn_idx: usize,
+    ) -> Result<([u32; 16], [f32; 15], [f32; 15], f32), CudaError> {
+        #[cfg(has_cuda_sm121)]
+        {
+            let mut raw = [0i32; 16];
+            let mut probs = [0.0f32; 15];
+            let mut margins = [0.0f32; 15];
+            let mut mean_margin = 0.0f32;
+            let rc = unsafe {
+                inkling_runtime_draft_block16_conf(
+                    self.handle,
+                    anchor_tok as i32,
+                    anchor_pos as i32,
+                    last_f_rnn_idx as i32,
+                    raw.as_mut_ptr(),
+                    probs.as_mut_ptr(),
+                    margins.as_mut_ptr(),
+                    &mut mean_margin,
+                )
+            };
+            if rc != 0 { return Err(CudaError::Runtime(rc)); }
+            let mut out = [0u32; 16];
+            for i in 0..16 { out[i] = raw[i] as u32; }
+            Ok((out, probs, margins, mean_margin))
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (anchor_tok, anchor_pos, last_f_rnn_idx);
+            Err(CudaError::NotAvailable)
+        }
+    }
+
     /// Copy per-position Top-16 softmax draft probabilities from the last v5 draft step (zero sync).
     /// Returns `Some([f32; 7])` when 7 confidences are available, or `None` on v3 / CPU stubs.
     pub fn dflash_last_draft_confidences(&self) -> Option<[f32; 7]> {
@@ -1809,6 +1947,35 @@ impl GpuRuntime {
         #[cfg(not(has_cuda_sm121))]
         {
             let _ = tokens;
+            0
+        }
+    }
+
+    /// r258: Update request-local recent-256 cold draft vocabulary for a batched sequence slot
+    /// (opt-in behind `INKLING_D5_HOT_RECENT=1`).
+    pub fn dflash_set_recent_vocab_slot(&self, seq_slot: i32, tokens: &[u32]) -> i32 {
+        #[cfg(has_cuda_sm121)]
+        {
+            if self.handle.is_null() || seq_slot < 0 {
+                return 0;
+            }
+            let ptr = if tokens.is_empty() {
+                std::ptr::null()
+            } else {
+                tokens.as_ptr() as *const i32
+            };
+            unsafe {
+                inkling_runtime_dflash_set_recent_vocab_slot(
+                    self.handle,
+                    seq_slot,
+                    ptr,
+                    tokens.len().min(i32::MAX as usize) as i32,
+                )
+            }
+        }
+        #[cfg(not(has_cuda_sm121))]
+        {
+            let _ = (seq_slot, tokens);
             0
         }
     }

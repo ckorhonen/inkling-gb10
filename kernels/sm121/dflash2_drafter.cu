@@ -554,7 +554,49 @@ constexpr int D5_SEL_TOPK = 16;
 constexpr int D5_CODEBOOK_VOCAB = 201024;
 constexpr int D5_MAX_ATTN_SPLITS = 16;
 constexpr int D5_TOPK_CHUNKS = 96;  // R211: exact 2 waves across 48 GB10 SMs (eliminates 3rd partial tail wave!)
-constexpr int D5_DRAFT_POS = 7;      // block positions 1..7
+constexpr int D5_DRAFT_POS = 7;      // block positions 1..7 (legacy v5/v7/v8)
+constexpr int D5_MAX_BLOCK = 16;     // Looped-DFlash2 block_size=16 (1 anchor + 15 draft slots)
+constexpr int D5_MAX_DRAFT_POS = 15; // max draft slots across v5/v7/v8 (7) & Looped-DFlash2 (15)
+constexpr int D5_LOOP_RANK = 64;     // Looped-DFlash2 gated_hidden_recurrence rank
+constexpr int D5_LOOP_MAX_STEPS = 3; // Looped-DFlash2 step_emb rows [3, 2304]
+constexpr float D5_DLOOP_THRESH = 0.94f; // matches spark-plug dactyl_dflash2_bridge.cu:3455
+constexpr int D5_DLOOP_MIN_P = 6;
+constexpr int D5_DLOOP_MAX_P = 11;
+
+static float d5_dloop_thresh_env() {
+    static float cached = -1.0f;
+    if (cached < 0.0f) {
+        const char* env = getenv("INKLING_D5_DLOOP_THRESH");
+        float v = (env && env[0]) ? static_cast<float>(atof(env)) : D5_DLOOP_THRESH;
+        if (!isfinite(v) || v < 0.0f || v > 1.0f) v = D5_DLOOP_THRESH;
+        cached = v;
+    }
+    return cached;
+}
+
+static int d5_dloop_min_p_env() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("INKLING_D5_DLOOP_MIN_P");
+        int v = (env && env[0]) ? atoi(env) : D5_DLOOP_MIN_P;
+        if (v < 1) v = 1;
+        if (v > D5_MAX_DRAFT_POS - 1) v = D5_MAX_DRAFT_POS - 1;
+        cached = v;
+    }
+    return cached;
+}
+
+static int d5_dloop_max_p_env() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("INKLING_D5_DLOOP_MAX_P");
+        int v = (env && env[0]) ? atoi(env) : D5_DLOOP_MAX_P;
+        if (v < 1) v = 1;
+        if (v > D5_MAX_DRAFT_POS - 1) v = D5_MAX_DRAFT_POS - 1;
+        cached = v;
+    }
+    return cached;
+}
 constexpr int D5_PREFILL_CHUNK = 1024; // R15A batched cublasGemmEx chunk for dflash_inject_context
 constexpr int D5_GRAPH_BUCKETS = 4;    // (g_splits, s_splits): (4,2), (4,4), (8,4), (16,4)
 constexpr int D5_RECENT_CAP = 256;     // R246b: opt-in request-local cold vocab (1536 + 256 = 1792 <= 2048!)
@@ -644,6 +686,8 @@ struct DFlash2V5LayerGpu {
     int kv_cap;
     __nv_bfloat16* ctx_k;        // [kv_cap, 1024]
     __nv_bfloat16* ctx_v;        // [kv_cap, 1024]
+    __nv_bfloat16* k_bf16_cache; // optional immutable [1024, 2304] cache (INKLING_D5_KVW_CACHE=1)
+    __nv_bfloat16* v_bf16_cache; // optional immutable [1024, 2304] cache (INKLING_D5_KVW_CACHE=1)
 };
 
 struct DFlashDrafterGpu {
@@ -664,6 +708,7 @@ struct DFlashDrafterGpu {
     int hot_vocab_n;
     bool use_nvfp4;
     bool all_nvfp4;
+    bool kvw_cache_enabled;
     uint8_t* hot_fp8;
     float* hot_scale;
     uint8_t* hot_fp4;
@@ -744,6 +789,8 @@ struct DFlashDrafterGpu {
     bool last_conf_valid;
     // R246b: opt-in request-local 256-token cold vocab (INKLING_DFLASH2_RECENT_VOCAB=1)
     bool recent_vocab_enabled;
+    // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in batched recent-256 cold vocab (INKLING_D5_HOT_RECENT=1)
+    bool batch_recent_enabled;
     const __nv_bfloat16* target_unembed_bf16;
     uint8_t* hot_vocab_mask;         // host [D_FULL_VOCAB]
     uint8_t* recent_seen_mask;       // host [D_FULL_VOCAB] O(n) dedup scratch
@@ -755,8 +802,56 @@ struct DFlashDrafterGpu {
     int last_recent_n;
     int32_t last_recent_ids[D5_RECENT_CAP];
 
+    // --- Apache-2.0 Looped-DFlash2 runtime config & weights (see THIRD_PARTY_NOTICES.md) ---
+    int block_size;                  // 8 (legacy v5/v7/v8) or 16 (Looped-DFlash2)
+    int draft_pos;                   // block_size - 1 (7 or 15)
+    bool all_swa;                    // true => all 5 layers sliding_attention theta=1e4
+    int swa_window;                  // 2048 default
+    bool has_loop_ctrl;              // true when 86-tensor loop_controller.* loaded
+    int loop_rank;                   // 64
+    int loop_max_loops;              // 3
+    float loop_h_blend;              // 0.5
+    int dloop_passes;                // 0/1 => single-pass; 2 => 2-pass DLOOP + tree stitch
+    __nv_bfloat16* loop_msg_norm;    // [2304] BF16
+    __nv_bfloat16* loop_down;        // [64, 4608] BF16
+    __nv_bfloat16* loop_forget_T;    // [64, 2304] BF16 transposed on load
+    __nv_bfloat16* loop_gain_T;      // [64, 2304] BF16 transposed on load
+    __nv_bfloat16* loop_step_emb;    // [3, 2304] BF16
+    int32_t* d_loop_r;               // [1]
+    int32_t* d_loop_pfx_len;         // [1]
+    int32_t* d_loop_pfx_ids;         // [D5_MAX_DRAFT_POS]
+    __nv_bfloat16* d_loop_prev_normed; // [D5_MAX_BLOCK, D5_HIDDEN] (post-final_norm for h_blend)
+    __nv_bfloat16* d_loop_prev_x;      // [D5_MAX_BLOCK, D5_HIDDEN] (un-normed layer-5 residual for LoopController!)
+    D5GraphEntry v5_loop_graphs[2][D5_GRAPH_BUCKETS]; // per-pass CUDA graphs (Pass-0 / Pass-1)
+    float* d_loop_s1_tmp_vals;       // [7, D5_TOPK_CHUNKS, 16] tail staging for draft_pos=15
+    int32_t* d_loop_s1_tmp_ids;      // [7, D5_TOPK_CHUNKS, 16]
+    int32_t* d_loop_p0_tokens;       // [D5_MAX_BLOCK]
+    float* d_loop_p0_probs;          // [D5_MAX_DRAFT_POS]
+    float* d_loop_p0_margins;        // [D5_MAX_DRAFT_POS]
+    float* d_loop_p0_mean_margin;    // [1]
+    int32_t* d_loop_p0_topk_ids;     // [D5_MAX_DRAFT_POS, 16]
+    float* d_loop_p0_topk_vals;      // [D5_MAX_DRAFT_POS, 16]
+    __nv_bfloat16* d_loop_p0_h_proj; // [D5_MAX_DRAFT_POS, 256]
+    float* d_loop_p1_mean_margin;    // [1]
+    int32_t* d_loop_p1_topk_ids;     // [D5_MAX_DRAFT_POS, 16]
+    float* d_loop_p1_topk_vals;      // [D5_MAX_DRAFT_POS, 16]
+    __nv_bfloat16* d_loop_p1_h_proj; // [D5_MAX_DRAFT_POS, 256]
+    int32_t* d_loop_p1_tokens;       // [D5_MAX_BLOCK]
+    float* d_loop_p1_probs;          // [D5_MAX_DRAFT_POS]
+    float* d_loop_p1_margins;        // [D5_MAX_DRAFT_POS]
+    float loop_last_pos_probs[D5_MAX_DRAFT_POS];
+    float loop_last_pos_margins[D5_MAX_DRAFT_POS];
+    int32_t loop_last_tokens[D5_MAX_BLOCK];
+
     // R225: Batched multi-sequence DFlash2 proposal & context-append scratch (max_seqs <= 8)
     static constexpr int MAX_BATCH_SEQS = 8;
+    int32_t* h_b_recent_ids;         // pinned host [MAX_BATCH_SEQS * D5_RECENT_CAP]
+    int32_t* d_b_recent_ids;         // device [MAX_BATCH_SEQS * D5_RECENT_CAP]
+    int32_t* h_b_recent_n;           // pinned host [MAX_BATCH_SEQS]
+    int32_t* d_b_recent_n;           // device [MAX_BATCH_SEQS]
+    float* b_recent_vals;            // device [MAX_BATCH_SEQS * D5_DRAFT_POS * D5_RECENT_CAP]
+    int last_b_recent_n[MAX_BATCH_SEQS];
+    int32_t last_b_recent_ids[MAX_BATCH_SEQS][D5_RECENT_CAP];
     bool b_ready;
     D5DraftDynState* d_b_state;      // [MAX_BATCH_SEQS]
     D5DraftDynState* h_b_state;      // pinned [MAX_BATCH_SEQS]
@@ -2155,9 +2250,10 @@ __device__ __forceinline__ void d5_attn_split_stage1_body(
     int num_splits,
     int kv_cap,
     int is_global,
-    float* __restrict__ part_out, // [8, 32, num_splits, 128]
-    float* __restrict__ part_m,   // [8, 32, num_splits]
-    float* __restrict__ part_l    // [8, 32, num_splits]
+    float* __restrict__ part_out, // [blk_len, 32, num_splits, 128]
+    float* __restrict__ part_m,   // [blk_len, 32, num_splits]
+    float* __restrict__ part_l,   // [blk_len, 32, num_splits]
+    int blk_len = D_BLOCK
 ) {
     constexpr int G = 4;
     int kvh = blockIdx.x;
@@ -2166,19 +2262,26 @@ __device__ __forceinline__ void d5_attn_split_stage1_body(
     int lane = threadIdx.x & 31;
     int g = warp_id % G;
     int t_tok = blockIdx.z * 2 + (warp_id / G);
+    bool valid_tok = (t_tok < blk_len);
     int h = kvh * G + g;
     float inv_sqrt_d = rsqrtf((float)D5_HEAD_DIM);
 
-    uint2 qv = __ldg(reinterpret_cast<const uint2*>(q + ((size_t)t_tok * D5_Q_HEADS + h) * D5_HEAD_DIM) + lane);
-    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-    float2 q0 = __bfloat1622float2(qp[0]), q1 = __bfloat1622float2(qp[1]);
-    float qr[4] = {q0.x * inv_sqrt_d, q0.y * inv_sqrt_d, q1.x * inv_sqrt_d, q1.y * inv_sqrt_d};
+    float qr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (valid_tok) {
+        uint2 qv = __ldg(reinterpret_cast<const uint2*>(q + ((size_t)t_tok * D5_Q_HEADS + h) * D5_HEAD_DIM) + lane);
+        const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        float2 q0 = __bfloat1622float2(qp[0]), q1 = __bfloat1622float2(qp[1]);
+        qr[0] = q0.x * inv_sqrt_d;
+        qr[1] = q0.y * inv_sqrt_d;
+        qr[2] = q1.x * inv_sqrt_d;
+        qr[3] = q1.y * inv_sqrt_d;
+    }
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     int ctx_start = (window_size > 0 && ctx_len > window_size) ? (ctx_len - window_size) : 0;
     int ctx_start_mod = (kv_cap > 0) ? (ctx_start % kv_cap) : 0;
     int ctx_count = is_global ? min(ctx_len, kv_cap) : (ctx_len - ctx_start);
-    int total_kv = ctx_count + D_BLOCK;
+    int total_kv = ctx_count + blk_len;
     int chunk = (total_kv + num_splits - 1) / num_splits;
     int t_begin = split * chunk;
     int t_end = min(total_kv, t_begin + chunk);
@@ -2238,11 +2341,13 @@ __device__ __forceinline__ void d5_attn_split_stage1_body(
         __syncthreads();
     }
 
-    size_t pidx = ((size_t)t_tok * D5_Q_HEADS + h) * num_splits + split;
-    reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    if (lane == 0) {
-        part_m[pidx] = m_run;
-        part_l[pidx] = l_run;
+    if (valid_tok) {
+        size_t pidx = ((size_t)t_tok * D5_Q_HEADS + h) * num_splits + split;
+        reinterpret_cast<float4*>(part_out + pidx * D5_HEAD_DIM)[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        if (lane == 0) {
+            part_m[pidx] = m_run;
+            part_l[pidx] = l_run;
+        }
     }
 }
 
@@ -2278,7 +2383,8 @@ __global__ void d5_attn_split_stage1_dyn_kernel(
     int is_global,
     float* __restrict__ part_out,
     float* __restrict__ part_m,
-    float* __restrict__ part_l
+    float* __restrict__ part_l,
+    int blk_len = D_BLOCK
 ) {
     int seq_slot = d_state->seq_slot;
     int ms_mode = d_state->ms_mode;
@@ -2287,7 +2393,130 @@ __global__ void d5_attn_split_stage1_dyn_kernel(
     d5_attn_split_stage1_body(
         q, k_ctx + base_off, v_ctx + base_off, k_blk, v_blk,
         d_state->anchor_pos, window_size, num_splits, eff_cap, is_global,
-        part_out, part_m, part_l);
+        part_out, part_m, part_l, blk_len);
+}
+
+// One CTA per KV head and split. Each warp owns four even or four odd queries.
+struct D5SoloArgs {
+    const __nv_bfloat16 *q, *kc, *vc, *kb, *vb;
+    const D5DraftDynState* state;
+    int win, splits, cap, ms_cap;
+    float *out, *m, *l;
+};
+
+__device__ __forceinline__ float4 d5_solo_f4(uint2 x) {
+    const auto* p = reinterpret_cast<const __nv_bfloat162*>(&x);
+    float2 a = __bfloat1622float2(p[0]), b = __bfloat1622float2(p[1]);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+template <bool IS_GLOBAL>
+__global__ void d5_attn_split_stage1_dyn_reuse_kernel(D5SoloArgs a) {
+    __shared__ uint4 kv[2][2][16][16]; // K/V, buffer, row, vector
+    static_assert(sizeof(kv) == 16384 && D_BLOCK == 8 && D5_HEAD_DIM == 128);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int kvh = blockIdx.x, split = blockIdx.y;
+    const int h = 4 * kvh + warp % 4, q0 = warp / 4;
+    const D5DraftDynState st = *a.state;
+    const int L = st.anchor_pos;
+    const int eff_cap = IS_GLOBAL && st.ms_mode ? a.ms_cap : a.cap;
+    const size_t physical_base = IS_GLOBAL && !st.ms_mode ? 0 : size_t(st.seq_slot) * eff_cap;
+    const int start = a.win > 0 && L > a.win ? L - a.win : 0;
+    const int mod = eff_cap > 0 ? start % eff_cap : 0;
+    const int n = IS_GLOBAL ? min(L, eff_cap) : L - start;
+    const int chunk = (n + D_BLOCK + a.splits - 1) / a.splits;
+    const int lo = split * chunk, hi = min(n + D_BLOCK, lo + chunk);
+
+    float4 q[4], acc[4];
+    float m[4], l[4];
+    const float scale = rsqrtf(float(D5_HEAD_DIM));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const size_t row = size_t(q0 + 2 * i) * D5_Q_HEADS + h;
+        float4 x = d5_solo_f4(__ldg(reinterpret_cast<const uint2*>(a.q + row * D5_HEAD_DIM) + lane));
+        q[i] = make_float4(x.x * scale, x.y * scale, x.z * scale, x.w * scale);
+        acc[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        m[i] = -INFINITY;
+        l[i] = 0.f;
+    }
+
+    auto issue = [&](int b, int t) {
+        const int r = tid >> 4, v = tid & 15, j = t + r;
+        if (j < hi) {
+            const bool hist = j < n;
+            int pos = mod + j;
+            if (pos >= eff_cap) pos -= eff_cap;
+            const size_t row = hist ? physical_base + pos : size_t(j - n);
+            const size_t off = (row * D5_KV_HEADS + kvh) * 16 + v;
+            #pragma unroll
+            for (int f = 0; f < 2; ++f) {
+                const auto* p = hist ? (f ? a.vc : a.kc) : (f ? a.vb : a.kb);
+                const uint4* src = reinterpret_cast<const uint4*>(p) + off;
+                unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(&kv[f][b][r][v]));
+                if (IS_GLOBAL && hist)
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+                else
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+            }
+        }
+        // Tail threads commit empty groups too.
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    if (lo < hi) issue(0, lo);
+    for (int t = lo, b = 0; t < hi; t += 16, b ^= 1) {
+        if (t + 16 < hi) {
+            issue(b ^ 1, t + 16);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+        const int len = min(16, hi - t);
+        for (int u = 0; u < len; ++u) {
+            float4 k = d5_solo_f4(reinterpret_cast<const uint2*>(kv[0][b][u])[lane]);
+            float4 v = d5_solo_f4(reinterpret_cast<const uint2*>(kv[1][b][u])[lane]);
+            float d[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                d[i] = fmaf(q[i].x, k.x, fmaf(q[i].y, k.y, fmaf(q[i].z, k.z, q[i].w * k.w)));
+            if constexpr (IS_GLOBAL) {
+                #pragma unroll
+                for (int off = 16; off; off >>= 1) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        d[i] += __shfl_xor_sync(0xffffffffu, d[i], off);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if constexpr (!IS_GLOBAL) {
+                    if (a.win > 0 && L + q0 + 2 * i - (start + t + u) >= a.win) continue;
+                    d[i] = d_warp_allreduce(d[i]);
+                }
+                float nm = fmaxf(m[i], d[i]);
+                float alpha = l[i] > 0.f ? __expf(m[i] - nm) : 0.f;
+                float p = __expf(d[i] - nm);
+                l[i] = l[i] * alpha + p;
+                m[i] = nm;
+                acc[i].x = fmaf(acc[i].x, alpha, p * v.x);
+                acc[i].y = fmaf(acc[i].y, alpha, p * v.y);
+                acc[i].z = fmaf(acc[i].z, alpha, p * v.z);
+                acc[i].w = fmaf(acc[i].w, alpha, p * v.w);
+            }
+        }
+        if (t + 16 < hi) __syncthreads(); // All readers finish before buffer reuse.
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const size_t ix = (size_t(q0 + 2 * i) * D5_Q_HEADS + h) * a.splits + split;
+        reinterpret_cast<float4*>(a.out + ix * D5_HEAD_DIM)[lane] = acc[i];
+        if (!lane) {
+            a.m[ix] = m[i];
+            a.l[ix] = l[i];
+        }
+    }
 }
 
 __global__ void d5_attn_split_stage2_kernel(
@@ -2542,6 +2771,145 @@ static bool d5_recent_vocab_enabled() {
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
     return en;
+}
+
+// r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): batched recent-256 cold vocab (default 1, =0 kill-switch).
+static bool d5_batch_hot_recent_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_D5_HOT_RECENT");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return en;
+}
+
+// r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): batched recent-256 BF16 scorer.
+// Grid: (ceil(D5_RECENT_CAP / 8), B), Block: 256 (8 warps = 8 cold rows/CTA).
+// Reads each cold unembed row ONCE across all draft_pos positions for batch item b.
+__global__ void d5_recent_vocab_bf16_score_batch_kernel(
+    const __nv_bfloat16* __restrict__ h_draft,        // [B * draft_pos, D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ target_unembed, // [D_FULL_VOCAB, D5_HIDDEN]
+    const int32_t* __restrict__ slot_recent_ids,      // [MAX_BATCH_SEQS, D5_RECENT_CAP]
+    const int32_t* __restrict__ slot_recent_n,        // [MAX_BATCH_SEQS]
+    const D5DraftDynState* __restrict__ d_b_state,    // [B]
+    int draft_pos,
+    int max_slots,
+    float* __restrict__ out_vals                      // [B * draft_pos, D5_RECENT_CAP]
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row_idx = blockIdx.x * 8 + warp;
+    int b = blockIdx.y;
+    if (row_idx >= D5_RECENT_CAP) return;
+    int slot = d_b_state[b].seq_slot;
+    int n = (slot >= 0 && slot < max_slots) ? __ldg(slot_recent_n + slot) : 0;
+    int32_t tok = (row_idx < n) ? __ldg(slot_recent_ids + (size_t)slot * D5_RECENT_CAP + row_idx) : -1;
+    size_t row_base = (size_t)b * draft_pos;
+    if (tok < 0 || tok >= D_FULL_VOCAB) {
+        if (lane == 0) {
+            for (int p = 0; p < draft_pos; ++p) {
+                out_vals[(row_base + p) * D5_RECENT_CAP + row_idx] = -INFINITY;
+            }
+        }
+        return;
+    }
+    float acc[D5_DRAFT_POS];
+    #pragma unroll
+    for (int p = 0; p < D5_DRAFT_POS; ++p) acc[p] = 0.0f;
+    const uint4* wv = reinterpret_cast<const uint4*>(target_unembed + (size_t)tok * D5_HIDDEN);
+    for (int kv = lane; kv < D5_HIDDEN / 8; kv += 32) {
+        uint4 wp = __ldg(wv + kv);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wp);
+        for (int p = 0; p < draft_pos; ++p) {
+            uint4 hp = __ldg(reinterpret_cast<const uint4*>(h_draft + (row_base + p) * D5_HIDDEN) + kv);
+            const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hp);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 wf = __bfloat1622float2(w2[j]);
+                float2 hf = __bfloat1622float2(h2[j]);
+                acc[p] = fmaf(wf.x, hf.x, fmaf(wf.y, hf.y, acc[p]));
+            }
+        }
+    }
+    for (int p = 0; p < draft_pos; ++p) {
+        float s = d_warp_sum(acc[p]);
+        if (lane == 0) {
+            out_vals[(row_base + p) * D5_RECENT_CAP + row_idx] = s;
+        }
+    }
+}
+
+// r258: Batched Top-16 Stage 2 merging hot stage-1 candidates with per-slot recent-256 cold scores.
+__global__ void d5_topk16_stage2_batch_kernel(
+    float* __restrict__ top_vals,
+    int32_t* __restrict__ top_ids,
+    const float* __restrict__ s1_vals,
+    const int32_t* __restrict__ s1_ids,
+    int num_cands,
+    const float* __restrict__ cold_vals,              // [B * draft_pos, D5_RECENT_CAP]
+    const int32_t* __restrict__ slot_recent_ids,      // [MAX_BATCH_SEQS, D5_RECENT_CAP]
+    const int32_t* __restrict__ slot_recent_n,        // [MAX_BATCH_SEQS]
+    const D5DraftDynState* __restrict__ d_b_state,    // [B]
+    int draft_pos,
+    int max_slots
+) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int b = row / draft_pos;
+    int slot = d_b_state[b].seq_slot;
+    constexpr int MAX_LOCAL = 8; // 96*16 + 256 = 1792 <= 2048
+    float lv[MAX_LOCAL];
+    int32_t li[MAX_LOCAL];
+    const float* iv = s1_vals + (size_t)row * num_cands;
+    const int32_t* ii = s1_ids + (size_t)row * num_cands;
+    int count = 0;
+    for (int idx = tid; idx < num_cands && count < MAX_LOCAL; idx += blockDim.x) {
+        lv[count] = iv[idx]; li[count] = ii[idx]; count++;
+    }
+    int live_cold = 0;
+    if (cold_vals && slot_recent_ids && slot_recent_n && slot >= 0 && slot < max_slots) {
+        int raw_n = __ldg(slot_recent_n + slot);
+        live_cold = (raw_n > 0) ? ((raw_n < D5_RECENT_CAP) ? raw_n : D5_RECENT_CAP) : 0;
+    }
+    if (tid < live_cold && count < MAX_LOCAL) {
+        int32_t cid = __ldg(slot_recent_ids + (size_t)slot * D5_RECENT_CAP + tid);
+        float cv = cold_vals[(size_t)row * D5_RECENT_CAP + tid];
+        if (cid >= 0 && cid < D_FULL_VOCAB && isfinite(cv)) {
+            lv[count] = cv;
+            li[count] = cid;
+            count++;
+        }
+    }
+    for (int c = count; c < MAX_LOCAL; ++c) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
+
+    __shared__ float smem_v[8];
+    __shared__ int32_t smem_i[8];
+    __shared__ int32_t chosen_id;
+    int obase = row * D5_SEL_TOPK;
+
+    for (int k = 0; k < D5_SEL_TOPK; ++k) {
+        float bv = -INFINITY; int32_t bi = INT32_MAX;
+        for (int c = 0; c < count; ++c) {
+            if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; }
+        }
+        d5_warp_reduce_argmax(bv, bi);
+        if (lane == 0) { smem_v[warp] = bv; smem_i[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < 8) ? smem_v[lane] : -INFINITY;
+            int32_t wi = (lane < 8) ? smem_i[lane] : INT32_MAX;
+            d5_warp_reduce_argmax(wv, wi);
+            if (lane == 0) {
+                top_vals[obase + k] = wv;
+                top_ids[obase + k] = wi;
+                chosen_id = wi;
+            }
+        }
+        __syncthreads();
+        int32_t tgt = chosen_id;
+        for (int c = 0; c < count; ++c) if (li[c] == tgt) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
+    }
 }
 
 // R246b: 1 warp per cold row (32 CTAs x 8 warps = 256 rows), reads each BF16 unembed row ONCE across all 7 draft positions.
@@ -2838,6 +3206,53 @@ static float d5_ddtree_temp() {
     return cached;
 }
 
+// Portions of the opt-in LiteTree V2 logic (`INKLING_LITETREE_V2=1`) below are
+// adapted from `cfkydev/spark-plug` (`4d9ee1bf`, Apache License 2.0),
+// `kernels/dactyl_dflash2_bridge.cu`. See `THIRD_PARTY_NOTICES.md`.
+// Modifications: wired into `d5_build_ddtree_dyn_kernel` with defaulted ABI
+// parameters so `INKLING_LITETREE_V2=0` (default) preserves exact legacy behavior.
+static int d5_litetree_v2_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("INKLING_LITETREE_V2");
+        cached = (env && (env[0] == '1' || env[0] == 't' || env[0] == 'T')) ? 1 : 0;
+    }
+    return cached;
+}
+
+static float d5_env_float_clamped(const char* name, float def_val, float lo, float hi) {
+    const char* env = getenv(name);
+    float v = (env && env[0]) ? static_cast<float>(atof(env)) : def_val;
+    if (!isfinite(v)) v = def_val;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+
+static float d5_litetree_branch_thr() {
+    static float cached = -1.0f;
+    if (cached < 0.0f) cached = d5_env_float_clamped("INKLING_TREE_BRANCH_THR", 0.93f, 0.50f, 1.01f);
+    return cached;
+}
+
+static float d5_litetree_conf_pow() {
+    static float cached = -1.0f;
+    if (cached < 0.0f) cached = d5_env_float_clamped("INKLING_TREE_CONF_POW", 1.3f, 0.25f, 4.0f);
+    return cached;
+}
+
+static float d5_litetree_t0() {
+    static float cached = -1.0f;
+    if (cached < 0.0f) cached = d5_env_float_clamped("INKLING_TREE_T0", 11.0f, 0.1f, 200.0f);
+    return cached;
+}
+
+static float d5_litetree_alpha() {
+    static float cached = -1.0f;
+    if (cached < 0.0f) cached = d5_env_float_clamped("INKLING_TREE_ALPHA", 0.40f, 0.0f, 10.0f);
+    return cached;
+}
+
 __global__ void d5_build_ddtree_dyn_kernel(
     D5TreeDraftOutput* __restrict__ out,
     const int32_t* __restrict__ top_ids,       // [7, 16]
@@ -2850,7 +3265,12 @@ __global__ void d5_build_ddtree_dyn_kernel(
     int max_nodes,
     int vocab_valid,
     float dd_temp = 1.0f,
-    float sel_scale = 1.0f
+    float sel_scale = 1.0f,
+    int litetree_v2 = 0,
+    float branch_thr = 0.93f,
+    float conf_pow = 1.3f,
+    float cost_t0 = 11.0f,
+    float cost_alpha = 0.40f
 ) {
     int tid = threadIdx.x; // 256
     int warp = tid >> 5;
@@ -2995,6 +3415,7 @@ __global__ void d5_build_ddtree_dyn_kernel(
         if (tid == 0) {
             int k_branch = (cur_is_root || p <= 2) ? 4 : 3;
             uint16_t picked_mask = 0u;
+            float top1_prob = 0.0f;
             for (int r = 0; r < k_branch; ++r) {
                 float best_s = -INFINITY;
                 int32_t best_id = INT32_MAX;
@@ -3012,8 +3433,21 @@ __global__ void d5_build_ddtree_dyn_kernel(
                 }
                 if (best_j < 0) break;
                 picked_mask |= (uint16_t)(1u << best_j);
-                float p_child = cur_prob * cand_probs[best_j];
-                if (!((cur_is_root && r == 0) || p_child >= 0.03f)) continue;
+                float p_edge = cand_probs[best_j];
+                if (r == 0) top1_prob = p_edge;
+                // LiteTree V2: skip secondary branches when top-1 already meets branch_thr.
+                if (litetree_v2 && r > 0 && top1_prob >= branch_thr) break;
+                float p_child;
+                if (litetree_v2) {
+                    if (!(r == 0 || p_edge >= 0.06f)) continue;
+                    float p_cal = (conf_pow > 0.0f && conf_pow != 1.0f)
+                        ? powf(fminf(fmaxf(p_edge, 0.0f), 1.0f), conf_pow)
+                        : p_edge;
+                    p_child = cur_prob * p_cal;
+                } else {
+                    p_child = cur_prob * p_edge;
+                    if (!((cur_is_root && r == 0) || p_child >= 0.03f)) continue;
+                }
 
                 // Push into bounded 64-entry PQ (replace minimum if full and strictly better)
                 if (pq_len < D5_TREE_PQ_CAP) {
@@ -3114,13 +3548,885 @@ __global__ void d5_build_ddtree_dyn_kernel(
             while (acc_idx < b) {
                 pref += s_node_prob[acc_idx++];
             }
-            float rate = pref / (3.1f + verify_ms[k]);
+            float denom_ms;
+            if (litetree_v2) {
+                // MoE saturation cost model: T0 + alpha * 128 * (1 - (120/128)^b)
+                float u_m = 128.0f * (1.0f - powf(120.0f / 128.0f, (float)b));
+                denom_ms = fmaxf(cost_t0 + cost_alpha * u_m, 1.0f);
+            } else {
+                denom_ms = 3.1f + verify_ms[k];
+            }
+            float rate = pref / denom_ms;
             if (rate > best_rate) {
                 best_rate = rate;
                 best_b = b;
             }
         }
 
+        for (int i = 0; i < D5_TREE_MAX_NODES; ++i) {
+            if (i < best_b) {
+                out->tokens[i] = s_tokens[i];
+                out->parent[i] = s_parent[i];
+                out->depth[i] = s_depth[i];
+                out->anc_mask[i] = s_anc_mask[i];
+                out->node_prob[i] = s_node_prob[i];
+            } else {
+                out->tokens[i] = 0;
+                out->parent[i] = -1;
+                out->depth[i] = 0;
+                out->anc_mask[i] = 0u;
+                out->node_prob[i] = 0.0f;
+            }
+        }
+        out->node_count = best_b;
+        out->mean_margin = (margin_cnt > 0) ? (margin_sum / (float)margin_cnt) : 0.0f;
+    }
+}
+
+// ===========================================================================
+// Apache-2.0 Looped-DFlash2 Support (cfkydev/Inkling-2-Mini-Looped-DFlash2 &
+// cfkydev/spark-plug commit 4d9ee1bf; see THIRD_PARTY_NOTICES.md).
+// Modifications: adapted to inkling-gb10's FP32 residual stream + D5DraftDynState,
+// backward-compatible behind auto-detection & INKLING_D5_DLOOP_PASSES=0/1/2.
+// ===========================================================================
+// ===========================================================================
+// P0 Fix (r258):
+//   1. Save un-normed layer-5 residual (`d_loop_prev_x`) for LoopController
+//      (matches spark-plug `d.x` at dflash2.cu:2576,2820; NOT post-final_norm).
+//   2. Templated NP hot-vocab stage-1 kernels (`NP=8` + `NP=7`) cut dp=15
+//      hot-vocab DRAM reads 3x -> 2x and remove the D2D tail copy.
+//   3. Per-pass CUDA-Graph capture for `d5_emit_looped_pass_body`.
+//   4. Expose `dflash_draft_block_size` & `dflash_draft_block16_conf` so all
+//      15 draft slots (and Pass-1's refined `[lp+1..16)` tail) reach verify.
+// ===========================================================================
+__global__ void d5_f32_to_bf16_kernel(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+template <int NP>
+__global__ __launch_bounds__(256, 2) void d5_hot_vocab_nvfp4_topk16_stage1_np_kernel(
+    const __half* __restrict__ x_h,
+    const uint8_t* __restrict__ hot_fp4,
+    const uint8_t* __restrict__ hot_scale_blk,
+    const float* __restrict__ hot_outer,
+    const int32_t* __restrict__ hot_to_vocab,
+    int hot_vocab_n,
+    int K,
+    float* __restrict__ s1_vals,
+    int32_t* __restrict__ s1_ids
+) {
+    constexpr int WARPS = 8;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_chunks = gridDim.x;
+    int total_warps = num_chunks * WARPS;
+    int global_warp = blockIdx.x * WARPS + warp_id;
+    int warp_base = warp_id * D5_SEL_TOPK;
+
+    __shared__ float s_wv[NP][WARPS * D5_SEL_TOPK];
+    __shared__ int32_t s_wi[NP][WARPS * D5_SEL_TOPK];
+
+    if (lane < D5_SEL_TOPK) {
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            s_wv[m][warp_base + lane] = -INFINITY;
+            s_wi[m][warp_base + lane] = INT32_MAX;
+        }
+    }
+    __syncwarp();
+
+    float min_v[NP];
+    int32_t min_id[NP];
+    int min_s[NP];
+    #pragma unroll
+    for (int m = 0; m < NP; ++m) {
+        min_v[m] = -INFINITY;
+        min_id[m] = INT32_MAX;
+        min_s[m] = 0;
+    }
+
+    const uint64_t l2_pol = l2_policy_evict_first();
+    const int n_blks = K >> 4;
+    for (int row = global_warp; row < hot_vocab_n; row += total_warps) {
+        const uint2* w2 = reinterpret_cast<const uint2*>(hot_fp4 + (size_t)row * (K >> 1));
+        const uint8_t* ws = hot_scale_blk + (size_t)row * n_blks;
+        float acc[NP];
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) acc[m] = 0.0f;
+
+        for (int b = lane; b < n_blks; b += 32) {
+            uint2 wp = ld_stream_evict_first_u2(w2 + b, l2_pol);
+            float sc = d_decode_fp8(__ldg(ws + b));
+            __half2 dw[8];
+            dw[0] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.x));
+            dw[1] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.x >> 8));
+            dw[2] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.x >> 16));
+            dw[3] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.x >> 24));
+            dw[4] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.y));
+            dw[5] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.y >> 8));
+            dw[6] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.y >> 16));
+            dw[7] = d5_decode_e2m1x2_h2(static_cast<uint8_t>(wp.y >> 24));
+            int k0 = b << 4;
+            #pragma unroll
+            for (int m = 0; m < NP; ++m) {
+                float blk_sum = d5_dot16_nvfp4_h2_fast(dw, x_h + (size_t)m * K + k0);
+                acc[m] = fmaf(blk_sum, sc, acc[m]);
+            }
+        }
+        float outer = __ldg(hot_outer + row);
+        int32_t gid = __ldg(hot_to_vocab + row);
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            float v = d_warp_sum(acc[m]) * outer;
+            if (__any_sync(0xFFFFFFFFu, !isfinite(v))) {
+                v = d5_recompute_row_nvfp4_fp32(w2, ws, n_blks, x_h + (size_t)m * K, lane) * outer;
+            }
+            if (lane == 0) {
+                v = isfinite(v) ? v : (v > 0.0f ? INFINITY : -INFINITY);
+                if (v > min_v[m] || (v == min_v[m] && gid < min_id[m])) {
+                    int slot = warp_base + min_s[m];
+                    s_wv[m][slot] = v;
+                    s_wi[m][slot] = gid;
+                    float nv = s_wv[m][warp_base];
+                    int32_t ni = s_wi[m][warp_base];
+                    int ns = 0;
+                    #pragma unroll
+                    for (int s = 1; s < D5_SEL_TOPK; ++s) {
+                        float cv = s_wv[m][warp_base + s];
+                        int32_t ci = s_wi[m][warp_base + s];
+                        if (cv < nv || (cv == nv && ci > ni)) { nv = cv; ni = ci; ns = s; }
+                    }
+                    min_v[m] = nv; min_id[m] = ni; min_s[m] = ns;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_id < NP) {
+        int p = warp_id;
+        float lv[4];
+        int32_t li[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int idx = lane + c * 32;
+            lv[c] = s_wv[p][idx];
+            li[c] = s_wi[p][idx];
+        }
+        int obase = (p * num_chunks + blockIdx.x) * D5_SEL_TOPK;
+        for (int k = 0; k < D5_SEL_TOPK; ++k) {
+            float bv = lv[0]; int32_t bi = li[0];
+            #pragma unroll
+            for (int c = 1; c < 4; ++c) {
+                if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; }
+            }
+            d5_warp_reduce_argmax(bv, bi);
+            int32_t wi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            if (lane == 0) { s1_vals[obase + k] = bv; s1_ids[obase + k] = wi; }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (li[c] == wi) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
+            }
+        }
+    }
+}
+
+template <int NP>
+__global__ void d5_hot_vocab_fp8_topk16_stage1_np_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ hot_fp8,
+    const float* __restrict__ hot_scale,
+    const int32_t* __restrict__ hot_to_vocab,
+    int hot_vocab_n,
+    int K,
+    float* __restrict__ s1_vals,
+    int32_t* __restrict__ s1_ids
+) {
+    constexpr int WARPS = 8;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_chunks = gridDim.x;
+    int total_warps = num_chunks * WARPS;
+    int global_warp = blockIdx.x * WARPS + warp_id;
+    int warp_base = warp_id * D5_SEL_TOPK;
+
+    __shared__ float s_wv[NP][WARPS * D5_SEL_TOPK];
+    __shared__ int32_t s_wi[NP][WARPS * D5_SEL_TOPK];
+
+    if (lane < D5_SEL_TOPK) {
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            s_wv[m][warp_base + lane] = -INFINITY;
+            s_wi[m][warp_base + lane] = INT32_MAX;
+        }
+    }
+    __syncwarp();
+
+    float min_v[NP];
+    int32_t min_id[NP];
+    int min_s[NP];
+    #pragma unroll
+    for (int m = 0; m < NP; ++m) {
+        min_v[m] = -INFINITY;
+        min_id[m] = INT32_MAX;
+        min_s[m] = 0;
+    }
+
+    const uint64_t l2_pol = l2_policy_evict_first();
+    const int chunks = K / 16;
+    for (int row = global_warp; row < hot_vocab_n; row += total_warps) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(hot_fp8 + (size_t)row * K);
+        float acc[NP];
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) acc[m] = 0.0f;
+
+        for (int c = lane; c < chunks; c += 32) {
+            uint4 wp = ld_stream_evict_first_u4(w4 + c, l2_pol);
+            const uint16_t* w16 = reinterpret_cast<const uint16_t*>(&wp);
+            float2 dw[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dw[j] = __half22float2(static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(
+                    static_cast<__nv_fp8x2_storage_t>(w16[j]), __NV_E4M3)));
+            }
+            int k0 = c * 16;
+            #pragma unroll
+            for (int m = 0; m < NP; ++m) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x + (size_t)m * K + k0);
+                uint4 x0 = __ldg(xv + 0), x1 = __ldg(xv + 1);
+                const __nv_bfloat162* xb0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+                const __nv_bfloat162* xb1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+                float d = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f0 = __bfloat1622float2(xb0[j]);
+                    float2 f1 = __bfloat1622float2(xb1[j]);
+                    d = fmaf(dw[j].x, f0.x, fmaf(dw[j].y, f0.y, d));
+                    d = fmaf(dw[4 + j].x, f1.x, fmaf(dw[4 + j].y, f1.y, d));
+                }
+                acc[m] += d;
+            }
+        }
+        float sc = __ldg(hot_scale + row);
+        int32_t gid = __ldg(hot_to_vocab + row);
+        #pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            float v = d_warp_sum(acc[m]) * sc;
+            if (lane == 0) {
+                v = isfinite(v) ? v : (v > 0.0f ? INFINITY : -INFINITY);
+                if (v > min_v[m] || (v == min_v[m] && gid < min_id[m])) {
+                    int slot = warp_base + min_s[m];
+                    s_wv[m][slot] = v;
+                    s_wi[m][slot] = gid;
+                    float nv = s_wv[m][warp_base];
+                    int32_t ni = s_wi[m][warp_base];
+                    int ns = 0;
+                    #pragma unroll
+                    for (int s = 1; s < D5_SEL_TOPK; ++s) {
+                        float cv = s_wv[m][warp_base + s];
+                        int32_t ci = s_wi[m][warp_base + s];
+                        if (cv < nv || (cv == nv && ci > ni)) { nv = cv; ni = ci; ns = s; }
+                    }
+                    min_v[m] = nv; min_id[m] = ni; min_s[m] = ns;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_id < NP) {
+        int p = warp_id;
+        float lv[4];
+        int32_t li[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int idx = lane + c * 32;
+            lv[c] = s_wv[p][idx];
+            li[c] = s_wi[p][idx];
+        }
+        int obase = (p * num_chunks + blockIdx.x) * D5_SEL_TOPK;
+        for (int k = 0; k < D5_SEL_TOPK; ++k) {
+            float bv = lv[0]; int32_t bi = li[0];
+            #pragma unroll
+            for (int c = 1; c < 4; ++c) {
+                if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; }
+            }
+            d5_warp_reduce_argmax(bv, bi);
+            int32_t wi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            if (lane == 0) { s1_vals[obase + k] = bv; s1_ids[obase + k] = wi; }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (li[c] == wi) { lv[c] = -INFINITY; li[c] = INT32_MAX; }
+            }
+        }
+    }
+}
+
+__global__ void d5_transpose_bf16_2d_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int rows,
+    int cols
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx >= total) return;
+    int r = idx / cols;
+    int c = idx % cols;
+    dst[(size_t)c * rows + r] = src[idx];
+}
+
+__global__ void d5_blend_bf16_kernel(
+    const __nv_bfloat16* __restrict__ prev,
+    __nv_bfloat16* __restrict__ cur,
+    float beta,
+    int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float va = __bfloat162float(prev[i]);
+        float vb = __bfloat162float(cur[i]);
+        cur[i] = __float2bfloat16_rn((1.0f - beta) * va + beta * vb);
+    }
+}
+
+__global__ void d5_build_block_input_dloop_kernel(
+    const __nv_bfloat16* __restrict__ embed_table,
+    const __nv_bfloat16* __restrict__ embed_norm,
+    const D5DraftDynState* __restrict__ d_state,
+    int mask_tok,
+    const int32_t* __restrict__ pfx_ids,
+    const int32_t* __restrict__ pfx_len_dev,
+    float* __restrict__ out_f32
+) {
+    int m = blockIdx.x;
+    int plen = pfx_len_dev ? *pfx_len_dev : 0;
+    int tok = (m == 0) ? d_state->anchor_tok : ((m <= plen && pfx_ids) ? pfx_ids[m - 1] : mask_tok);
+    if (tok < 0 || tok >= D_FULL_VOCAB) tok = mask_tok;
+    int tid = threadIdx.x;
+    const __nv_bfloat16* row = embed_table + (size_t)tok * D5_HIDDEN;
+    float* dst = out_f32 + (size_t)m * D5_HIDDEN;
+    __shared__ float s_sq[8];
+    float sq = 0.0f;
+    for (int i = tid; i < D5_HIDDEN; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        sq = fmaf(v, v, sq);
+    }
+    sq = d_warp_sum(sq);
+    if ((tid & 31) == 0) s_sq[tid >> 5] = sq;
+    __syncthreads();
+    __shared__ float s_inv;
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_sq[w];
+        s_inv = rsqrtf(tot / (float)D5_HIDDEN + D_RMS_EPS);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int i = tid; i < D5_HIDDEN; i += blockDim.x) {
+        dst[i] = __bfloat162float(row[i]) * inv * __bfloat162float(embed_norm[i]);
+    }
+}
+
+// Exact FP32 gated_hidden_recurrence matching LoopController (rank=64, max_loops=3).
+__global__ void d5_loop_embed_gate_kernel(
+    const __nv_bfloat16* __restrict__ embed_table,
+    const __nv_bfloat16* __restrict__ embed_norm,
+    const D5DraftDynState* __restrict__ d_state,
+    int mask_tok,
+    const int32_t* __restrict__ pfx_ids,
+    const int32_t* __restrict__ pfx_len_dev,
+    const __nv_bfloat16* __restrict__ prev_h_bf16, // [blk, D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ msg_norm,    // [D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ down_w,      // [64, 2*D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ forget_w_T,  // [64, D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ gain_w_T,    // [64, D5_HIDDEN]
+    const __nv_bfloat16* __restrict__ step_emb,    // [3, D5_HIDDEN]
+    const int32_t* __restrict__ loop_r_dev,
+    float* __restrict__ out_f32                    // [blk, D5_HIDDEN]
+) {
+    constexpr int NT = 256;
+    constexpr int R = D5_LOOP_RANK;
+    constexpr int CH = D5_HIDDEN / NT; // 2304 / 256 = 9
+    static_assert(D5_HIDDEN % NT == 0, "D5_HIDDEN must be divisible by 256");
+
+    __shared__ float s_e[D5_HIDDEN];
+    __shared__ float s_m[D5_HIDDEN];
+    __shared__ float s_z[R];
+    __shared__ float s_warp[NT / 32];
+    __shared__ float s_inv;
+
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    int plen = pfx_len_dev ? *pfx_len_dev : 0;
+    int tok = (row == 0) ? d_state->anchor_tok : ((row <= plen && pfx_ids) ? pfx_ids[row - 1] : mask_tok);
+    if (tok < 0 || tok >= D_FULL_VOCAB) tok = mask_tok;
+
+    // 1. RMSNorm token embedding -> BF16 rounded -> s_e
+    const __nv_bfloat16* emb_row = embed_table + (size_t)tok * D5_HIDDEN;
+    float e_raw[CH];
+    float sq_e = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < CH; ++k) {
+        int c = tid + k * NT;
+        float v = __bfloat162float(emb_row[c]);
+        e_raw[k] = v;
+        sq_e = fmaf(v, v, sq_e);
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sq_e += __shfl_down_sync(0xffffffffu, sq_e, d);
+    if (lane == 0) s_warp[warp] = sq_e;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_warp[tid];
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_down_sync(0xffu, v, d);
+        if (tid == 0) s_inv = rsqrtf(v * (1.0f / (float)D5_HIDDEN) + D_RMS_EPS);
+    }
+    __syncthreads();
+    float inv_e = s_inv;
+    #pragma unroll
+    for (int k = 0; k < CH; ++k) {
+        int c = tid + k * NT;
+        __nv_bfloat16 eb = __float2bfloat16_rn(e_raw[k] * inv_e * __bfloat162float(embed_norm[c]));
+        s_e[c] = __bfloat162float(eb);
+    }
+
+    // 2. Load h_prev and compute msg = rms_norm(h_prev, msg_norm) -> s_m
+    const __nv_bfloat16* hp_row = prev_h_bf16 + (size_t)row * D5_HIDDEN;
+    float h_raw[CH];
+    float sq_h = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < CH; ++k) {
+        int c = tid + k * NT;
+        float v = __bfloat162float(hp_row[c]);
+        h_raw[k] = v;
+        sq_h = fmaf(v, v, sq_h);
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sq_h += __shfl_down_sync(0xffffffffu, sq_h, d);
+    if (lane == 0) s_warp[warp] = sq_h;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_warp[tid];
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_down_sync(0xffu, v, d);
+        if (tid == 0) s_inv = rsqrtf(v * (1.0f / (float)D5_HIDDEN) + D_RMS_EPS);
+    }
+    __syncthreads();
+    float inv_h = s_inv;
+    #pragma unroll
+    for (int k = 0; k < CH; ++k) {
+        int c = tid + k * NT;
+        s_m[c] = h_raw[k] * inv_h * __bfloat162float(msg_norm[c]);
+    }
+    __syncthreads();
+
+    // 3. Rank-64 down projection: z = silu(cat([s_e, s_m]) @ down_w.T)
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int r = warp * 8 + k;
+        const __nv_bfloat16* row_e = down_w + (size_t)r * (2 * D5_HIDDEN);
+        const __nv_bfloat16* row_m = row_e + D5_HIDDEN;
+        float acc = 0.0f;
+        for (int i = lane; i < D5_HIDDEN; i += 32) {
+            acc = fmaf(s_e[i], __bfloat162float(row_e[i]), acc);
+            acc = fmaf(s_m[i], __bfloat162float(row_m[i]), acc);
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, d);
+        if (lane == 0) s_z[r] = acc / (1.0f + expf(-acc));
+    }
+    __syncthreads();
+
+    // 4. Gated residual mixing + step_emb[loop_r] -> out_f32
+    int lr = loop_r_dev ? *loop_r_dev : 1;
+    if (lr < 0) lr = 0;
+    if (lr >= D5_LOOP_MAX_STEPS) lr = D5_LOOP_MAX_STEPS - 1;
+    const __nv_bfloat16* step_row = step_emb + (size_t)lr * D5_HIDDEN;
+    float df[CH]{};
+    float dg[CH]{};
+    #pragma unroll 4
+    for (int r = 0; r < R; ++r) {
+        float zv = s_z[r];
+        const __nv_bfloat16* wf_r = forget_w_T + (size_t)r * D5_HIDDEN;
+        const __nv_bfloat16* wg_r = gain_w_T + (size_t)r * D5_HIDDEN;
+        #pragma unroll
+        for (int k = 0; k < CH; ++k) {
+            int c = tid + k * NT;
+            df[k] = fmaf(zv, __bfloat162float(wf_r[c]), df[k]);
+            dg[k] = fmaf(zv, __bfloat162float(wg_r[c]), dg[k]);
+        }
+    }
+    float* dst_row = out_f32 + (size_t)row * D5_HIDDEN;
+    #pragma unroll
+    for (int k = 0; k < CH; ++k) {
+        int c = tid + k * NT;
+        float g_keep = 1.0f - tanhf(df[k]);
+        float g_msg  = tanhf(dg[k]);
+        dst_row[c] = g_keep * s_e[c] + g_msg * s_m[c] + __bfloat162float(step_row[c]);
+    }
+}
+
+__global__ void d5_patch_loop_boundary_pred_kernel(
+    int32_t* __restrict__ top_ids,
+    const int32_t* __restrict__ pfx_ids,
+    const int32_t* __restrict__ pfx_len_dev,
+    int draft_pos
+) {
+    int plen = pfx_len_dev ? *pfx_len_dev : 0;
+    if (plen > 0 && plen < draft_pos && pfx_ids) {
+        top_ids[(size_t)(plen - 1) * D5_SEL_TOPK + 0] = pfx_ids[plen - 1];
+    }
+}
+
+__global__ void d5_select_step_f32_buf_kernel(
+    int32_t* __restrict__ out_tokens,
+    float* __restrict__ out_mean_margin,
+    float* __restrict__ out_pos_probs,
+    float* __restrict__ out_pos_margins,
+    const int32_t* __restrict__ top_ids,
+    const float* __restrict__ top_vals,
+    const __nv_bfloat16* __restrict__ h_proj,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    float softcap,
+    const D5DraftDynState* __restrict__ d_state,
+    int M, int vocab_valid,
+    float sel_scale
+) {
+    d5_select_step_f32_body(
+        out_tokens, out_mean_margin, out_pos_probs, out_pos_margins,
+        top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap, d_state->anchor_tok, M, vocab_valid, sel_scale);
+}
+
+// 2-Pass DLOOP tree stitch: Pass-0 supplies calibrated backup branches at interior depths
+// 0..locked_p-1; Pass-1 supplies exact tip continuation from locked_p (after boundary patch).
+__global__ void d5_build_ddtree_dloop_kernel(
+    D5TreeDraftOutput* __restrict__ out,
+    const int32_t* __restrict__ p0_top_ids,
+    const float* __restrict__ p0_top_vals,
+    const __nv_bfloat16* __restrict__ p0_h_proj,
+    const int32_t* __restrict__ p1_top_ids,
+    const float* __restrict__ p1_top_vals,
+    const __nv_bfloat16* __restrict__ p1_h_proj,
+    const int32_t* __restrict__ locked_toks,
+    const float* __restrict__ locked_probs,
+    int locked_p,
+    int draft_pos,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    float softcap,
+    const D5DraftDynState* __restrict__ d_state,
+    int max_nodes,
+    int vocab_valid,
+    float dd_temp = 1.0f,
+    float sel_scale = 1.0f
+) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_q[D5_SEL_RANK];
+    __shared__ float cand_scores[D5_SEL_TOPK];
+    __shared__ float cand_probs[D5_SEL_TOPK];
+
+    __shared__ int32_t s_tokens[D5_TREE_MAX_NODES];
+    __shared__ int8_t s_parent[D5_TREE_MAX_NODES];
+    __shared__ int8_t s_depth[D5_TREE_MAX_NODES];
+    __shared__ uint16_t s_anc_mask[D5_TREE_MAX_NODES];
+    __shared__ float s_node_prob[D5_TREE_MAX_NODES];
+    __shared__ uint8_t s_node_p1[D5_TREE_MAX_NODES];
+    __shared__ uint8_t s_node_expanded[D5_TREE_MAX_NODES];
+
+    __shared__ int32_t pq_parent[D5_TREE_PQ_CAP];
+    __shared__ int8_t pq_p[D5_TREE_PQ_CAP];
+    __shared__ int32_t pq_tok[D5_TREE_PQ_CAP];
+    __shared__ float pq_prob[D5_TREE_PQ_CAP];
+    __shared__ uint8_t pq_p1[D5_TREE_PQ_CAP];
+
+    __shared__ int pq_len;
+    __shared__ int admitted;
+    __shared__ int cap_nodes;
+    __shared__ int cur_par;
+    __shared__ int cur_p;
+    __shared__ int32_t cur_prev;
+    __shared__ float cur_prob;
+    __shared__ int cur_use_p1;
+    __shared__ int cur_is_root;
+    __shared__ int loop_done;
+    __shared__ float margin_sum;
+    __shared__ int margin_cnt;
+
+    if (tid == 0) {
+        int cap = max_nodes;
+        if (cap < 1) cap = 1;
+        if (cap > D5_TREE_MAX_NODES) cap = D5_TREE_MAX_NODES;
+        cap_nodes = cap;
+
+        int32_t anchor_tok = d_state->anchor_tok;
+        s_tokens[0] = anchor_tok;
+        s_parent[0] = -1;
+        s_depth[0] = 0;
+        s_anc_mask[0] = 1u;
+        s_node_prob[0] = 1.0f;
+        s_node_p1[0] = 0u;
+        s_node_expanded[0] = 0u;
+        for (int i = 1; i < D5_TREE_MAX_NODES; ++i) {
+            s_tokens[i] = 0;
+            s_parent[i] = -1;
+            s_depth[i] = 0;
+            s_anc_mask[i] = 0u;
+            s_node_prob[i] = 0.0f;
+            s_node_p1[i] = 0u;
+            s_node_expanded[i] = 0u;
+        }
+        admitted = 1;
+        pq_len = 0;
+        margin_sum = 0.0f;
+        margin_cnt = 0;
+
+        int lp = (p1_top_ids && p1_top_vals && p1_h_proj && locked_toks && locked_probs) ? locked_p : 0;
+        if (lp < 0) lp = 0;
+        if (lp >= draft_pos) lp = draft_pos - 1;
+        if (lp >= cap) lp = cap - 1;
+        if (lp > 0) {
+            float jp = 1.0f;
+            for (int i = 0; i < lp; ++i) {
+                float pc = locked_probs[i];
+                if (!isfinite(pc) || pc < 0.0f) pc = 0.0f;
+                if (pc > 1.0f) pc = 1.0f;
+                jp *= pc;
+                int m = admitted++;
+                s_tokens[m] = locked_toks[i];
+                s_parent[m] = (int8_t)(m - 1);
+                s_depth[m] = (int8_t)(i + 1);
+                s_anc_mask[m] = (uint16_t)(s_anc_mask[m - 1] | (uint16_t)(1u << m));
+                s_node_prob[m] = jp;
+                s_node_p1[m] = (i == lp - 1) ? 1u : 0u;
+            }
+        }
+        if (cap > 1) {
+            cur_par = 0;
+            cur_p = 0;
+            cur_prev = anchor_tok;
+            cur_prob = 1.0f;
+            cur_use_p1 = 0;
+            cur_is_root = 1;
+            s_node_expanded[0] = 1u;
+            loop_done = 0;
+        } else {
+            loop_done = 1;
+        }
+    }
+    __syncthreads();
+
+    while (!loop_done) {
+        int p = cur_p;
+        int32_t prev = cur_prev;
+        const int32_t* top_ids = cur_use_p1 ? p1_top_ids : p0_top_ids;
+        const float* top_vals = cur_use_p1 ? p1_top_vals : p0_top_vals;
+        const __nv_bfloat16* h_proj = cur_use_p1 ? p1_h_proj : p0_h_proj;
+
+        bool valid_prev = (prev >= 0 && prev < D5_CODEBOOK_VOCAB);
+        smem_q[tid] = valid_prev
+            ? (__bfloat162float(pred_cb[(size_t)prev * D5_SEL_RANK + tid]) *
+               __bfloat162float(h_proj[(size_t)p * D5_SEL_RANK + tid]))
+            : 0.0f;
+        __syncthreads();
+
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int j = warp + pass * 8;
+            int32_t cand = top_ids[(size_t)p * D5_SEL_TOPK + j];
+            if (cand < 0 || cand >= vocab_valid || cand >= D5_CODEBOOK_VOCAB) {
+                if (lane == 0) cand_scores[j] = -INFINITY;
+                continue;
+            }
+            float dot = 0.0f;
+            if (sel_scale != 0.0f) {
+                const __nv_bfloat16* s_row = succ_cb + (size_t)cand * D5_SEL_RANK;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int r = lane + k * 32;
+                    dot = fmaf(smem_q[r], __bfloat162float(s_row[r]), dot);
+                }
+                dot = d_warp_sum(dot) * sel_scale;
+            }
+            if (lane == 0) {
+                float score = top_vals[(size_t)p * D5_SEL_TOPK + j] + dot;
+                if (softcap > 0.0f && isfinite(score)) {
+                    score = softcap * tanhf(score / softcap);
+                }
+                cand_scores[j] = score;
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float v = (lane < D5_SEL_TOPK) ? cand_scores[lane] : -INFINITY;
+            int32_t id = (lane < D5_SEL_TOPK) ? top_ids[(size_t)p * D5_SEL_TOPK + lane] : INT32_MAX;
+            float bv = v;
+            int32_t bi = id;
+            d5_warp_reduce_argmax(bv, bi);
+            bv = __shfl_sync(0xFFFFFFFFu, bv, 0);
+            bi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            float v2 = (lane < D5_SEL_TOPK && id != bi) ? v : -INFINITY;
+            int32_t i2 = (lane < D5_SEL_TOPK && id != bi) ? id : INT32_MAX;
+            d5_warp_reduce_argmax(v2, i2);
+            float inv_temp = (dd_temp > 0.0f) ? (1.0f / dd_temp) : 1.0f;
+            float e = (lane < D5_SEL_TOPK && isfinite(v) && isfinite(bv)) ? expf((v - bv) * inv_temp) : 0.0f;
+            float denom = d_warp_sum(e);
+            denom = __shfl_sync(0xFFFFFFFFu, denom, 0);
+            if (lane < D5_SEL_TOPK) {
+                cand_probs[lane] = (denom > 0.0f) ? (e / denom) : 0.0f;
+            }
+            if (lane == 0) {
+                if (isfinite(bv) && isfinite(v2)) {
+                    margin_sum += (bv - v2);
+                    margin_cnt += 1;
+                } else if (isfinite(bv)) {
+                    margin_cnt += 1;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int k_branch = (cur_is_root || p <= 2) ? 4 : 3;
+            uint16_t picked_mask = 0u;
+            for (int r = 0; r < k_branch; ++r) {
+                float best_s = -INFINITY;
+                int32_t best_id = INT32_MAX;
+                int best_j = -1;
+                for (int j = 0; j < D5_SEL_TOPK; ++j) {
+                    if ((picked_mask >> j) & 1u) continue;
+                    float sc = cand_scores[j];
+                    int32_t id = top_ids[(size_t)p * D5_SEL_TOPK + j];
+                    if (id < 0 || id >= vocab_valid || id >= D5_CODEBOOK_VOCAB || !isfinite(sc)) continue;
+                    if (best_j < 0 || sc > best_s || (sc == best_s && id < best_id)) {
+                        best_s = sc;
+                        best_id = id;
+                        best_j = j;
+                    }
+                }
+                if (best_j < 0) break;
+                picked_mask |= (uint16_t)(1u << best_j);
+                float p_child = cur_prob * cand_probs[best_j];
+                if (!((cur_is_root && r == 0) || p_child >= 0.03f)) continue;
+                // Skip exact duplicate sibling already locked under cur_par.
+                bool dup = false;
+                for (int i = 1; i < admitted; ++i) {
+                    if (s_parent[i] == cur_par && s_tokens[i] == best_id) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (pq_len < D5_TREE_PQ_CAP) {
+                    int idx = pq_len++;
+                    pq_parent[idx] = cur_par;
+                    pq_p[idx] = (int8_t)p;
+                    pq_tok[idx] = best_id;
+                    pq_prob[idx] = p_child;
+                    pq_p1[idx] = (uint8_t)cur_use_p1;
+                } else {
+                    int min_i = 0;
+                    float min_p = pq_prob[0];
+                    for (int i = 1; i < D5_TREE_PQ_CAP; ++i) {
+                        if (pq_prob[i] < min_p) { min_p = pq_prob[i]; min_i = i; }
+                    }
+                    if (p_child > min_p) {
+                        pq_parent[min_i] = cur_par;
+                        pq_p[min_i] = (int8_t)p;
+                        pq_tok[min_i] = best_id;
+                        pq_prob[min_i] = p_child;
+                        pq_p1[min_i] = (uint8_t)cur_use_p1;
+                    }
+                }
+            }
+
+            // Expand any unexpanded pre-locked nodes first (Pass-0 interior backups + Pass-1 tip).
+            bool expanded = false;
+            for (int u = 1; u < admitted; ++u) {
+                if (!s_node_expanded[u] && s_depth[u] < draft_pos) {
+                    s_node_expanded[u] = 1u;
+                    cur_par = u;
+                    cur_p = (int)s_depth[u];
+                    cur_prev = s_tokens[u];
+                    cur_prob = s_node_prob[u];
+                    cur_use_p1 = (int)s_node_p1[u];
+                    cur_is_root = 0;
+                    expanded = true;
+                    break;
+                }
+            }
+            if (!expanded) {
+                while (admitted < cap_nodes && pq_len > 0) {
+                    int best_i = 0;
+                    float best_p = pq_prob[0];
+                    for (int i = 1; i < pq_len; ++i) {
+                        if (pq_prob[i] > best_p) { best_p = pq_prob[i]; best_i = i; }
+                    }
+                    int last = --pq_len;
+                    int32_t b_par = pq_parent[best_i];
+                    int8_t b_pos = pq_p[best_i];
+                    int32_t b_tok = pq_tok[best_i];
+                    float b_prob = pq_prob[best_i];
+                    uint8_t b_p1 = pq_p1[best_i];
+                    if (best_i != last) {
+                        pq_parent[best_i] = pq_parent[last];
+                        pq_p[best_i] = pq_p[last];
+                        pq_tok[best_i] = pq_tok[last];
+                        pq_prob[best_i] = pq_prob[last];
+                        pq_p1[best_i] = pq_p1[last];
+                    }
+                    int m = admitted++;
+                    s_tokens[m] = b_tok;
+                    s_parent[m] = (int8_t)b_par;
+                    s_depth[m] = (int8_t)(b_pos + 1);
+                    s_anc_mask[m] = (uint16_t)(s_anc_mask[b_par] | (uint16_t)(1u << m));
+                    s_node_prob[m] = b_prob;
+                    s_node_p1[m] = b_p1;
+                    s_node_expanded[m] = 1u;
+                    int p_next = (int)b_pos + 1;
+                    if (p_next < draft_pos && admitted < cap_nodes) {
+                        cur_par = m;
+                        cur_p = p_next;
+                        cur_prev = b_tok;
+                        cur_prob = b_prob;
+                        cur_use_p1 = (int)b_p1;
+                        cur_is_root = 0;
+                        expanded = true;
+                        break;
+                    }
+                }
+            }
+            if (!expanded) loop_done = 1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        constexpr int N_CANDS = 9;
+        const int b_cands[N_CANDS] = {1, 2, 3, 4, 5, 6, 8, 12, 16};
+        const float verify_ms[N_CANDS] = {23.8f, 28.5f, 32.5f, 36.0f, 39.5f, 43.0f, 48.0f, 55.0f, 65.0f};
+        int best_b = 1;
+        float best_rate = -1.0f;
+        float pref = 0.0f;
+        int acc_idx = 0;
+        for (int k = 0; k < N_CANDS; ++k) {
+            int b = b_cands[k];
+            if (b > admitted) break;
+            while (acc_idx < b) pref += s_node_prob[acc_idx++];
+            float rate = pref / (3.1f + verify_ms[k]);
+            if (rate > best_rate) { best_rate = rate; best_b = b; }
+        }
         for (int i = 0; i < D5_TREE_MAX_NODES; ++i) {
             if (i < best_b) {
                 out->tokens[i] = s_tokens[i];
@@ -3272,20 +4578,51 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
                 up ? up->mask_token_id : -1, D_FULL_VOCAB);
         return nullptr;
     }
+    // Check block_size & Looped-DFlash2 configuration (zero/null => legacy v5/v7/v8 path).
+    int blk_cfg = (up->block_size == 0) ? D_BLOCK : up->block_size;
+    if (blk_cfg != 8 && blk_cfg != 16) {
+        fprintf(stderr, "[DFLASH2-V5] ERROR: unsupported block_size=%d (expected 8 or 16)\n", blk_cfg);
+        return nullptr;
+    }
+    if (up->has_loop_ctrl != 0 &&
+        (!up->loop_msg_norm || !up->loop_down || !up->loop_forget || !up->loop_gain || !up->loop_step_emb)) {
+        fprintf(stderr, "[DFLASH2-V5] ERROR: has_loop_ctrl=1 but one or more loop_controller pointers are null\n");
+        return nullptr;
+    }
     auto* df = new DFlashDrafterGpu();
     memset(df, 0, sizeof(*df));
     df->is_v5 = true;
+    df->block_size = blk_cfg;
+    df->draft_pos = blk_cfg - 1;
+    df->all_swa = (up->all_swa != 0);
+    df->swa_window = (up->swa_window > 0) ? up->swa_window : D5_SWA_WIN;
+    df->has_loop_ctrl = (up->has_loop_ctrl != 0);
+    df->loop_rank = (up->loop_rank > 0) ? up->loop_rank : D5_LOOP_RANK;
+    df->loop_max_loops = (up->loop_max_loops > 0) ? up->loop_max_loops : D5_LOOP_MAX_STEPS;
+    df->loop_h_blend = (up->loop_h_blend >= 0.0f && up->loop_h_blend <= 1.0f && df->has_loop_ctrl)
+        ? up->loop_h_blend : 1.0f;
+    df->dloop_passes = df->has_loop_ctrl
+        ? ((up->dloop_passes < 0) ? 0 : ((up->dloop_passes > 2) ? 2 : up->dloop_passes))
+        : 0;
+    const int blk = df->block_size;
+    const int dp = df->draft_pos;
     df->use_nvfp4 = d5_draft_nvfp4_enabled();
     df->all_nvfp4 = df->use_nvfp4 && d5_draft_all_nvfp4_enabled();
+    {
+        const char* ev = getenv("INKLING_D5_KVW_CACHE");
+        df->kvw_cache_enabled = !(ev && ev[0] == '0' && ev[1] == '\0');
+    }
     df->ctx_cap = ctx_cap;
     df->max_seqs = (max_seqs > 0) ? max_seqs : 1;
     df->ms_global_cap = (df->max_seqs > 1) ? (ctx_cap / df->max_seqs) : ctx_cap;
     df->v5_softcap = (up->final_logit_softcap > 0.0f) ? up->final_logit_softcap : 30.0f;
     df->v5_mask_token_id = up->mask_token_id;
-    fprintf(stderr, "[DFLASH2-V5] Quant mode: MLP+hot=%s | QKVO=%s | conv_proj=%s | max_seqs=%d | ms_global_cap=%d\n",
+    fprintf(stderr, "[DFLASH2-V5] Quant mode: MLP+hot=%s | QKVO=%s | conv_proj=%s | blk=%d | all_swa=%d | W=%d | loop=%d (h_blend=%.3f, passes=%d) | max_seqs=%d | ms_global_cap=%d\n",
             df->use_nvfp4 ? "NVFP4" : "FP8",
             df->all_nvfp4 ? "NVFP4" : "FP8",
             df->all_nvfp4 ? "FP8" : "BF16",
+            df->block_size, df->all_swa ? 1 : 0, df->swa_window,
+            df->has_loop_ctrl ? 1 : 0, df->loop_h_blend, df->dloop_passes,
             df->max_seqs, df->ms_global_cap);
 
     // Temporary BF16 staging buffer for on-load FP8/NVFP4 quantization (largest matrix: gate/up [6912, 2304] = 31.8 MB)
@@ -3300,12 +4637,13 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     df->v5_hidden_norm = static_cast<__nv_bfloat16*>(df_alloc_copy(up->hidden_norm, D5_HIDDEN * 2, stream));
     df->final_norm = static_cast<__nv_bfloat16*>(df_alloc_copy(up->final_norm, D5_HIDDEN * 2, stream));
 
+    const int swa_ring = (df->swa_window * 2 > D5_SWA_RING) ? (df->swa_window * 2) : D5_SWA_RING;
     for (int l = 0; l < D5_LAYERS; ++l) {
         auto& L = df->v5_layers[l];
         const auto& S = up->layers[l];
-        L.is_global = (l == 1 || l == 3);
+        L.is_global = df->all_swa ? false : (l == 1 || l == 3);
         L.rope_theta = L.is_global ? 1000000.0f : 10000.0f;
-        L.kv_cap = L.is_global ? ctx_cap : D5_SWA_RING;
+        L.kv_cap = L.is_global ? ctx_cap : swa_ring;
 
         L.input_ln     = static_cast<__nv_bfloat16*>(df_alloc_copy(S.input_ln, D5_HIDDEN * 2, stream));
         L.post_attn_ln = static_cast<__nv_bfloat16*>(df_alloc_copy(S.post_attn_ln, D5_HIDDEN * 2, stream));
@@ -3394,7 +4732,7 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
         quantize_hot_vocab_fp8_kernel<<<df->hot_vocab_n, 256, 0, stream>>>(
             target_unembed, df->hot_to_vocab, df->hot_vocab_n, df->hot_fp8, df->hot_scale);
     }
-    if (cudaMalloc(&df->v5_x_h, (size_t)D_BLOCK * D5_INTER * sizeof(__half)) != cudaSuccess) {
+    if (cudaMalloc(&df->v5_x_h, (size_t)blk * D5_INTER * sizeof(__half)) != cudaSuccess) {
         fprintf(stderr, "[DFLASH2-V5] ERROR: v5_x_h allocation failed\n");
         delete df;
         return nullptr;
@@ -3403,30 +4741,30 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     // Scratchpads (checked allocations before host memset!)
     cudaError_t alloc_err = cudaSuccess;
     #define D5_CHECK_ALLOC(call) do { cudaError_t _e = (call); if (_e != cudaSuccess && alloc_err == cudaSuccess) alloc_err = _e; } while (0)
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_cur, D_BLOCK * D5_HIDDEN * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_norm, D_BLOCK * D5_HIDDEN * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_q, D_BLOCK * D5_Q_DIM * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_k, D_BLOCK * D5_KV_DIM * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_v, D_BLOCK * D5_KV_DIM * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_attn, D_BLOCK * D5_Q_DIM * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_wo, D_BLOCK * D5_HIDDEN * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_gate, D_BLOCK * D5_INTER * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_up, D_BLOCK * D5_INTER * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_mlp, D_BLOCK * D5_HIDDEN * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->d_draft_toks, D_BLOCK * sizeof(int32_t)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_cat9216, D_BLOCK * 9216 * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_ctx_hid, D_BLOCK * D5_HIDDEN * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_delta_w, D_BLOCK * D5_CONV_PROJ * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_conv_out, D_BLOCK * D5_HIDDEN * 2));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_out, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * D5_HEAD_DIM * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_m, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_l, (size_t)D_BLOCK * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_hot_logits, (size_t)D5_DRAFT_POS * df->hot_vocab_n * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_s1_vals, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_s1_ids, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(int32_t)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_vals, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(float)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_ids, (size_t)D5_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t)));
-    D5_CHECK_ALLOC(cudaMalloc(&df->v5_h_proj, (size_t)D5_DRAFT_POS * D5_SEL_RANK * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_cur, (size_t)blk * D5_HIDDEN * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_norm, (size_t)blk * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_q, (size_t)blk * D5_Q_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_k, (size_t)blk * D5_KV_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_v, (size_t)blk * D5_KV_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_attn, (size_t)blk * D5_Q_DIM * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_wo, (size_t)blk * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_gate, (size_t)blk * D5_INTER * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_up, (size_t)blk * D5_INTER * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_mlp, (size_t)blk * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->d_draft_toks, (size_t)blk * sizeof(int32_t)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_cat9216, (size_t)blk * 9216 * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_ctx_hid, (size_t)blk * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_delta_w, (size_t)blk * D5_CONV_PROJ * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_conv_out, (size_t)blk * D5_HIDDEN * 2));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_out, (size_t)blk * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * D5_HEAD_DIM * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_m, (size_t)blk * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_part_l, (size_t)blk * D5_Q_HEADS * D5_MAX_ATTN_SPLITS * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_hot_logits, (size_t)dp * df->hot_vocab_n * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_s1_vals, (size_t)dp * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_s1_ids, (size_t)dp * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(int32_t)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_vals, (size_t)dp * D5_SEL_TOPK * sizeof(float)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_topk_ids, (size_t)dp * D5_SEL_TOPK * sizeof(int32_t)));
+    D5_CHECK_ALLOC(cudaMalloc(&df->v5_h_proj, (size_t)dp * D5_SEL_RANK * 2));
     D5_CHECK_ALLOC(cudaMalloc(&df->v5_mean_margin, sizeof(float)));
     D5_CHECK_ALLOC(cudaMalloc(&df->d_v5_state, sizeof(D5DraftDynState)));
     D5_CHECK_ALLOC(cudaMallocHost(&df->h_v5_state, sizeof(D5DraftDynState)));
@@ -3446,9 +4784,13 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
     memset(df->h_v5_tree_out, 0, sizeof(D5TreeDraftOutput));
 
     df->recent_vocab_enabled = d5_recent_vocab_enabled() && (target_unembed != nullptr) && (df->hot_vocab_n < D_FULL_VOCAB);
+    df->batch_recent_enabled = d5_batch_hot_recent_enabled() && (target_unembed != nullptr) && (df->hot_vocab_n < D_FULL_VOCAB);
     df->target_unembed_bf16 = target_unembed;
     df->last_recent_n = -1;
-    if (df->recent_vocab_enabled) {
+    for (int b = 0; b < DFlashDrafterGpu::MAX_BATCH_SEQS; ++b) {
+        df->last_b_recent_n[b] = -1;
+    }
+    if (df->recent_vocab_enabled || df->batch_recent_enabled) {
         df->hot_vocab_mask = static_cast<uint8_t*>(calloc(D_FULL_VOCAB, 1));
         df->recent_seen_mask = static_cast<uint8_t*>(calloc(D_FULL_VOCAB, 1));
         if (df->hot_vocab_mask) {
@@ -3456,6 +4798,14 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
                 if (tid >= 0 && tid < D_FULL_VOCAB) df->hot_vocab_mask[tid] = 1u;
             }
         }
+        if (!df->hot_vocab_mask || !df->recent_seen_mask) {
+            df->recent_vocab_enabled = false;
+            df->batch_recent_enabled = false;
+            if (df->hot_vocab_mask) { free(df->hot_vocab_mask); df->hot_vocab_mask = nullptr; }
+            if (df->recent_seen_mask) { free(df->recent_seen_mask); df->recent_seen_mask = nullptr; }
+        }
+    }
+    if (df->recent_vocab_enabled) {
         if (!df->hot_vocab_mask || !df->recent_seen_mask ||
             cudaMallocHost(&df->h_recent_ids, D5_RECENT_CAP * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&df->d_recent_ids, D5_RECENT_CAP * sizeof(int32_t)) != cudaSuccess ||
@@ -3464,8 +4814,10 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
             cudaMalloc(&df->d_recent_vals, (size_t)D5_DRAFT_POS * D5_RECENT_CAP * sizeof(float)) != cudaSuccess) {
             fprintf(stderr, "[WARN] recent-256 cold vocab alloc failed; disabling\n");
             df->recent_vocab_enabled = false;
-            if (df->hot_vocab_mask) { free(df->hot_vocab_mask); df->hot_vocab_mask = nullptr; }
-            if (df->recent_seen_mask) { free(df->recent_seen_mask); df->recent_seen_mask = nullptr; }
+            if (!df->batch_recent_enabled) {
+                if (df->hot_vocab_mask) { free(df->hot_vocab_mask); df->hot_vocab_mask = nullptr; }
+                if (df->recent_seen_mask) { free(df->recent_seen_mask); df->recent_seen_mask = nullptr; }
+            }
             cudaGetLastError();
         } else {
             for (int i = 0; i < D5_RECENT_CAP; ++i) {
@@ -3478,6 +4830,59 @@ DFlashDrafterGpu* dflash2_v5_create_and_init(
             cudaMemsetAsync(df->d_recent_n, 0, sizeof(int32_t), stream);
             fprintf(stderr, "[DFLASH2-V5] Enabled request-local recent-%d cold vocab (hot=%d, full=%d)\n",
                     D5_RECENT_CAP, df->hot_vocab_n, D_FULL_VOCAB);
+        }
+    }
+
+    // Allocate Looped-DFlash2 controller weights & scratch when enabled (Apache-2.0).
+    if (df->has_loop_ctrl || dp > D5_DRAFT_POS) {
+        cudaError_t lerr = cudaSuccess;
+        #define D5L_ALLOC(call) do { cudaError_t _e = (call); if (_e != cudaSuccess && lerr == cudaSuccess) lerr = _e; } while (0)
+        D5L_ALLOC(cudaMalloc(&df->d_loop_s1_tmp_vals, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(float)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_s1_tmp_ids, (size_t)D5_DRAFT_POS * D5_TOPK_CHUNKS * D5_SEL_TOPK * sizeof(int32_t)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_tokens, (size_t)D5_MAX_BLOCK * sizeof(int32_t)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_probs, (size_t)D5_MAX_DRAFT_POS * sizeof(float)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_margins, (size_t)D5_MAX_DRAFT_POS * sizeof(float)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_mean_margin, sizeof(float)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_topk_ids, (size_t)D5_MAX_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_topk_vals, (size_t)D5_MAX_DRAFT_POS * D5_SEL_TOPK * sizeof(float)));
+        D5L_ALLOC(cudaMalloc(&df->d_loop_p0_h_proj, (size_t)D5_MAX_DRAFT_POS * D5_SEL_RANK * sizeof(__nv_bfloat16)));
+        if (df->has_loop_ctrl) {
+            df->loop_msg_norm = static_cast<__nv_bfloat16*>(df_alloc_copy(up->loop_msg_norm, (size_t)D5_HIDDEN * 2, stream));
+            df->loop_down     = static_cast<__nv_bfloat16*>(df_alloc_copy(up->loop_down, (size_t)D5_LOOP_RANK * (2 * D5_HIDDEN) * 2, stream));
+            df->loop_step_emb = static_cast<__nv_bfloat16*>(df_alloc_copy(up->loop_step_emb, (size_t)D5_LOOP_MAX_STEPS * D5_HIDDEN * 2, stream));
+            __nv_bfloat16* tmp_fg = nullptr;
+            D5L_ALLOC(cudaMalloc(&tmp_fg, (size_t)D5_HIDDEN * D5_LOOP_RANK * 2));
+            D5L_ALLOC(cudaMalloc(&df->loop_forget_T, (size_t)D5_LOOP_RANK * D5_HIDDEN * 2));
+            D5L_ALLOC(cudaMalloc(&df->loop_gain_T, (size_t)D5_LOOP_RANK * D5_HIDDEN * 2));
+            if (lerr == cudaSuccess) {
+                int total_fg = D5_HIDDEN * D5_LOOP_RANK;
+                int tb = (total_fg + 255) / 256;
+                cudaMemcpyAsync(tmp_fg, up->loop_forget, (size_t)total_fg * 2, cudaMemcpyHostToDevice, stream);
+                d5_transpose_bf16_2d_kernel<<<tb, 256, 0, stream>>>(tmp_fg, df->loop_forget_T, D5_HIDDEN, D5_LOOP_RANK);
+                cudaMemcpyAsync(tmp_fg, up->loop_gain, (size_t)total_fg * 2, cudaMemcpyHostToDevice, stream);
+                d5_transpose_bf16_2d_kernel<<<tb, 256, 0, stream>>>(tmp_fg, df->loop_gain_T, D5_HIDDEN, D5_LOOP_RANK);
+                cudaStreamSynchronize(stream);
+            }
+            if (tmp_fg) cudaFree(tmp_fg);
+            D5L_ALLOC(cudaMalloc(&df->d_loop_r, sizeof(int32_t)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_pfx_len, sizeof(int32_t)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_pfx_ids, (size_t)D5_MAX_DRAFT_POS * sizeof(int32_t)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_prev_normed, (size_t)D5_MAX_BLOCK * D5_HIDDEN * 2));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_prev_x, (size_t)D5_MAX_BLOCK * D5_HIDDEN * 2));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_mean_margin, sizeof(float)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_topk_ids, (size_t)D5_MAX_DRAFT_POS * D5_SEL_TOPK * sizeof(int32_t)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_topk_vals, (size_t)D5_MAX_DRAFT_POS * D5_SEL_TOPK * sizeof(float)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_h_proj, (size_t)D5_MAX_DRAFT_POS * D5_SEL_RANK * sizeof(__nv_bfloat16)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_tokens, (size_t)D5_MAX_BLOCK * sizeof(int32_t)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_probs, (size_t)D5_MAX_DRAFT_POS * sizeof(float)));
+            D5L_ALLOC(cudaMalloc(&df->d_loop_p1_margins, (size_t)D5_MAX_DRAFT_POS * sizeof(float)));
+        }
+        #undef D5L_ALLOC
+        if (lerr != cudaSuccess) {
+            fprintf(stderr, "[DFLASH2-V5] ERROR: Looped-DFlash2 allocation failed: %s\n", cudaGetErrorString(lerr));
+            df->loaded = false;
+            delete df;
+            return nullptr;
         }
     }
 
@@ -3555,7 +4960,7 @@ int dflash_inject_context_seq_strided(
                 d5_rms_norm_bf16_to_bf16_kernel<<<ch, 256, 0, stream>>>(
                     df->pf_ctx_hid, df->v5_hidden_norm, df->pf_norm, ch, D5_HIDDEN);
                 for (int l = 0; l < D5_LAYERS; ++l) {
-                    const auto& L = df->v5_layers[l];
+                    auto& L = df->v5_layers[l];
                     int eff_cap = (L.is_global && ms_mode != 0) ? df->ms_global_cap : L.kv_cap;
                     size_t base_off = (L.is_global && ms_mode == 0) ? 0 : ((size_t)seq_slot * (size_t)eff_cap * (size_t)D5_KV_DIM);
                     int local_start = 0;
@@ -3575,7 +4980,40 @@ int dflash_inject_context_seq_strided(
                     int pb_eff = pb + local_start;
                     const __nv_bfloat16* x_eff = df->pf_norm + (size_t)local_start * D5_HIDDEN;
                     if (ch_eff > D_BLOCK) {
-                        if (df->all_nvfp4) {
+                        const int kn = df->all_nvfp4 ? L.k_fp4.N : L.k_proj.N;
+                        const int kk = df->all_nvfp4 ? L.k_fp4.K : L.k_proj.K;
+                        const int vn = df->all_nvfp4 ? L.v_fp4.N : L.v_proj.N;
+                        const int vk = df->all_nvfp4 ? L.v_fp4.K : L.v_proj.K;
+                        if (df->kvw_cache_enabled && (!L.k_bf16_cache || !L.v_bf16_cache)) {
+                            const size_t k_bytes = (size_t)kn * (size_t)kk * sizeof(__nv_bfloat16);
+                            const size_t v_bytes = (size_t)vn * (size_t)vk * sizeof(__nv_bfloat16);
+                            __nv_bfloat16* kc = nullptr;
+                            __nv_bfloat16* vc = nullptr;
+                            if (cudaMalloc(&kc, k_bytes) == cudaSuccess && kc &&
+                                cudaMalloc(&vc, v_bytes) == cudaSuccess && vc) {
+                                if (df->all_nvfp4) {
+                                    d5_dequant_nvfp4_to_bf16_kernel<<<L.k_fp4.N, 256, 0, stream>>>(
+                                        L.k_fp4.w_fp4, L.k_fp4.w_scale, L.k_fp4.row_outer, kc, L.k_fp4.N, L.k_fp4.K);
+                                    d5_dequant_nvfp4_to_bf16_kernel<<<L.v_fp4.N, 256, 0, stream>>>(
+                                        L.v_fp4.w_fp4, L.v_fp4.w_scale, L.v_fp4.row_outer, vc, L.v_fp4.N, L.v_fp4.K);
+                                } else {
+                                    d5_dequant_fp8_to_bf16_kernel<<<L.k_proj.N, 256, 0, stream>>>(
+                                        L.k_proj.w_fp8, L.k_proj.row_scale, kc, L.k_proj.N, L.k_proj.K);
+                                    d5_dequant_fp8_to_bf16_kernel<<<L.v_proj.N, 256, 0, stream>>>(
+                                        L.v_proj.w_fp8, L.v_proj.row_scale, vc, L.v_proj.N, L.v_proj.K);
+                                }
+                                L.k_bf16_cache = kc;
+                                L.v_bf16_cache = vc;
+                            } else {
+                                cudaGetLastError();
+                                if (kc) cudaFree(kc);
+                                if (vc) cudaFree(vc);
+                            }
+                        }
+                        if (L.k_bf16_cache && L.v_bf16_cache) {
+                            d5_cublas_gemm_bf16(df->cublas, x_eff, L.k_bf16_cache, df->pf_k, ch_eff, kn, kk);
+                            d5_cublas_gemm_bf16(df->cublas, x_eff, L.v_bf16_cache, df->pf_v, ch_eff, vn, vk);
+                        } else if (df->all_nvfp4) {
                             d5_dequant_nvfp4_to_bf16_kernel<<<L.k_fp4.N, 256, 0, stream>>>(
                                 L.k_fp4.w_fp4, L.k_fp4.w_scale, L.k_fp4.row_outer, df->pf_w_bf16, L.k_fp4.N, L.k_fp4.K);
                             d5_cublas_gemm_bf16(df->cublas, x_eff, df->pf_w_bf16, df->pf_k, ch_eff, L.k_fp4.N, L.k_fp4.K);
@@ -3685,6 +5123,310 @@ void dflash_inject_context(
     dflash_inject_context_seq_strided(df, 0, 0, t_feats, count, count, 0, pos_base, stream);
 }
 
+// Helper: run exact 7-row hot-vocab Top-16 stage-1 kernel over dp in {7, 15}.
+static void d5_run_topk16_stage1_chunked(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* h_draft,
+    int dp,
+    float* s1_vals,
+    int32_t* s1_ids,
+    cudaStream_t stream
+) {
+    const size_t s1_row_stride = (size_t)D5_TOPK_CHUNKS * D5_SEL_TOPK;
+    auto launch7 = [&](const __nv_bfloat16* hp, float* ov, int32_t* oi) {
+        if (df->use_nvfp4) {
+            d5_bf16_to_fp16_kernel<<<(D5_DRAFT_POS * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+                hp, df->v5_x_h, D5_DRAFT_POS * D5_HIDDEN);
+            d5_hot_vocab_nvfp4_topk16_stage1_kernel<<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+                df->v5_x_h, df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+                df->hot_vocab_n, D5_HIDDEN, ov, oi);
+        } else {
+            d5_hot_vocab_fp8_topk16_stage1_kernel<<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+                hp, df->hot_fp8, df->hot_scale, df->hot_to_vocab,
+                df->hot_vocab_n, D5_HIDDEN, ov, oi);
+        }
+    };
+    if (dp <= D5_DRAFT_POS) {
+        launch7(h_draft, s1_vals, s1_ids);
+        return;
+    }
+    // dp == 15: NP=8 ([0..7]) + NP=7 ([8..14]) -> 2 reads instead of 3 (-33% hot-vocab DRAM, zero D2D copy!).
+    if (df->use_nvfp4) {
+        d5_bf16_to_fp16_kernel<<<(dp * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+            h_draft, df->v5_x_h, dp * D5_HIDDEN);
+        d5_hot_vocab_nvfp4_topk16_stage1_np_kernel<8><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+            df->v5_x_h, df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+            df->hot_vocab_n, D5_HIDDEN, s1_vals, s1_ids);
+        d5_hot_vocab_nvfp4_topk16_stage1_np_kernel<7><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+            df->v5_x_h + (size_t)8 * D5_HIDDEN, df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+            df->hot_vocab_n, D5_HIDDEN, s1_vals + 8 * s1_row_stride, s1_ids + 8 * s1_row_stride);
+    } else {
+        d5_hot_vocab_fp8_topk16_stage1_np_kernel<8><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+            h_draft, df->hot_fp8, df->hot_scale, df->hot_to_vocab,
+            df->hot_vocab_n, D5_HIDDEN, s1_vals, s1_ids);
+        d5_hot_vocab_fp8_topk16_stage1_np_kernel<7><<<D5_TOPK_CHUNKS, 256, 0, stream>>>(
+            h_draft + (size_t)8 * D5_HIDDEN, df->hot_fp8, df->hot_scale, df->hot_to_vocab,
+            df->hot_vocab_n, D5_HIDDEN, s1_vals + 8 * s1_row_stride, s1_ids + 8 * s1_row_stride);
+    }
+}
+
+// Looped-DFlash2 / block_size=16 single forward pass (loop_r == 0 for initial draft,
+// loop_r == 1 for gated_hidden_recurrence refinement with optional h_blend + boundary patch).
+static void d5_emit_looped_pass_body(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int loop_r,
+    int g_splits,
+    int s_splits,
+    int32_t* out_topk_ids,
+    float* out_topk_vals,
+    __nv_bfloat16* out_h_proj,
+    cudaStream_t stream
+) {
+    const int blk = df->block_size;
+    const int dp = df->draft_pos;
+    if (loop_r == 0) {
+        d5_build_block_input_dyn_kernel<<<blk, 256, 0, stream>>>(
+            target_embed, target_embed_norm, df->d_v5_state, df->v5_mask_token_id, df->d_cur);
+    } else if (df->has_loop_ctrl && df->d_loop_prev_x) {
+        // P0 fix: feed UN-NORMED layer-5 residual `d_loop_prev_x` (matches spark-plug `d.x` at dflash2.cu:2576,2820!).
+        d5_loop_embed_gate_kernel<<<blk, 256, 0, stream>>>(
+            target_embed, target_embed_norm, df->d_v5_state, df->v5_mask_token_id,
+            df->d_loop_pfx_ids, df->d_loop_pfx_len,
+            df->d_loop_prev_x, df->loop_msg_norm, df->loop_down,
+            df->loop_forget_T, df->loop_gain_T, df->loop_step_emb, df->d_loop_r, df->d_cur);
+    } else {
+        d5_build_block_input_dloop_kernel<<<blk, 256, 0, stream>>>(
+            target_embed, target_embed_norm, df->d_v5_state, df->v5_mask_token_id,
+            df->d_loop_pfx_ids, df->d_loop_pfx_len, df->d_cur);
+    }
+
+    for (int l = 0; l < D5_LAYERS; ++l) {
+        const auto& L = df->v5_layers[l];
+        batch_rms_norm_f32_to_bf16_kernel<<<blk, 256, 0, stream>>>(
+            df->d_cur, L.input_ln, df->d_norm, blk, D5_HIDDEN);
+        if (df->all_nvfp4) {
+            d5_launch_fp8_bf16(df->d_norm, L.attn_conv_proj_fp8, df->v5_delta_w, blk, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, blk), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_norm, L.attn_conv_base, df->v5_delta_w, blk, D5_HIDDEN, D5_CONV_G, 16, 0, df->v5_x_h);
+            d5_launch_nvfp4_bf16(df->v5_x_h, L.q_fp4, df->d_q, blk, stream);
+            d5_launch_nvfp4_bf16(df->v5_x_h, L.k_fp4, df->d_k, blk, stream);
+            d5_launch_nvfp4_bf16(df->v5_x_h, L.v_fp4, df->d_v, blk, stream);
+        } else {
+            launch_dense_gemm_bf16(df->d_norm, L.attn_conv_proj, df->v5_delta_w, blk, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, blk), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_norm, L.attn_conv_base, df->v5_delta_w, blk, D5_HIDDEN, D5_CONV_G, 16, 0);
+            d5_launch_qkv_fp8_f32(df->v5_conv_out, L.q_proj, L.k_proj, L.v_proj, df->d_q, df->d_k, df->d_v, blk, stream);
+        }
+        d5_head_rmsnorm_rope_dyn_kernel<<<dim3(D5_Q_HEADS, blk), 64, 0, stream>>>(
+            df->d_q, L.q_norm, df->d_v5_state, blk, D5_Q_HEADS, L.rope_theta);
+        d5_head_rmsnorm_rope_dyn_kernel<<<dim3(D5_KV_HEADS, blk), 64, 0, stream>>>(
+            df->d_k, L.k_norm, df->d_v5_state, blk, D5_KV_HEADS, L.rope_theta);
+
+        int win = L.is_global ? 0 : df->swa_window;
+        int splits = L.is_global ? g_splits : s_splits;
+        d5_attn_split_stage1_dyn_kernel<<<dim3(D5_KV_HEADS, splits, (blk + 1) / 2), 256, 0, stream>>>(
+            df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
+            df->d_v5_state, win, splits, L.kv_cap, df->ms_global_cap, L.is_global ? 1 : 0,
+            df->v5_part_out, df->v5_part_m, df->v5_part_l, blk);
+        if (df->all_nvfp4) {
+            d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, blk), D5_HEAD_DIM, 0, stream>>>(
+                df->v5_part_out, df->v5_part_m, df->v5_part_l, splits, df->d_attn, df->v5_x_h);
+            d5_launch_nvfp4_bf16(df->v5_x_h, L.o_fp4, df->d_wo, blk, stream);
+        } else {
+            d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, blk), D5_HEAD_DIM, 0, stream>>>(
+                df->v5_part_out, df->v5_part_m, df->v5_part_l, splits, df->d_attn);
+            d5_launch_fp8_bf16(df->d_attn, L.o_proj, df->d_wo, blk, stream);
+        }
+        d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, blk), 256, 0, stream>>>(
+            df->v5_conv_out, df->d_wo, L.attn_conv_base, df->v5_delta_w, blk, D5_HIDDEN, D5_CONV_G, 16, 1);
+        dflash_add_bf16_to_f32_kernel<<<(blk * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+            df->d_cur, df->v5_conv_out, blk * D5_HIDDEN);
+
+        batch_rms_norm_f32_to_bf16_kernel<<<blk, 256, 0, stream>>>(
+            df->d_cur, L.post_attn_ln, df->d_norm, blk, D5_HIDDEN);
+        if (df->all_nvfp4) {
+            d5_launch_fp8_bf16(df->d_norm, L.mlp_conv_proj_fp8, df->v5_delta_w, blk, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, blk), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_norm, L.mlp_conv_base, df->v5_delta_w, blk, D5_HIDDEN, D5_CONV_G, 16, 0, df->v5_x_h);
+        } else {
+            launch_dense_gemm_bf16(df->d_norm, L.mlp_conv_proj, df->v5_delta_w, blk, D5_CONV_PROJ, D5_HIDDEN, 1, stream);
+            d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, blk), 256, 0, stream>>>(
+                df->v5_conv_out, df->d_norm, L.mlp_conv_base, df->v5_delta_w, blk, D5_HIDDEN, D5_CONV_G, 16, 0,
+                df->use_nvfp4 ? df->v5_x_h : nullptr);
+        }
+        if (df->use_nvfp4) {
+            __half* inter_h = reinterpret_cast<__half*>(df->d_gate);
+            d5_launch_mlp_gate_up_swiglu_nvfp4(df->v5_x_h, L.gate_fp4, L.up_fp4, inter_h, blk, stream);
+            d5_launch_nvfp4_bf16(inter_h, L.down_fp4, df->d_mlp, blk, stream);
+        } else {
+            d5_launch_fp8_bf16(df->v5_conv_out, L.gate_proj, df->d_gate, blk, stream);
+            d5_launch_fp8_bf16(df->v5_conv_out, L.up_proj, df->d_up, blk, stream);
+            dflash_swiglu_bf16_kernel<<<(blk * D5_INTER + 255) / 256, 256, 0, stream>>>(
+                df->d_gate, df->d_up, df->d_gate, blk * D5_INTER);
+            d5_launch_fp8_bf16(df->d_gate, L.down_proj, df->d_mlp, blk, stream);
+        }
+        d5_dyn_conv_bf16_kernel<<<dim3((D5_HIDDEN + 255) / 256, blk), 256, 0, stream>>>(
+            df->v5_conv_out, df->d_mlp, L.mlp_conv_base, df->v5_delta_w, blk, D5_HIDDEN, D5_CONV_G, 16, 1);
+        dflash_add_bf16_to_f32_kernel<<<(blk * D5_HIDDEN + 255) / 256, 256, 0, stream>>>(
+            df->d_cur, df->v5_conv_out, blk * D5_HIDDEN);
+    }
+
+    if (loop_r == 0 && df->d_loop_prev_x) {
+        // Snapshot un-normed layer-5 residual (BF16 rounded to match spark-plug `d.x`) BEFORE final_norm!
+        int n_x = blk * D5_HIDDEN;
+        d5_f32_to_bf16_kernel<<<(n_x + 255) / 256, 256, 0, stream>>>(df->d_cur, df->d_loop_prev_x, n_x);
+    }
+
+    batch_rms_norm_f32_to_bf16_kernel<<<blk, 256, 0, stream>>>(
+        df->d_cur, df->final_norm, df->d_norm, blk, D5_HIDDEN);
+
+    if (loop_r == 0 && df->d_loop_prev_normed) {
+        cudaMemcpyAsync(df->d_loop_prev_normed, df->d_norm, (size_t)blk * D5_HIDDEN * 2, cudaMemcpyDeviceToDevice, stream);
+    } else if (loop_r >= 1 && df->has_loop_ctrl && df->loop_h_blend < 0.999f && df->d_loop_prev_normed) {
+        int tot = dp * D5_HIDDEN;
+        d5_blend_bf16_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+            df->d_loop_prev_normed + D5_HIDDEN, df->d_norm + D5_HIDDEN, df->loop_h_blend, tot);
+    }
+
+    __nv_bfloat16* h_draft = df->d_norm + D5_HIDDEN;
+    d5_run_topk16_stage1_chunked(df, h_draft, dp, df->v5_topk_s1_vals, df->v5_topk_s1_ids, stream);
+    d5_topk16_stage2_kernel<<<dp, 256, 0, stream>>>(
+        out_topk_vals, out_topk_ids, df->v5_topk_s1_vals, df->v5_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+    if (loop_r >= 1) {
+        d5_patch_loop_boundary_pred_kernel<<<1, 1, 0, stream>>>(
+            out_topk_ids, df->d_loop_pfx_ids, df->d_loop_pfx_len, dp);
+    }
+    launch_dense_gemm_bf16(h_draft, df->v5_sel_hidden_proj, out_h_proj, dp, D5_SEL_RANK, D5_HIDDEN, 1, stream);
+}
+
+// Compute Pass-0 (+ optional Pass-1 DLOOP refinement) and return locked_p in [0..D5_DLOOP_MAX_P].
+static int d5_run_looped_dloop_passes(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int anchor_tok,
+    int anchor_pos,
+    int seq_slot,
+    int ms_mode,
+    cudaStream_t stream
+) {
+    const int blk = df->block_size;
+    const int dp = df->draft_pos;
+    df->h_v5_state->anchor_tok = anchor_tok;
+    df->h_v5_state->anchor_pos = anchor_pos;
+    df->h_v5_state->seq_slot = seq_slot;
+    df->h_v5_state->ms_mode = (ms_mode != 0) ? 1 : 0;
+    cudaMemcpyAsync(df->d_v5_state, df->h_v5_state, sizeof(D5DraftDynState), cudaMemcpyHostToDevice, stream);
+
+    int g_splits = (anchor_pos <= 1024) ? 4 : ((anchor_pos <= 8192) ? 8 : 16);
+    int s_splits = (anchor_pos <= 256) ? 2 : 4;
+    int bucket = (anchor_pos <= 256) ? 0 : ((anchor_pos <= 1024) ? 1 : ((anchor_pos <= 8192) ? 2 : 3));
+
+    auto run_pass_graphed = [&](int loop_r, int32_t* t_ids, float* t_vals, __nv_bfloat16* hp,
+                                int32_t* o_toks, float* o_mm, float* o_probs, float* o_margs) -> cudaError_t {
+        auto emit = [&]() {
+            d5_emit_looped_pass_body(df, target_embed, target_embed_norm, loop_r, g_splits, s_splits,
+                                     t_ids, t_vals, hp, stream);
+            d5_select_step_f32_buf_kernel<<<1, 256, 0, stream>>>(
+                o_toks, o_mm, o_probs, o_margs,
+                t_ids, t_vals, hp,
+                df->v5_sel_pred_cb, df->v5_sel_succ_cb, df->v5_softcap, df->d_v5_state, dp, D_FULL_VOCAB, d5_sel_scale());
+        };
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cap_st);
+        if (cap_st == cudaStreamCaptureStatusNone) {
+            D5GraphEntry& ge = df->v5_loop_graphs[loop_r][bucket];
+            if (ge.valid &&
+                ge.target_embed == target_embed &&
+                ge.target_embed_norm == target_embed_norm &&
+                ge.g_splits == g_splits &&
+                ge.s_splits == s_splits &&
+                ge.draft_pos == dp) {
+                return cudaGraphLaunch(ge.exec, stream);
+            }
+            if (ge.valid && ge.exec) {
+                cudaGraphExecDestroy(ge.exec);
+                ge.exec = nullptr;
+                ge.valid = false;
+            }
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                emit();
+                cudaError_t ce = cudaStreamEndCapture(stream, &graph);
+                if (ce == cudaSuccess && graph != nullptr) {
+                    cudaError_t ie = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(graph);
+                    if (ie == cudaSuccess && exec != nullptr) {
+                        ge.valid = true;
+                        ge.exec = exec;
+                        ge.target_embed = target_embed;
+                        ge.target_embed_norm = target_embed_norm;
+                        ge.g_splits = g_splits;
+                        ge.s_splits = s_splits;
+                        ge.draft_pos = dp;
+                        return cudaGraphLaunch(ge.exec, stream);
+                    }
+                } else if (graph) {
+                    cudaGraphDestroy(graph);
+                }
+                cudaGetLastError();
+            } else {
+                cudaGetLastError();
+            }
+        }
+        emit();
+        return cudaPeekAtLastError();
+    };
+
+    cudaError_t run_err = run_pass_graphed(
+        0, df->d_loop_p0_topk_ids, df->d_loop_p0_topk_vals, df->d_loop_p0_h_proj,
+        df->d_loop_p0_tokens, df->d_loop_p0_mean_margin, df->d_loop_p0_probs, df->d_loop_p0_margins);
+    if (run_err != cudaSuccess) return -100 - static_cast<int>(run_err);
+
+    cudaMemcpyAsync(df->loop_last_tokens, df->d_loop_p0_tokens, (size_t)blk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(df->loop_last_pos_probs, df->d_loop_p0_probs, (size_t)dp * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(df->loop_last_pos_margins, df->d_loop_p0_margins, (size_t)dp * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaError_t err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return -100 - static_cast<int>(err);
+
+    if (!df->has_loop_ctrl || df->dloop_passes < 2) {
+        return 0;
+    }
+
+    const float thresh = d5_dloop_thresh_env();
+    const int min_p = d5_dloop_min_p_env();
+    const int max_p_lim = d5_dloop_max_p_env();
+    int pfx_len = 0;
+    int max_p = (dp - 1 < max_p_lim) ? (dp - 1) : max_p_lim;
+    for (int i = 0; i < max_p; ++i) {
+        if (df->loop_last_pos_probs[i] >= thresh) {
+            pfx_len = i + 1;
+        } else {
+            break;
+        }
+    }
+    if (pfx_len < min_p) {
+        return 0;
+    }
+
+    int32_t h_lr = 1;
+    int32_t h_pl = pfx_len;
+    cudaMemcpyAsync(df->d_loop_r, &h_lr, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(df->d_loop_pfx_len, &h_pl, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(df->d_loop_pfx_ids, df->loop_last_tokens + 1, (size_t)pfx_len * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+    run_err = run_pass_graphed(
+        1, df->d_loop_p1_topk_ids, df->d_loop_p1_topk_vals, df->d_loop_p1_h_proj,
+        df->d_loop_p1_tokens, df->d_loop_p1_mean_margin, df->d_loop_p1_probs, df->d_loop_p1_margins);
+    if (run_err != cudaSuccess) return -100 - static_cast<int>(run_err);
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return -100 - static_cast<int>(err);
+    return pfx_len;
+}
+
 // R15A: Pure-CUDA-kernel body for 5-layer DFlash2 draft (100% CUDA-Graph capture safe!).
 // Dynamic anchor_tok and anchor_pos (ctx_len) are read from device memory `df->d_v5_state`.
 static void d5_emit_draft_graph_body(
@@ -3695,6 +5437,10 @@ static void d5_emit_draft_graph_body(
     int s_splits,
     cudaStream_t stream
 ) {
+    static const bool reuse = [] {
+        const char* p = getenv("INKLING_D5_SOLO_KV_REUSE");
+        return !(p && strcmp(p, "0") == 0);
+    }();
     // 1. Build block-8 input [embed_norm(anchor), embed_norm(mask_token_id) x 7]
     d5_build_block_input_dyn_kernel<<<D_BLOCK, 256, 0, stream>>>(
         target_embed, target_embed_norm, df->d_v5_state, df->v5_mask_token_id, df->d_cur);
@@ -3724,10 +5470,21 @@ static void d5_emit_draft_graph_body(
 
         int win = L.is_global ? 0 : D5_SWA_WIN;
         int splits = L.is_global ? g_splits : s_splits;
-        d5_attn_split_stage1_dyn_kernel<<<dim3(D5_KV_HEADS, splits, 4), 256, 0, stream>>>(
-            df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
-            df->d_v5_state, win, splits, L.kv_cap, df->ms_global_cap, L.is_global ? 1 : 0,
-            df->v5_part_out, df->v5_part_m, df->v5_part_l);
+        if (reuse) {
+            const D5SoloArgs a{df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
+                df->d_v5_state, win, splits, L.kv_cap, df->ms_global_cap,
+                df->v5_part_out, df->v5_part_m, df->v5_part_l};
+            const dim3 grid(D5_KV_HEADS, splits, 1);
+            if (L.is_global)
+                d5_attn_split_stage1_dyn_reuse_kernel<true><<<grid, 256, 0, stream>>>(a);
+            else
+                d5_attn_split_stage1_dyn_reuse_kernel<false><<<grid, 256, 0, stream>>>(a);
+        } else {
+            d5_attn_split_stage1_dyn_kernel<<<dim3(D5_KV_HEADS, splits, 4), 256, 0, stream>>>(
+                df->d_q, L.ctx_k, L.ctx_v, df->d_k, df->d_v,
+                df->d_v5_state, win, splits, L.kv_cap, df->ms_global_cap, L.is_global ? 1 : 0,
+                df->v5_part_out, df->v5_part_m, df->v5_part_l);
+        }
         if (df->all_nvfp4) {
             d5_attn_split_stage2_kernel<<<dim3(D5_Q_HEADS, D_BLOCK), D5_HEAD_DIM, 0, stream>>>(
                 df->v5_part_out, df->v5_part_m, df->v5_part_l, splits, df->d_attn, df->v5_x_h);
@@ -3844,6 +5601,46 @@ int dflash_draft_block8_conf_seq(
         // Cache latest target embedding pointers so dflash_draft_tree_v5 can reuse the exact graph.
         df->last_target_embed = target_embed;
         df->last_target_embed_norm = target_embed_norm;
+        if (df->block_size != D_BLOCK || df->has_loop_ctrl) {
+            int lp = d5_run_looped_dloop_passes(df, target_embed, target_embed_norm, anchor_tok, anchor_pos, seq_slot, ms_mode, stream);
+            if (lp < 0) {
+                df->last_conf_valid = false;
+                return lp;
+            }
+            if (lp > 0) {
+                // Keep locked prefix [0..lp] from Pass-0 and fill [lp+1..blk-1] from Pass-1.
+                int32_t p1_toks[D5_MAX_BLOCK];
+                float p1_probs[D5_MAX_DRAFT_POS];
+                float p1_margs[D5_MAX_DRAFT_POS];
+                cudaMemcpyAsync(p1_toks, df->d_loop_p1_tokens, (size_t)df->block_size * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+                cudaMemcpyAsync(p1_probs, df->d_loop_p1_probs, (size_t)df->draft_pos * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                cudaMemcpyAsync(p1_margs, df->d_loop_p1_margins, (size_t)df->draft_pos * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                cudaError_t c_err = cudaStreamSynchronize(stream);
+                if (c_err != cudaSuccess) {
+                    df->last_conf_valid = false;
+                    return static_cast<int>(c_err);
+                }
+                for (int i = lp; i < df->draft_pos; ++i) {
+                    df->loop_last_tokens[i + 1] = p1_toks[i + 1];
+                    df->loop_last_pos_probs[i] = p1_probs[i];
+                    df->loop_last_pos_margins[i] = p1_margs[i];
+                }
+            }
+            if (df->loop_last_tokens[0] != anchor_tok) {
+                df->last_conf_valid = false;
+                return -4;
+            }
+            memcpy(out_draft_host, df->loop_last_tokens, D_BLOCK * sizeof(int32_t));
+            memcpy(df->last_pos_probs, df->loop_last_pos_probs, D5_DRAFT_POS * sizeof(float));
+            memcpy(df->last_pos_margins, df->loop_last_pos_margins, D5_DRAFT_POS * sizeof(float));
+            if (out_mean_margin_host) {
+                float ms = 0.0f;
+                for (int i = 0; i < D5_DRAFT_POS; ++i) ms += df->last_pos_margins[i];
+                *out_mean_margin_host = ms / (float)D5_DRAFT_POS;
+            }
+            df->last_conf_valid = true;
+            return 0;
+        }
         // Update dynamic state (anchor_tok, anchor_pos, seq_slot, ms_mode) before graph launch (zero re-capture!).
         df->h_v5_state->anchor_tok = anchor_tok;
         df->h_v5_state->anchor_pos = anchor_pos;
@@ -4014,6 +5811,80 @@ int dflash_draft_block8_conf_seq(
     return (l_err == cudaSuccess) ? 0 : static_cast<int>(l_err);
 }
 
+int dflash_draft_block_size(const DFlashDrafterGpu* df) {
+    if (!df || !df->loaded) return 0;
+    return df->is_v5 ? df->block_size : D_BLOCK;
+}
+
+int dflash_draft_block16_conf(
+    DFlashDrafterGpu* df,
+    const __nv_bfloat16* target_embed,
+    const __nv_bfloat16* target_embed_norm,
+    int anchor_tok,
+    int anchor_pos,
+    int last_f_rnn_idx,
+    int32_t* out_draft16_host,
+    float* out_probs15_host,
+    float* out_margins15_host,
+    float* out_mean_margin_host,
+    cudaStream_t stream
+) {
+    if (!df || !df->loaded || !df->is_v5 || !out_draft16_host || !out_probs15_host || !out_margins15_host) return -1;
+    if (df->block_size != D5_MAX_BLOCK) return -1;
+    if (anchor_tok < 0 || anchor_tok >= D_FULL_VOCAB || anchor_pos < 0) {
+        df->last_conf_valid = false;
+        return -2;
+    }
+    df->last_target_embed = target_embed;
+    df->last_target_embed_norm = target_embed_norm;
+    int lp = d5_run_looped_dloop_passes(df, target_embed, target_embed_norm, anchor_tok, anchor_pos, 0, 0, stream);
+    if (lp < 0) {
+        df->last_conf_valid = false;
+        return lp;
+    }
+    if (lp > 0) {
+        int32_t p1_toks[D5_MAX_BLOCK];
+        float p1_probs[D5_MAX_DRAFT_POS];
+        float p1_margs[D5_MAX_DRAFT_POS];
+        cudaMemcpyAsync(p1_toks, df->d_loop_p1_tokens, (size_t)df->block_size * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(p1_probs, df->d_loop_p1_probs, (size_t)df->draft_pos * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(p1_margs, df->d_loop_p1_margins, (size_t)df->draft_pos * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaError_t c_err = cudaStreamSynchronize(stream);
+        if (c_err != cudaSuccess) {
+            df->last_conf_valid = false;
+            return static_cast<int>(c_err);
+        }
+        for (int i = lp; i < df->draft_pos; ++i) {
+            df->loop_last_tokens[i + 1] = p1_toks[i + 1];
+            df->loop_last_pos_probs[i] = p1_probs[i];
+            df->loop_last_pos_margins[i] = p1_margs[i];
+        }
+    }
+    if (df->loop_last_tokens[0] != anchor_tok) {
+        df->last_conf_valid = false;
+        return -4;
+    }
+    for (int i = 0; i < D5_MAX_BLOCK; ++i) {
+        if (df->loop_last_tokens[i] < 0 || df->loop_last_tokens[i] >= D_FULL_VOCAB) {
+            df->last_conf_valid = false;
+            return -4;
+        }
+    }
+    memcpy(out_draft16_host, df->loop_last_tokens, D5_MAX_BLOCK * sizeof(int32_t));
+    memcpy(out_probs15_host, df->loop_last_pos_probs, D5_MAX_DRAFT_POS * sizeof(float));
+    memcpy(out_margins15_host, df->loop_last_pos_margins, D5_MAX_DRAFT_POS * sizeof(float));
+    memcpy(df->last_pos_probs, df->loop_last_pos_probs, D5_DRAFT_POS * sizeof(float));
+    memcpy(df->last_pos_margins, df->loop_last_pos_margins, D5_DRAFT_POS * sizeof(float));
+    if (out_mean_margin_host) {
+        float ms = 0.0f;
+        for (int i = 0; i < D5_MAX_DRAFT_POS; ++i) ms += df->loop_last_pos_margins[i];
+        *out_mean_margin_host = ms / (float)D5_MAX_DRAFT_POS;
+    }
+    df->last_conf_valid = true;
+    (void)last_f_rnn_idx;
+    return 0;
+}
+
 void dflash_draft_block8_conf(
     DFlashDrafterGpu* df,
     const __nv_bfloat16* target_embed,
@@ -4068,6 +5939,13 @@ static void d5_batch_free_scratch(DFlashDrafterGpu* df) {
     cf(df->d_inj_src_tok); cfh(df->h_inj_src_tok);
     cf(df->d_inj_seq_slot); cfh(df->h_inj_seq_slot);
     cf(df->d_inj_pos); cfh(df->h_inj_pos);
+    cfh(df->h_b_recent_ids); cf(df->d_b_recent_ids);
+    cfh(df->h_b_recent_n); cf(df->d_b_recent_n);
+    cf(df->b_recent_vals);
+    for (int l = 0; l < D5_LAYERS; ++l) {
+        cf(df->v5_layers[l].k_bf16_cache);
+        cf(df->v5_layers[l].v_bf16_cache);
+    }
     df->b_ready = false;
 }
 
@@ -4129,6 +6007,23 @@ static bool d5_batch_ensure_scratch(DFlashDrafterGpu* df) {
     mkh(&df->h_inj_seq_slot, (size_t)M_MAX * sizeof(int32_t));
     mk(&df->d_inj_pos, (size_t)M_MAX * sizeof(int32_t));
     mkh(&df->h_inj_pos, (size_t)M_MAX * sizeof(int32_t));
+    if (df->batch_recent_enabled) {
+        mkh(&df->h_b_recent_ids, (size_t)MB * D5_RECENT_CAP * sizeof(int32_t));
+        mk(&df->d_b_recent_ids, (size_t)MB * D5_RECENT_CAP * sizeof(int32_t));
+        mkh(&df->h_b_recent_n, (size_t)MB * sizeof(int32_t));
+        mk(&df->d_b_recent_n, (size_t)MB * sizeof(int32_t));
+        mk(&df->b_recent_vals, (size_t)MD_MAX * D5_RECENT_CAP * sizeof(float));
+        if (ok) {
+            for (int i = 0; i < MB * D5_RECENT_CAP; ++i) df->h_b_recent_ids[i] = INT32_MAX;
+            for (int b = 0; b < MB; ++b) {
+                df->h_b_recent_n[b] = 0;
+                df->last_b_recent_n[b] = 0;
+                for (int i = 0; i < D5_RECENT_CAP; ++i) df->last_b_recent_ids[b][i] = INT32_MAX;
+            }
+            cudaMemset(df->d_b_recent_ids, 0xFF, (size_t)MB * D5_RECENT_CAP * sizeof(int32_t));
+            cudaMemset(df->d_b_recent_n, 0, (size_t)MB * sizeof(int32_t));
+        }
+    }
     if (!ok) {
         fprintf(stderr, "[DFLASH2-V5] ERROR: failed to allocate batched multi-seq scratch!\n");
         d5_batch_free_scratch(df);
@@ -5661,7 +7556,16 @@ static void d5_emit_draft_batch_graph_body(
         d5_head_rmsnorm_rope_batch_kernel<<<dim3(D5_KV_HEADS, M_tot), 64, 0, stream>>>(
             df->b_k, L.k_norm, df->d_b_state, M_tot, D5_KV_HEADS, L.rope_theta);
 
-        int win = L.is_global ? 0 : D5_SWA_WIN;
+        // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): batched drafter local KV window cap.
+        // Default 512 (set INKLING_D5_BATCH_WINDOW=0 to restore D5_SWA_WIN=2048). Target verification always uses full context.
+        static const int batch_swa_win = []() {
+            const char* e = getenv("INKLING_D5_BATCH_WINDOW");
+            if (!e || !e[0]) return 512;
+            int v = atoi(e);
+            if (v <= 0) return 0;
+            return (v < 64) ? 64 : ((v > D5_SWA_WIN) ? D5_SWA_WIN : v);
+        }();
+        int win = L.is_global ? 0 : ((batch_swa_win > 0) ? batch_swa_win : D5_SWA_WIN);
         int splits = L.is_global ? g_splits : s_splits;
         if (do_kprof) cudaEventRecord(ev[4], stream);
         if (L.is_global) {
@@ -5878,9 +7782,21 @@ static void d5_emit_draft_batch_graph_body(
         }
     }
 
-    d5_topk16_stage2_kernel<<<MD_tot, 256, 0, stream>>>(
-        df->b_topk_vals, df->b_topk_ids,
-        df->b_topk_s1_vals, df->b_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+    if (df->batch_recent_enabled && df->b_recent_vals && df->d_b_recent_ids && df->d_b_recent_n && df->target_unembed_bf16) {
+        d5_recent_vocab_bf16_score_batch_kernel<<<dim3((D5_RECENT_CAP + 7) / 8, B), 256, 0, stream>>>(
+            df->b_h_draft, df->target_unembed_bf16,
+            df->d_b_recent_ids, df->d_b_recent_n, df->d_b_state,
+            draft_pos, DFlashDrafterGpu::MAX_BATCH_SEQS, df->b_recent_vals);
+        d5_topk16_stage2_batch_kernel<<<MD_tot, 256, 0, stream>>>(
+            df->b_topk_vals, df->b_topk_ids,
+            df->b_topk_s1_vals, df->b_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK,
+            df->b_recent_vals, df->d_b_recent_ids, df->d_b_recent_n,
+            df->d_b_state, draft_pos, DFlashDrafterGpu::MAX_BATCH_SEQS);
+    } else {
+        d5_topk16_stage2_kernel<<<MD_tot, 256, 0, stream>>>(
+            df->b_topk_vals, df->b_topk_ids,
+            df->b_topk_s1_vals, df->b_topk_s1_ids, D5_TOPK_CHUNKS * D5_SEL_TOPK);
+    }
     if (do_kprof) cudaEventRecord(ev[2], stream);
     launch_dense_gemm_bf16(df->b_h_draft, df->v5_sel_hidden_proj, df->b_h_proj, MD_tot, D5_SEL_RANK, D5_HIDDEN, 1, stream);
     d5_select_step_f32_batch_kernel<<<B, 256, 0, stream>>>(
@@ -6051,6 +7967,51 @@ int dflash_draft_tree_v5(
     if (cap < 1) cap = 1;
     if (cap > D5_TREE_MAX_NODES) cap = D5_TREE_MAX_NODES;
 
+    // Looped-DFlash2 / block_size=16 path: 2-pass DLOOP + tree stitch (Pass-0 backup + Pass-1 tip).
+    if (df->block_size != D_BLOCK || df->has_loop_ctrl) {
+        const __nv_bfloat16* t_emb_l = df->last_target_embed;
+        const __nv_bfloat16* t_emb_norm_l = df->last_target_embed_norm;
+        if (!t_emb_l || !t_emb_norm_l) return -2;
+        int lp = d5_run_looped_dloop_passes(df, t_emb_l, t_emb_norm_l, anchor_tok, anchor_pos, 0, 0, stream);
+        if (lp < 0) {
+            df->last_conf_valid = false;
+            return lp;
+        }
+        if (!df->d_v5_tree_out && cudaMalloc(&df->d_v5_tree_out, sizeof(D5TreeDraftOutput)) != cudaSuccess) {
+            df->last_conf_valid = false;
+            return -10;
+        }
+        if (!df->h_v5_tree_out && cudaMallocHost(&df->h_v5_tree_out, sizeof(D5TreeDraftOutput)) != cudaSuccess) {
+            df->last_conf_valid = false;
+            return -11;
+        }
+        d5_build_ddtree_dloop_kernel<<<1, 256, 0, stream>>>(
+            df->d_v5_tree_out,
+            df->d_loop_p0_topk_ids, df->d_loop_p0_topk_vals, df->d_loop_p0_h_proj,
+            (lp > 0) ? df->d_loop_p1_topk_ids : nullptr,
+            (lp > 0) ? df->d_loop_p1_topk_vals : nullptr,
+            (lp > 0) ? df->d_loop_p1_h_proj : nullptr,
+            (lp > 0) ? df->d_loop_pfx_ids : nullptr,
+            (lp > 0) ? df->d_loop_p0_probs : nullptr,
+            lp, df->draft_pos,
+            df->v5_sel_pred_cb, df->v5_sel_succ_cb,
+            df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp(), d5_sel_scale());
+        cudaError_t cpy_l = cudaMemcpyAsync(df->h_v5_tree_out, df->d_v5_tree_out, sizeof(D5TreeDraftOutput), cudaMemcpyDeviceToHost, stream);
+        cudaError_t sync_l = (cpy_l == cudaSuccess) ? cudaStreamSynchronize(stream) : cpy_l;
+        if (sync_l != cudaSuccess) {
+            df->last_conf_valid = false;
+            return -100 - static_cast<int>(sync_l);
+        }
+        memcpy(out_host, df->h_v5_tree_out, sizeof(D5TreeDraftOutput));
+        if (out_host->node_count < 1 || out_host->node_count > cap ||
+            out_host->tokens[0] != anchor_tok ||
+            out_host->parent[0] != -1 || out_host->depth[0] != 0 || out_host->anc_mask[0] != 1) {
+            df->last_conf_valid = false;
+            return -4;
+        }
+        return out_host->node_count;
+    }
+
     // Update dynamic state (anchor_tok, anchor_pos, seq_slot=0, ms_mode=0) before graph launch (zero re-capture!).
     df->h_v5_state->anchor_tok = anchor_tok;
     df->h_v5_state->anchor_pos = anchor_pos;
@@ -6153,7 +8114,9 @@ int dflash_draft_tree_v5(
         df->d_v5_tree_out,
         df->v5_topk_ids, df->v5_topk_vals,
         df->v5_h_proj, df->v5_sel_pred_cb, df->v5_sel_succ_cb,
-        df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp(), d5_sel_scale());
+        df->v5_softcap, df->d_v5_state, cap, D_FULL_VOCAB, d5_ddtree_temp(), d5_sel_scale(),
+        d5_litetree_v2_enabled(), d5_litetree_branch_thr(), d5_litetree_conf_pow(),
+        d5_litetree_t0(), d5_litetree_alpha());
     cudaError_t build_err = cudaGetLastError();
     if (build_err != cudaSuccess) {
         df->last_conf_valid = false;
@@ -6243,6 +8206,63 @@ int dflash_set_recent_vocab(DFlashDrafterGpu* df, const int32_t* tokens_host, in
     }
     memcpy(df->last_recent_ids, buf, D5_RECENT_CAP * sizeof(int32_t));
     df->last_recent_n = out_n;
+    return out_n;
+}
+
+// r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): per-slot batched recent-256 cold vocab setter.
+// Walks backwards so the most recent distinct cold tokens fill [0..out_n) for `seq_slot`.
+int dflash_set_recent_vocab_slot(DFlashDrafterGpu* df, int seq_slot, const int32_t* tokens_host, int count, cudaStream_t stream) {
+    if (!df || !df->loaded || !df->batch_recent_enabled) return 0;
+    if (seq_slot < 0 || seq_slot >= DFlashDrafterGpu::MAX_BATCH_SEQS) return 0;
+    if (!d5_batch_ensure_scratch(df)) return 0;
+    if (!df->hot_vocab_mask || !df->h_b_recent_ids || !df->d_b_recent_ids || !df->h_b_recent_n || !df->d_b_recent_n) return 0;
+    int out_n = 0;
+    int32_t buf[D5_RECENT_CAP];
+    for (int i = 0; i < D5_RECENT_CAP; ++i) buf[i] = INT32_MAX;
+    if (tokens_host && count > 0) {
+        int lim = (count > 2048) ? (count - 2048) : 0;
+        uint8_t* seen = df->recent_seen_mask;
+        if (seen) {
+            for (int idx = count - 1; idx >= lim && out_n < D5_RECENT_CAP; --idx) {
+                int32_t t = tokens_host[idx];
+                if (t < 0 || t >= D_FULL_VOCAB) continue;
+                if (df->hot_vocab_mask[t] || seen[t]) continue;
+                seen[t] = 1u;
+                buf[out_n++] = t;
+            }
+            for (int i = 0; i < out_n; ++i) seen[buf[i]] = 0u;
+        } else {
+            for (int idx = count - 1; idx >= lim && out_n < D5_RECENT_CAP; --idx) {
+                int32_t t = tokens_host[idx];
+                if (t < 0 || t >= D_FULL_VOCAB) continue;
+                if (df->hot_vocab_mask[t]) continue;
+                bool dup = false;
+                for (int j = 0; j < out_n; ++j) {
+                    if (buf[j] == t) { dup = true; break; }
+                }
+                if (!dup) buf[out_n++] = t;
+            }
+        }
+    }
+    bool changed = (out_n != df->last_b_recent_n[seq_slot]);
+    if (!changed) {
+        for (int i = 0; i < out_n; ++i) {
+            if (buf[i] != df->last_b_recent_ids[seq_slot][i]) { changed = true; break; }
+        }
+    }
+    if (!changed) return out_n;
+    int32_t* h_dst = df->h_b_recent_ids + (size_t)seq_slot * D5_RECENT_CAP;
+    int32_t* d_dst = df->d_b_recent_ids + (size_t)seq_slot * D5_RECENT_CAP;
+    memcpy(h_dst, buf, D5_RECENT_CAP * sizeof(int32_t));
+    df->h_b_recent_n[seq_slot] = out_n;
+    cudaError_t e1 = cudaMemcpyAsync(d_dst, h_dst, D5_RECENT_CAP * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    cudaError_t e2 = cudaMemcpyAsync(df->d_b_recent_n + seq_slot, df->h_b_recent_n + seq_slot, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    if (e1 != cudaSuccess || e2 != cudaSuccess) {
+        df->last_b_recent_n[seq_slot] = -1;
+        return -1;
+    }
+    memcpy(df->last_b_recent_ids[seq_slot], buf, D5_RECENT_CAP * sizeof(int32_t));
+    df->last_b_recent_n[seq_slot] = out_n;
     return out_n;
 }
 

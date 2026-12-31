@@ -490,6 +490,21 @@ typedef struct {
     int mask_token_id;           // 200056
     const int32_t* hot_vocab_ids;// optional [hot_vocab_n] (e.g. 65536)
     int hot_vocab_n;             // 0 => fallback full 200,058 FP8
+    // Optional Looped-DFlash2 fields (zero/null => legacy v5/v7/v8 block_size=8 path).
+    // See THIRD_PARTY_NOTICES.md (Apache-2.0 cfkydev/Inkling-2-Mini-Looped-DFlash2).
+    int block_size;              // 0 or 8 => 8 (7 draft slots); 16 => 16 (15 draft slots)
+    int all_swa;                 // 0 => layers [1,3] global theta=1e6; 1 => all 5 SWA theta=1e4
+    int swa_window;              // 0 => 2048
+    int has_loop_ctrl;           // 0 => absent (81 tensors); 1 => present (86 tensors)
+    int loop_rank;               // 64
+    int loop_max_loops;          // 3
+    float loop_h_blend;          // 0.5
+    int dloop_passes;            // 0/1 => single-pass; 2 => 2-pass DLOOP + tree stitch
+    const void* loop_msg_norm;   // [2304] BF16
+    const void* loop_down;       // [64, 4608] BF16
+    const void* loop_forget;     // [2304, 64] BF16
+    const void* loop_gain;       // [2304, 64] BF16
+    const void* loop_step_emb;   // [3, 2304] BF16
 } InklingDFlash2V5Upload;
 
 int inkling_runtime_upload_dflash2_v5(void* handle, const InklingDFlash2V5Upload* up, int ctx_cap);
@@ -524,6 +539,17 @@ int inkling_runtime_draft_block8_conf(
     int32_t* out_draft8_host,   // [8]
     float* out_mean_margin_host // optional [1] mean top1-top2 margin (0.0 if v3)
 );
+int inkling_runtime_dflash_block_size(void* handle);
+int inkling_runtime_draft_block16_conf(
+    void* handle,
+    int anchor_tok,
+    int anchor_pos,
+    int last_f_rnn_idx,
+    int32_t* out_draft16_host,  // [16]
+    float* out_probs15_host,    // [15]
+    float* out_margins15_host,  // [15]
+    float* out_mean_margin_host // optional [1]
+);
 int inkling_runtime_dflash_last_draft_confidences(
     void* handle,
     float* out_probs,           // [max_n], 7 for v5
@@ -536,6 +562,13 @@ int inkling_runtime_dflash_last_draft_margins(
 );
 int inkling_runtime_dflash_set_recent_vocab(
     void* handle,
+    const int32_t* tokens_host,
+    int count
+);
+// r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in batched recent-256 cold-vocab setter.
+int inkling_runtime_dflash_set_recent_vocab_slot(
+    void* handle,
+    int seq_slot,
     const int32_t* tokens_host,
     int count
 );
@@ -569,6 +602,16 @@ int inkling_runtime_commit_tree_state(
     int accepted_len,
     int32_t pos_base,
     int inject_dflash_ctx
+);
+int inkling_runtime_prefill_chunk_ckpt(
+    void* handle,
+    const int32_t* tokens_host,
+    int count,
+    int pos_base,
+    int adapter_slot,
+    int inject_dflash_ctx,
+    int ckpt_slot,
+    int ckpt_m
 );
 int inkling_runtime_prefill_chunk_logprobs(
     void* handle,

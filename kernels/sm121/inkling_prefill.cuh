@@ -238,18 +238,21 @@ void launch_pf_write_kv_swa_subtile(
 void launch_pf_sconv4_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, __nv_bfloat16* dst,
-    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream);
+    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream,
+    float* ckpt_state = nullptr, int ckpt_m = 0);
 
 void launch_pf_sconv4_residual_add_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, float* res_cur_f32, int add_a,
-    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream);
+    int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream,
+    float* ckpt_state = nullptr, int ckpt_m = 0);
 
 void launch_pf_fused_moe_reduce_sconv4_res(
     const __nv_bfloat16* y_slots, const float* top8_w,
     const __nv_bfloat16* w_stat, float* state,
     __nv_bfloat16* tail_bf16, float* res_cur_f32,
-    int M, float inv_sqrt_scale, cudaStream_t stream);
+    int M, float inv_sqrt_scale, cudaStream_t stream,
+    float* ckpt_state = nullptr, int ckpt_m = 0);
 
 // R227 Milestone C: Single-pass register-cached multi-Q DepthMix + fused Loop-Control RMSNorm
 bool pf_legacy_dm_ctrl_enabled();
