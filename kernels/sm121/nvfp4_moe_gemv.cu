@@ -595,8 +595,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
 
                         #pragma unroll 1
                         for (int c = lane; c < W4_STRIDE; c += 8) {
-                            uint4 gw = ld_stream_evict_first_u4(g_w4 + c, l2_pol);
-                            uint4 uw = ld_stream_evict_first_u4(g_w4 + W4_STRIDE + c, l2_pol);
+                            const int k0 = c * 32;
                             float2 gs, us;
                             if constexpr (USE_PAL4) {
                                 uint8_t col_even = static_cast<uint8_t>(c << 1);
@@ -607,11 +606,19 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void moe_w13_situ_r4_h2_kernel(
                                 gs = make_float2(decode_fp8_e4m3(gsb.x), decode_fp8_e4m3(gsb.y));
                                 us = make_float2(decode_fp8_e4m3(usb.x), decode_fp8_e4m3(usb.y));
                             }
-                            int k0 = c * 32;
-                            nvfp4_accum_half16<MAX_G>(make_uint2(gw.x, gw.y), gs.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_g);
-                            nvfp4_accum_half16<MAX_G>(make_uint2(uw.x, uw.y), us.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_u);
-                            nvfp4_accum_half16<MAX_G>(make_uint2(gw.z, gw.w), gs.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_g);
-                            nvfp4_accum_half16<MAX_G>(make_uint2(uw.z, uw.w), us.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_u);
+                            {
+                                // Stage low-16 gate/up from uint2 loads to shorten live ranges (target <=128 regs, 2 CTAs/SM).
+                                const uint2* g2_lo = reinterpret_cast<const uint2*>(g_w4 + c);
+                                const uint2* u2_lo = reinterpret_cast<const uint2*>(g_w4 + W4_STRIDE + c);
+                                nvfp4_accum_half16<MAX_G>(__ldg(g2_lo), gs.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_g);
+                                nvfp4_accum_half16<MAX_G>(__ldg(u2_lo), us.x, x_h, HIDDEN, k0, s_m, g_cnt, acc_u);
+                            }
+                            {
+                                const uint2* g2_hi = reinterpret_cast<const uint2*>(g_w4 + c) + 1;
+                                const uint2* u2_hi = reinterpret_cast<const uint2*>(g_w4 + W4_STRIDE + c) + 1;
+                                nvfp4_accum_half16<MAX_G>(__ldg(g2_hi), gs.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_g);
+                                nvfp4_accum_half16<MAX_G>(__ldg(u2_hi), us.y, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_u);
+                            }
                         }
 
                         #pragma unroll
@@ -1117,7 +1124,7 @@ __global__ void build_expert_groups_kernel(
             *num_unique_out = ub;
             if (route_stats) {
                 int m_tok = total_slots / TOP_K;
-                int bkt = (m_tok < 24) ? m_tok : 24;
+                int bkt = (m_tok < 64) ? m_tok : 64;
                 unsigned long long* st = route_stats + (size_t)bkt * 16;
                 atomicAdd(&st[0], 1ULL);
                 atomicAdd(&st[1], static_cast<unsigned long long>(m_tok));
@@ -1129,12 +1136,14 @@ __global__ void build_expert_groups_kernel(
         if (active) {
             if (route_stats) {
                 int m_tok = total_slots / TOP_K;
-                int bkt = (m_tok < 24) ? m_tok : 24;
+                int bkt = (m_tok < 64) ? m_tok : 64;
                 unsigned long long* st = route_stats + (size_t)bkt * 16;
                 int c8 = (cnt + 7) >> 3;
+                int c6 = (cnt + 5) / 6;
                 int c4 = (cnt + 3) >> 2;
                 atomicAdd(&st[3], static_cast<unsigned long long>(c8));
                 atomicAdd(&st[13], static_cast<unsigned long long>(c4));
+                atomicAdd(&st[14], static_cast<unsigned long long>(c6));
                 if (cnt <= 8) atomicAdd(&st[4 + (cnt - 1)], 1ULL);
                 else atomicAdd(&st[12], 1ULL);
             }
@@ -1198,7 +1207,7 @@ struct Nvfp4MoeScratch {
     int32_t* d_goff = nullptr;
     int32_t* d_gslots = nullptr;
     int32_t* d_nuniq = nullptr;
-    unsigned long long* d_route_stats = nullptr; // 25 * 16 buckets when INKLING_MOE_ROUTE_PROF=1
+    unsigned long long* d_route_stats = nullptr; // 65 * 16 buckets when INKLING_MOE_ROUTE_PROF=1
     int cap_m = 0;
 };
 
@@ -1230,8 +1239,8 @@ inline Nvfp4MoeScratch& ensure_nvfp4_moe_scratch(int M) {
             cudaMalloc(&s.d_nuniq, sizeof(int32_t));
         }
         if (moe_route_prof_enabled() && !s.d_route_stats) {
-            if (cudaMalloc(&s.d_route_stats, 25 * 16 * sizeof(unsigned long long)) == cudaSuccess) {
-                cudaMemset(s.d_route_stats, 0, 25 * 16 * sizeof(unsigned long long));
+            if (cudaMalloc(&s.d_route_stats, 65 * 16 * sizeof(unsigned long long)) == cudaSuccess) {
+                cudaMemset(s.d_route_stats, 0, 65 * 16 * sizeof(unsigned long long));
             }
         }
     }
@@ -1301,6 +1310,10 @@ inline void launch_nvfp4_moe_r4_h2(
         const char* ev = getenv("INKLING_MOE_T32_MB2");
         return (ev && ev[0] == '1' && ev[1] == '\0');
     }();
+    static const bool solo_g68_mb2 = []() {
+        const char* ev = getenv("INKLING_MOE_SOLO_G68_MB2");
+        return (ev && ev[0] == '1' && ev[1] == '\0');
+    }();
     if (M == 1) {
         launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
     } else if (M <= 16 && d1_persist) {
@@ -1321,9 +1334,17 @@ inline void launch_nvfp4_moe_r4_h2(
         // D1 (R231): MAX_G=4 CHUNK=true MB=2 doubles SM occupancy (2 CTAs/SM vs 1) on C8/M=5..8.
         launch_pair(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
     } else if (M <= 6) {
-        launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+        if (solo_g68_mb2) {
+            launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        } else {
+            launch_pair(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+        }
     } else if (M <= 8) {
-        launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+        if (solo_g68_mb2) {
+            launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        } else {
+            launch_pair(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+        }
     } else if (t32_mb2 && M <= 64) {
         // R253-C8: double SM occupancy (2 CTAs/SM) for T=9..64 grouped FP16-act MoE!
         launch_pair(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
@@ -1393,15 +1414,15 @@ extern "C" void inkling_cuda_moe_route_prof_dump(void* cuda_stream) {
     }
     inkling::Nvfp4MoeScratch& s = inkling::ensure_nvfp4_moe_scratch(1);
     if (!s.d_route_stats) return;
-    unsigned long long hs[25 * 16] = {};
+    unsigned long long hs[65 * 16] = {};
     if (cudaMemcpyAsync(hs, s.d_route_stats, sizeof(hs), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return;
     if (cudaStreamSynchronize(stream) != cudaSuccess) return;
-    for (int bkt = 1; bkt < 25; ++bkt) {
+    for (int bkt = 1; bkt <= 64; ++bkt) {
         const unsigned long long* st = hs + (size_t)bkt * 16;
         if (st[0] == 0) continue;
         double n = (double)st[0];
-        fprintf(stderr, "[MOEROUTE-NVFP4] M=%d%s calls=%llu avg_uniq=%.2f avg_chunks4=%.2f avg_chunks8=%.2f g1..8=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] gt8=%.2f\n",
-                bkt, (bkt == 24 ? "+" : ""), st[0], st[2] / n, st[13] / n, st[3] / n,
+        fprintf(stderr, "[MOEROUTE-NVFP4] M=%d calls=%llu avg_uniq=%.2f avg_chunks4=%.2f avg_chunks6=%.2f avg_chunks8=%.2f g1..8=[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f] gt8=%.2f\n",
+                bkt, st[0], st[2] / n, st[13] / n, st[14] / n, st[3] / n,
                 st[4]/n, st[5]/n, st[6]/n, st[7]/n, st[8]/n, st[9]/n, st[10]/n, st[11]/n, st[12]/n);
     }
 }

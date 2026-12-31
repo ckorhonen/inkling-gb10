@@ -1729,6 +1729,72 @@ pub fn select_adaptive_verify_width(
     select_adaptive_verify_width_specdec(accepted_ema, used_sam, mean_margin, None, remaining_tokens)
 }
 
+fn parse_hot_vocab_json(raw: &str, max_take: usize, env_cap: Option<usize>, src_label: &str) -> Result<Vec<i32>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum HotVocabFile {
+        Array(Vec<i32>),
+        V7 {
+            k_size: usize,
+            valid_vocab_size: usize,
+            hot_token_ids: Vec<i32>,
+        },
+    }
+
+    let (parsed, is_v7): (Vec<i32>, bool) = match serde_json::from_str::<HotVocabFile>(raw)
+        .with_context(|| format!("invalid hot-vocab JSON in {}", src_label))?
+    {
+        HotVocabFile::Array(ids) => (ids, false),
+        HotVocabFile::V7 {
+            k_size,
+            valid_vocab_size,
+            hot_token_ids,
+        } => {
+            anyhow::ensure!(valid_vocab_size == 200_058, "unexpected valid_vocab_size {} in {}", valid_vocab_size, src_label);
+            anyhow::ensure!(hot_token_ids.len() == k_size, "hot_token_ids len {} != k_size {} in {}", hot_token_ids.len(), k_size, src_label);
+            let uniq: HashSet<i32> = hot_token_ids.iter().copied().collect();
+            anyhow::ensure!(uniq.len() == k_size, "duplicate hot_token_ids in {}", src_label);
+            anyhow::ensure!(uniq.iter().all(|&id| (0..200_058).contains(&id)), "out-of-range token id in {}", src_label);
+            anyhow::ensure!((199_000..200_058).all(|id| uniq.contains(&id)), "missing special token range [199000,200058) in {}", src_label);
+            (hot_token_ids, true)
+        }
+    };
+
+    let mut seen = HashSet::with_capacity(max_take.max(parsed.len()) + 64);
+    let mut hot_ids = Vec::with_capacity(max_take.max(parsed.len()) + 64);
+    if is_v7 {
+        // Reserve full [199000, 200058) special block so capping never drops v7 specials.
+        for sp in 199_000..200_058 {
+            if seen.insert(sp) {
+                hot_ids.push(sp);
+            }
+        }
+    } else {
+        // Reserve special tokens first so frequency-ordered capping never drops 200_000..200_057.
+        for sp in 200_000..200_058 {
+            if seen.insert(sp) {
+                hot_ids.push(sp);
+            }
+        }
+    }
+    let body_take = match env_cap {
+        Some(cap) => cap.saturating_sub(hot_ids.len()).min(max_take),
+        None => if is_v7 { parsed.len() } else { max_take },
+    };
+    let mut body_added = 0usize;
+    for &id in &parsed {
+        if body_added >= body_take {
+            break;
+        }
+        if (0..200_058).contains(&id) && seen.insert(id) {
+            hot_ids.push(id);
+            body_added += 1;
+        }
+    }
+    hot_ids.sort_unstable();
+    Ok(hot_ids)
+}
+
 fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<Vec<i32>> {
     let default_candidates = [
         "/home/ckorhonen/inkling-posttrain/serving/diffbot-t5a-stack/recipe/stack/cands/n419j3-2416d17a/recipe/overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json",
@@ -1737,36 +1803,11 @@ fn load_hot_vocab_ids(hot_vocab_path: Option<&Path>, max_take: usize) -> Result<
     let try_parse = |hp: &Path| -> Result<Vec<i32>> {
         let raw = std::fs::read_to_string(hp)
             .with_context(|| format!("failed reading hot-vocab JSON {}", hp.display()))?;
-        let parsed: Vec<i32> = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid JSON array in {}", hp.display()))?;
         let env_cap = std::env::var("INKLING_DFLASH2_HOT_VOCAB_CAP")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0);
-        let mut seen = HashSet::with_capacity(max_take + 64);
-        let mut hot_ids = Vec::with_capacity(max_take + 64);
-        // Reserve special tokens first so frequency-ordered capping never drops 200_000..200_057.
-        for sp in 200_000..200_058 {
-            if seen.insert(sp) {
-                hot_ids.push(sp);
-            }
-        }
-        let body_take = match env_cap {
-            Some(cap) => cap.saturating_sub(hot_ids.len()).min(max_take),
-            None => max_take,
-        };
-        let mut body_added = 0usize;
-        for &id in &parsed {
-            if body_added >= body_take {
-                break;
-            }
-            if (0..200_058).contains(&id) && seen.insert(id) {
-                hot_ids.push(id);
-                body_added += 1;
-            }
-        }
-        hot_ids.sort_unstable();
-        Ok(hot_ids)
+        parse_hot_vocab_json(&raw, max_take, env_cap, &hp.display().to_string())
     };
 
     if let Some(hp) = hot_vocab_path {
@@ -4644,9 +4685,10 @@ pub fn compute_f64_log_softmax_topk(logits: &[f32], chosen: u32, k: usize) -> To
 #[cfg(test)]
 mod tests {
     use super::{
-        calibrate_draft_slot_prob, gb10_verify_latency_ms, select_adaptive_verify_width,
-        select_adaptive_verify_width_specdec, select_adaptive_verify_width_specdec_cal,
-        walk_tree_greedy_accept, RollingSuffixMatcher, MAX_SAM_VERIFY_M,
+        calibrate_draft_slot_prob, gb10_verify_latency_ms, parse_hot_vocab_json,
+        select_adaptive_verify_width, select_adaptive_verify_width_specdec,
+        select_adaptive_verify_width_specdec_cal, walk_tree_greedy_accept, RollingSuffixMatcher,
+        MAX_SAM_VERIFY_M,
     };
 
     #[test]
@@ -5587,5 +5629,27 @@ mod tests {
         assert_eq!(&dr[1..4], &[1, 2, 3]);
         // When max_cont >= 7, min_cont remains 7 even with use_relax=true.
         assert!(psam.match_draft_16_inner(&periodic, 999, 7, 12, false, true).is_none());
+    }
+
+    #[test]
+    fn parse_hot_vocab_supports_array_and_v7_object() {
+        let arr = parse_hot_vocab_json("[10, 5, 10, 999999, -1]", 4, None, "arr").unwrap();
+        assert_eq!(arr.len(), 58 + 2);
+        assert!(arr.contains(&5) && arr.contains(&10) && arr.contains(&200_057));
+
+        let mut v7_ids: Vec<i32> = (199_000..200_058).collect();
+        v7_ids.extend_from_slice(&[7, 42, 100]);
+        let v7_json = format!(
+            r#"{{"k_size":{},"valid_vocab_size":200058,"hot_token_ids":{:?}}}"#,
+            v7_ids.len(),
+            v7_ids
+        );
+        let parsed = parse_hot_vocab_json(&v7_json, 49152, None, "v7").unwrap();
+        assert_eq!(parsed.len(), 1058 + 3);
+        assert!(parsed.contains(&199_000) && parsed.contains(&200_057) && parsed.contains(&42));
+
+        // Missing a special in [199000, 200058) must fail.
+        let bad = r#"{"k_size":2,"valid_vocab_size":200058,"hot_token_ids":[1,2]}"#;
+        assert!(parse_hot_vocab_json(bad, 49152, None, "bad").is_err());
     }
 }
