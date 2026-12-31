@@ -6259,8 +6259,9 @@ __global__ void multiseq_spec_attn_bf16_stage1_kernel(
     int seg_start = d_b_seg_start[b];
     int seg_len = d_b_seg_len[b];
     int pos_base = d_b_pos_base[b];
-    // R235a: Per-sequence warp-collaboration when seg_len <= 4 (even if sibling seq has seg_len > 4!).
-    const bool collab_seq = (seg_len <= MR_SUB);
+    // R235a/R250: Per-sequence warp-collaboration when seg_len <= 4 and pos_base >= 256
+    // (preserves exact M=1 serial online-softmax order on short prompts with <=2 pages).
+    const bool collab_seq = (seg_len <= MR_SUB) && (pos_base >= 256);
     const bool warp_owner = collab_seq ? (w_grp == 0) : (w_grp * MR_SUB < seg_len);
     const bool warp_helper = collab_seq && (w_grp == 1);
     const bool warp_active = collab_seq ? true : warp_owner;
@@ -6606,8 +6607,9 @@ __global__ __launch_bounds__(256, 2) void multiseq_spec_attn_kv12s_stage1_kernel
     int seg_start = d_b_seg_start[b];
     int seg_len = d_b_seg_len[b];
     int pos_base = d_b_pos_base[b];
-    // R235a: Per-sequence warp-collaboration when seg_len <= 4 even inside <4, true> (sibling gt4=1)!
-    const bool collab_seq = MAX_L_GT4 ? (seg_len <= MR_SUB) : true;
+    // R235a/R250: Per-sequence warp-collaboration when seg_len <= 4 and pos_base >= 256
+    // (preserves exact M=1 serial online-softmax order on short prompts with <=2 pages).
+    const bool collab_seq = (MAX_L_GT4 ? (seg_len <= MR_SUB) : true) && (pos_base >= 256);
     int m_base = collab_seq ? 0 : (w_grp * MR_SUB);
     int seq_splits = multiseq_splits_for_pos(pos_base, 0);
     if (split >= seq_splits) {
