@@ -4758,7 +4758,20 @@ static bool pf_cublaslt_enabled() {
     return en;
 }
 
-// R254H: Bit-exact GB10 cublasLt algo pinning for prefill dense BF16 projections (id=21 verified memcmp==0).
+// R254H/R255-p1fix (Astra C4 P1-2): Bit-exact GB10 cublasLt algo pinning constrained to
+// sm_121 + cublasLt 130101 + M==8192 + explicit splitK==1/REDUCTION_NONE/custom==0 readback.
+static bool pf_cublaslt_env_qualified() {
+    static const bool ok = []() {
+        int dev = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+        if (maj != 12 || min != 1) return false;
+        return cublasLtGetVersion() == 130101;
+    }();
+    return ok;
+}
+
 static int pf_cublas_gemm_bf16_opt(
     InklingRuntimeHandle* rt,
     const __nv_bfloat16* x,
@@ -4766,7 +4779,7 @@ static int pf_cublas_gemm_bf16_opt(
     __nv_bfloat16* y,
     int M, int N, int K
 ) {
-    if (!pf_cublaslt_enabled() || !rt->cublas_lt || !rt->d_cublas_ws || M < 4096) {
+    if (!pf_cublaslt_enabled() || !pf_cublaslt_env_qualified() || !rt->cublas_lt || !rt->d_cublas_ws || M != 8192) {
         return pf_cublas_gemm_bf16(rt->cublas, x, w, y, M, N, K, 1.0f, 0.0f);
     }
     uint32_t tile_id = 0, stages_id = 0;
@@ -4784,6 +4797,10 @@ static int pf_cublas_gemm_bf16_opt(
         InklingRuntimeHandle::PfLtPlan plan{};
         plan.valid = false;
         cublasOperation_t tr = CUBLAS_OP_T, nt = CUBLAS_OP_N;
+        int32_t split_k = 1, split_k_rb = 0;
+        uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_NONE, red_scheme_rb = 999u;
+        uint32_t custom_opt = 0u, custom_opt_rb = 999u;
+        size_t sz_rb = 0;
         if (cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
             cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &tr, sizeof(tr)) == CUBLAS_STATUS_SUCCESS &&
             cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSB, &nt, sizeof(nt)) == CUBLAS_STATUS_SUCCESS &&
@@ -4794,7 +4811,16 @@ static int pf_cublas_gemm_bf16_opt(
                                    CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
                                    21, &plan.algo) == CUBLAS_STATUS_SUCCESS &&
             cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id, sizeof(stages_id)) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id, sizeof(stages_id)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k, sizeof(split_k)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme, sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigSetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom_opt, sizeof(custom_opt)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigGetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k_rb, sizeof(split_k_rb), &sz_rb) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigGetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme_rb, sizeof(red_scheme_rb), &sz_rb) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoConfigGetAttribute(&plan.algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom_opt_rb, sizeof(custom_opt_rb), &sz_rb) == CUBLAS_STATUS_SUCCESS &&
+            split_k_rb == 1 &&
+            red_scheme_rb == CUBLASLT_REDUCTION_SCHEME_NONE &&
+            custom_opt_rb == 0u) {
             cublasLtMatmulHeuristicResult_t hres{};
             if (cublasLtMatmulAlgoCheck(rt->cublas_lt, plan.op, plan.A, plan.B, plan.C, plan.C, &plan.algo, &hres) == CUBLAS_STATUS_SUCCESS &&
                 hres.workspaceSize <= rt->cublas_ws_bytes) {
@@ -5499,7 +5525,8 @@ static int prefill_chunk_impl(
         // R254F (Astra C3 C5): Block 0 is immutable after prelude; copy B0 once into d_bank[0]
         // and alias (cur_in, cur_out, blocks, bank, bank_out) across passes -> 1 copy vs 10!
         RtScopedEv _t(_prof, rt->stream, PFP_BANK_MEMCPY);
-        cudaMemcpyAsync(pf->d_bank, pf->d_blocks, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+        cudaError_t ce = cudaMemcpyAsync(pf->d_bank, pf->d_blocks, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);
+        if (ce != cudaSuccess) return static_cast<int>(ce);
     } else {
         RtScopedEv _t(_prof, rt->stream, PFP_BANK_MEMCPY);
         cudaMemcpyAsync(pf->d_prelude, pf->d_cur, m_hid_bytes, cudaMemcpyDeviceToDevice, rt->stream);

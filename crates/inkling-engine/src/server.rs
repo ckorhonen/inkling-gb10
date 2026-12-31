@@ -412,7 +412,7 @@ fn ms_r253d_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         !matches!(
             std::env::var("INKLING_MS_VERIFY_CURVE").ok().as_deref(),
-            Some("legacy" | "r253" | "0")
+            Some("legacy" | "r253" | "0" | "off")
         )
     })
 }

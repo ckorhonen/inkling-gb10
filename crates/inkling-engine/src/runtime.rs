@@ -1767,6 +1767,14 @@ fn parse_hot_vocab_json(raw: &str, max_take: usize, env_cap: Option<usize>, src_
     let mut seen = HashSet::with_capacity(max_take.max(parsed.len()) + 64);
     let mut hot_ids = Vec::with_capacity(max_take.max(parsed.len()) + 64);
     if is_v7 {
+        if let Some(cap) = env_cap {
+            if cap < 1058 {
+                anyhow::bail!(
+                    "INKLING_DFLASH2_HOT_VOCAB_CAP={} is below minimum 1058 required for V7 special tokens 199000..200058",
+                    cap
+                );
+            }
+        }
         // Reserve full [199000, 200058) special block so capping never drops v7 specials.
         for sp in 199_000..200_058 {
             if seen.insert(sp) {

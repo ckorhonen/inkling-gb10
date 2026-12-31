@@ -166,14 +166,22 @@ fn main() {
 
     let lib_path = out_dir.join("libinkling_sm121.a");
     let lib_tmp = out_dir.join(format!("libinkling_sm121.a.tmp.{}", std::process::id()));
-    let _ = std::fs::remove_file(&lib_tmp);
+    if let Err(e) = std::fs::remove_file(&lib_tmp) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove stale archive temp {:?}: {}", lib_tmp, e);
+        }
+    }
     let mut ar = Command::new("ar");
     ar.arg("crs").arg(&lib_tmp);
     for o in &objs {
         ar.arg(o);
     }
     if !ar.status().expect("ar failed").success() {
-        let _ = std::fs::remove_file(&lib_tmp);
+        if let Err(e) = std::fs::remove_file(&lib_tmp) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("warning: failed to remove failed archive temp {:?}: {}", lib_tmp, e);
+            }
+        }
         panic!("ar failed");
     }
     std::fs::rename(&lib_tmp, &lib_path).expect("failed to atomically rename libinkling_sm121.a");
