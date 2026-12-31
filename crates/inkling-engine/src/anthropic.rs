@@ -708,11 +708,30 @@ fn encode_prepared_prompt(
     Ok((expanded, Some(vis_list)))
 }
 
-fn tool_call_allowed(policy: &AnthropicToolChoice, name: &str) -> bool {
+fn tool_call_allowed_declared(
+    policy: &AnthropicToolChoice,
+    name: &str,
+    tools: Option<&[Value]>,
+) -> bool {
+    let declared = tools.is_some_and(|list| {
+        list.iter().any(|t| {
+            t.get("name")
+                .or_else(|| t.get("function").and_then(|f| f.get("name")))
+                .and_then(|n| n.as_str())
+                == Some(name)
+        })
+    });
     match policy {
         AnthropicToolChoice::None => false,
-        AnthropicToolChoice::Tool(target) => name == target,
-        AnthropicToolChoice::Auto | AnthropicToolChoice::Any => true,
+        AnthropicToolChoice::Tool(target) => name == target && declared,
+        AnthropicToolChoice::Auto | AnthropicToolChoice::Any => declared,
+    }
+}
+
+fn anthropic_tool_choice_satisfied(policy: &AnthropicToolChoice, emitted_tools: usize) -> bool {
+    match policy {
+        AnthropicToolChoice::Any | AnthropicToolChoice::Tool(_) => emitted_tools > 0,
+        AnthropicToolChoice::Auto | AnthropicToolChoice::None => true,
     }
 }
 
@@ -1057,7 +1076,7 @@ pub(crate) fn handle_messages(
             }
 
             for tc in out.tool_calls {
-                if !tool_call_allowed(&prep.tool_choice, &tc.name) {
+                if !tool_call_allowed_declared(&prep.tool_choice, &tc.name, prep.tools.as_deref()) {
                     continue;
                 }
                 if prep.disable_parallel_tool_use && emitted_tools >= 1 {
@@ -1118,7 +1137,9 @@ pub(crate) fn handle_messages(
         };
 
         let tok_cb = Arc::clone(&meta.tokenizer);
+        let mut streamed_token_count = 0usize;
         let mut on_tokens = |ids: &[u32]| -> bool {
+            streamed_token_count += ids.len();
             let text_delta = decoder.push(&tok_cb, ids);
             if !text_delta.is_empty() {
                 let out = parser.push(&text_delta);
@@ -1152,7 +1173,8 @@ pub(crate) fn handle_messages(
                     let fout = parser.finish();
                     let _ = emit_out(stream, &mut stop_matcher, &mut matched_stop, fout);
                     if matched_stop.is_none() {
-                        let rem = stop_matcher.as_mut().map(|sm| sm.finish()).unwrap_or_default();
+                        // Take matcher out BEFORE emitting remainder so tail chars are never re-buffered (P1-09).
+                        let rem = stop_matcher.take().map(|mut sm| sm.finish()).unwrap_or_default();
                         if !rem.is_empty() {
                             let _ = emit_out(
                                 stream,
@@ -1168,6 +1190,14 @@ pub(crate) fn handle_messages(
                     }
                 }
                 let _ = close_open_block(stream, &mut open_block_idx, &mut open_block_kind);
+                if !anthropic_tool_choice_satisfied(&prep.tool_choice, emitted_tools) {
+                    let _ = write_sse_named_event(
+                        stream,
+                        "error",
+                        &anthropic_error_json("api_error", "model did not emit a required tool_use block"),
+                    );
+                    return;
+                }
                 let stop_reason = if matched_stop.is_some() {
                     "stop_sequence"
                 } else if emitted_tools > 0 && (res.hit_eos || parser.hit_stop_marker()) {
@@ -1205,6 +1235,14 @@ pub(crate) fn handle_messages(
             Err(e) => {
                 if matched_stop.is_some() {
                     let _ = close_open_block(stream, &mut open_block_idx, &mut open_block_kind);
+                    if !anthropic_tool_choice_satisfied(&prep.tool_choice, emitted_tools) {
+                        let _ = write_sse_named_event(
+                            stream,
+                            "error",
+                            &anthropic_error_json("api_error", "model did not emit a required tool_use block"),
+                        );
+                        return;
+                    }
                     let _ = write_sse_named_event(
                         stream,
                         "message_delta",
@@ -1215,7 +1253,7 @@ pub(crate) fn handle_messages(
                                 "stop_sequence": matched_stop
                             },
                             "usage": {
-                                "output_tokens": 0,
+                                "output_tokens": streamed_token_count,
                                 "cache_creation_input_tokens": 0,
                                 "cache_read_input_tokens": 0
                             }
@@ -1245,13 +1283,28 @@ pub(crate) fn handle_messages(
         ) {
             Ok(res) => {
                 let raw_text = meta.tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
+                let mut matched_stop: Option<String> = None;
+                let mut raw_for_parse = raw_text.clone();
+                if !prep.stop_sequences.is_empty() {
+                    let mut best: Option<(usize, String)> = None;
+                    for s in &prep.stop_sequences {
+                        if let Some(pos) = raw_text.find(s.as_str()) {
+                            if best.as_ref().is_none_or(|(bp, _)| pos < *bp) {
+                                best = Some((pos, s.clone()));
+                            }
+                        }
+                    }
+                    if let Some((pos, s)) = best {
+                        raw_for_parse.truncate(pos);
+                        matched_stop = Some(s);
+                    }
+                }
                 let (rc, mut text, tcs) = crate::server::split_inkling_output_with_phase(
-                    &raw_text,
+                    &raw_for_parse,
                     false,
                     prep.force_text_prefix,
                 );
-                let mut matched_stop: Option<String> = None;
-                if !prep.stop_sequences.is_empty() {
+                if !prep.stop_sequences.is_empty() && matched_stop.is_none() {
                     let mut sm = StopMatcher::new(prep.stop_sequences.clone());
                     let (prefix, hit) = sm.push(&text);
                     if let Some(s) = hit {
@@ -1264,10 +1317,21 @@ pub(crate) fn handle_messages(
                 }
                 let mut filtered_tcs: Vec<ParsedToolCall> = tcs
                     .into_iter()
-                    .filter(|tc| tool_call_allowed(&prep.tool_choice, &tc.name))
+                    .filter(|tc| tool_call_allowed_declared(&prep.tool_choice, &tc.name, prep.tools.as_deref()))
                     .collect();
                 if prep.disable_parallel_tool_use && filtered_tcs.len() > 1 {
                     filtered_tcs.truncate(1);
+                }
+                if !anthropic_tool_choice_satisfied(&prep.tool_choice, filtered_tcs.len()) {
+                    send_anthropic_error(
+                        stream,
+                        "422 Unprocessable Entity",
+                        req_id,
+                        cors_origin,
+                        "api_error",
+                        "model did not emit a required tool_use block",
+                    );
+                    return;
                 }
 
                 let mut content_blocks: Vec<Value> = Vec::new();

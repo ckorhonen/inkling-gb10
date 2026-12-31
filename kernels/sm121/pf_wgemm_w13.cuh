@@ -439,7 +439,8 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_mxfp8_w13_wl_kernel(
         wg_ldmatrix_x4(b1[0], b1[1], b1[2], b1[3], wg_smem_addr(ws + wg_swz_w128(brow, 4 * sub + 2 + bhalf)));
         const unsigned sfb = (t4 < 2 && n0 + warp_n * 16 + grp + t4 * 8 < kNE)
             ? wg_scale_word<C::SCALE_ROW, 2>(wsc_row, ks * 2) : 0u;
-        auto run_mma = [&]<int MT>() {
+        auto run_mma = [&](auto mt_tag) {
+            constexpr int MT = decltype(mt_tag)::value;
             #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 const int mr = mt * 16;
@@ -454,14 +455,14 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_mxfp8_w13_wl_kernel(
             }
         };
         switch (mact) {
-            case 1: run_mma.template operator()<1>(); break;
-            case 2: run_mma.template operator()<2>(); break;
-            case 3: run_mma.template operator()<3>(); break;
-            case 4: run_mma.template operator()<4>(); break;
-            case 5: run_mma.template operator()<5>(); break;
-            case 6: run_mma.template operator()<6>(); break;
-            case 7: run_mma.template operator()<7>(); break;
-            default: run_mma.template operator()<8>(); break;
+            case 1: run_mma(std::integral_constant<int, 1>{}); break;
+            case 2: run_mma(std::integral_constant<int, 2>{}); break;
+            case 3: run_mma(std::integral_constant<int, 3>{}); break;
+            case 4: run_mma(std::integral_constant<int, 4>{}); break;
+            case 5: run_mma(std::integral_constant<int, 5>{}); break;
+            case 6: run_mma(std::integral_constant<int, 6>{}); break;
+            case 7: run_mma(std::integral_constant<int, 7>{}); break;
+            default: run_mma(std::integral_constant<int, 8>{}); break;
         }
         if (ks + 1 < KS) {
             __syncthreads();

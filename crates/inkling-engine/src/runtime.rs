@@ -734,7 +734,7 @@ impl RollingSuffixMatcher {
     }
 
     /// Portions of the opt-in `WideStructured` V2 anchor fallback below are adapted
-/// from `cfkydev/spark-plug` (`4d9ee1bf`, Apache License 2.0),
+/// from `chafreaky/spark-plug` (`4d9ee1bf`, Apache License 2.0),
 /// `src/inkling_engine/wide_drafter.rs`. See `THIRD_PARTY_NOTICES.md`.
 /// Modifications: integrated with `RollingSuffixMatcher` / `DigitCodec`,
 /// gated behind `INKLING_WIDE_STRUCT_V2=0/1` (default `1`, `=0` kill-switch).
@@ -749,7 +749,7 @@ fn wide_struct_v2_enabled() -> bool {
     })
 }
 
-/// LiteTree V2 MoE saturation verify cost model adapted from `cfkydev/spark-plug`
+/// LiteTree V2 MoE saturation verify cost model adapted from `chafreaky/spark-plug`
 /// (`4d9ee1bf`, Apache License 2.0), `kernels/dactyl_dflash2_bridge.cu`:
 /// `cost(m) = T0 + alpha * 128 * (1 - (120/128)^m)`.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1276,7 +1276,7 @@ pub fn match_repeating_record_16(
 
     /// Opt-in `WideStructured` V2 repeating-record predictor (`INKLING_WIDE_STRUCT_V2=1`).
     ///
-    /// Adapted from `cfkydev/spark-plug` (`4d9ee1bf`, Apache License 2.0),
+    /// Adapted from `chafreaky/spark-plug` (`4d9ee1bf`, Apache License 2.0),
     /// `src/inkling_engine/wide_drafter.rs`. Expands anchor search depth from `max_back=10`
     /// to `48` with 3-gram (`>= 2` structural), 2-gram (all structural), and 1-gram (structural,
     /// requiring 4-record confirmation + advancing numeric field) fallbacks, period drift `<= 6`,
@@ -2836,10 +2836,10 @@ fn parse_dflash2_config_meta(cfg_json: &serde_json::Value) -> Result<DFlash2Conf
         .or_else(|| cfg_json.get("sliding_window"))
         .and_then(|v| v.as_i64())
         .unwrap_or(2048);
-    let swa_window = i32::try_from(swa_window_i64)
-        .ok()
-        .filter(|&w| w > 0)
-        .unwrap_or(2048);
+    if !(1..=262_144).contains(&swa_window_i64) {
+        anyhow::bail!("unsupported dflash2 sliding_window={swa_window_i64} (expected 1..=262144)");
+    }
+    let swa_window = swa_window_i64 as i32;
 
     let lc = dcfg
         .get("loop_controller")
@@ -2852,16 +2852,18 @@ fn parse_dflash2_config_meta(cfg_json: &serde_json::Value) -> Result<DFlash2Conf
                 "unsupported dflash2 loop_controller.type={ty:?} (expected \"gated_hidden_recurrence\")"
             );
         }
-        let rank = lc.get("rank").and_then(|v| v.as_i64()).unwrap_or(64) as i32;
-        if rank != 64 {
-            anyhow::bail!("unsupported dflash2 loop_controller.rank={rank} (expected 64)");
+        let rank_i64 = lc.get("rank").and_then(|v| v.as_i64()).unwrap_or(64);
+        if rank_i64 != 64 {
+            anyhow::bail!("unsupported dflash2 loop_controller.rank={rank_i64} (expected 64)");
         }
-        let max_loops = lc.get("max_loops").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
-        if !(1..=3).contains(&max_loops) {
+        let rank = rank_i64 as i32;
+        let max_loops_i64 = lc.get("max_loops").and_then(|v| v.as_i64()).unwrap_or(3);
+        if !(1..=3).contains(&max_loops_i64) {
             anyhow::bail!(
-                "unsupported dflash2 loop_controller.max_loops={max_loops} (expected 1..=3)"
+                "unsupported dflash2 loop_controller.max_loops={max_loops_i64} (expected 1..=3)"
             );
         }
+        let max_loops = max_loops_i64 as i32;
         let h_blend = (lc.get("h_blend").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32)
             .clamp(0.0, 1.0);
         (true, rank, max_loops, h_blend)
@@ -3748,13 +3750,17 @@ pub fn load_dflash2_v5(
             self.gpu.reset_kv()?;
         }
 
-        let ckpt_slot1 = (use_prefix_cache && n >= 256).then_some(n - 128);
+        let drafter_ctx_cap = self.drafter_ctx_cap;
+        let ckpt_slot1 = (use_prefix_cache && n >= 256).then(|| n - 128);
+        let can_save_ckpt_with_draft = |end_pos: usize| !inject_dflash_ctx || end_pos <= drafter_ctx_cap;
         if use_prefix_cache && pf_single_pass_8k_enabled() && n >= 2 && pos < n - 1 {
             let plan = plan_prefill_chunks(pos, n - 1, pf_max_chunk(), ckpt_slot1, true);
             for step in plan {
                 let len = step.end - step.start;
                 let inj = inject_dflash_ctx && (step.end <= self.drafter_ctx_cap);
-                if let Some(cp) = step.ckpt_slot1_pos {
+                let allow_ckpt_save = step.ckpt_slot1_pos.is_some() && can_save_ckpt_with_draft(step.end);
+                if allow_ckpt_save {
+                    let cp = step.ckpt_slot1_pos.unwrap();
                     let ckpt_m = cp - step.start;
                     if let Err(e) = self.gpu.prefill_chunk_ckpt(
                         &prompt_tokens[step.start..step.end],
@@ -3782,31 +3788,37 @@ pub fn load_dflash2_v5(
                     self.prefill_range(prompt_tokens, step.start, step.end, adapter_slot, inject_dflash_ctx)?;
                 }
             }
-            if let Err(e) = self.gpu.save_prefix_ckpt(0) {
-                self.prefix_cache.invalidate_all();
-                return Err(e.into());
-            }
-            self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
-        } else {
-            if let Some(mid) = ckpt_slot1 {
-                if pos < mid {
-                    self.prefill_range(prompt_tokens, pos, mid, adapter_slot, inject_dflash_ctx)?;
-                    pos = mid;
-                    if let Err(e) = self.gpu.save_prefix_ckpt(1) {
-                        self.prefix_cache.invalidate_all();
-                        return Err(e.into());
-                    }
-                    self.prefix_cache.record_save(1, &prompt_tokens[..mid], adapter_slot, cache_salt);
-                }
-            }
-
-            if use_prefix_cache && n >= 2 && pos < n - 1 {
-                self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
+            if can_save_ckpt_with_draft(n - 1) {
                 if let Err(e) = self.gpu.save_prefix_ckpt(0) {
                     self.prefix_cache.invalidate_all();
                     return Err(e.into());
                 }
                 self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
+            }
+        } else {
+            if let Some(mid) = ckpt_slot1 {
+                if pos < mid {
+                    self.prefill_range(prompt_tokens, pos, mid, adapter_slot, inject_dflash_ctx)?;
+                    pos = mid;
+                    if can_save_ckpt_with_draft(mid) {
+                        if let Err(e) = self.gpu.save_prefix_ckpt(1) {
+                            self.prefix_cache.invalidate_all();
+                            return Err(e.into());
+                        }
+                        self.prefix_cache.record_save(1, &prompt_tokens[..mid], adapter_slot, cache_salt);
+                    }
+                }
+            }
+
+            if use_prefix_cache && n >= 2 && pos < n - 1 {
+                self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
+                if can_save_ckpt_with_draft(n - 1) {
+                    if let Err(e) = self.gpu.save_prefix_ckpt(0) {
+                        self.prefix_cache.invalidate_all();
+                        return Err(e.into());
+                    }
+                    self.prefix_cache.record_save(0, &prompt_tokens[..n - 1], adapter_slot, cache_salt);
+                }
             } else if !use_prefix_cache && n > 1 {
                 self.prefill_range(prompt_tokens, pos, n - 1, adapter_slot, inject_dflash_ctx)?;
             }
@@ -4150,7 +4162,9 @@ pub fn load_dflash2_v5(
                         std::env::var("INKLING_DFLASH2_RECENT_VOCAB").ok().as_deref() != Some("0")
                     }) {
                         let tail_start = history.len().saturating_sub(2048);
-                        self.gpu.dflash_set_recent_vocab(&history[tail_start..]);
+                        if self.gpu.dflash_set_recent_vocab(&history[tail_start..]) < 0 {
+                            eprintln!("[WARN] dflash_set_recent_vocab failed; recent shortlist disabled for this step");
+                        }
                     }
                 }
                 let use_tree_step = ddtree_active && match ddtree_auto_margin {
@@ -5198,13 +5212,16 @@ pub fn load_dflash2_v5(
                         for &(idx, slot, _anchor, _pos, _max_l) in chunk {
                             let hist = &active[idx].history;
                             let tail_start = hist.len().saturating_sub(2048);
-                            self.gpu.dflash_set_recent_vocab_slot(slot, &hist[tail_start..]);
+                            if self.gpu.dflash_set_recent_vocab_slot(slot, &hist[tail_start..]) < 0 {
+                                eprintln!("[WARN] dflash_set_recent_vocab_slot(slot={slot}) failed; shortlist suppressed");
+                            }
                         }
                     }
                     let b_slots: Vec<i32> = chunk.iter().map(|x| x.1).collect();
                     let b_toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
                     let b_pos: Vec<usize> = chunk.iter().map(|x| x.3).collect();
-                    let (drafts, _probs, _margins, _means) = self.gpu.draft_block8_batch_seq(&b_slots, &b_toks, &b_pos)?;
+                    let (drafts, probs, _margins, _means) = self.gpu.draft_block8_batch_seq(&b_slots, &b_toks, &b_pos)?;
+                    let bsam = crate::suffix_automaton::batch_sam_config();
                     for (k, &(idx, _slot, anchor, _pos, max_l)) in chunk.iter().enumerate() {
                         anyhow::ensure!(
                             drafts[k][0] == anchor,
@@ -5213,10 +5230,20 @@ pub fn load_dflash2_v5(
                             anchor
                         );
                         seg_drafts[idx][..max_l].copy_from_slice(&drafts[k][..max_l]);
-                        seg_lens[idx] = max_l;
+                        let mut eff_l = max_l;
+                        if bsam.enabled && b <= 8 {
+                            // Trim trailing low-confidence positions so BatchSAM refinement is reachable (P2-03).
+                            let mut conf_l = 1usize;
+                            while conf_l < max_l && probs[k][conf_l - 1] >= 0.50 {
+                                conf_l += 1;
+                            }
+                            if conf_l < max_l {
+                                eff_l = conf_l;
+                            }
+                        }
+                        seg_lens[idx] = eff_l;
                     }
                     // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in greedy-only BatchSamMatcher.
-                    let bsam = crate::suffix_automaton::batch_sam_config();
                     if bsam.enabled && b <= 8 {
                         let max_total = if b <= 4 { 32usize } else { 64usize };
                         let mut cur_total: usize = seg_lens.iter().sum();
@@ -6529,6 +6556,25 @@ mod tests {
             }
         });
         assert!(super::parse_dflash2_config_meta(&bad_rank).is_err());
+
+        let bad_swa: serde_json::Value = serde_json::json!({
+            "dflash_config": { "block_size": 16, "mask_token_id": 200056, "sliding_window": 0 }
+        });
+        assert!(super::parse_dflash2_config_meta(&bad_swa).is_err());
+
+        let bad_swa_big: serde_json::Value = serde_json::json!({
+            "dflash_config": { "block_size": 16, "mask_token_id": 200056, "sliding_window": 999999 }
+        });
+        assert!(super::parse_dflash2_config_meta(&bad_swa_big).is_err());
+
+        let bad_loops: serde_json::Value = serde_json::json!({
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 200056,
+                "loop_controller": { "type": "gated_hidden_recurrence", "rank": 64, "max_loops": 4 }
+            }
+        });
+        assert!(super::parse_dflash2_config_meta(&bad_loops).is_err());
     }
 
     #[test]

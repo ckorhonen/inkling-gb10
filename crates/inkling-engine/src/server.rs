@@ -183,7 +183,7 @@ fn parse_reasoning_effort_value(v: &Value) -> Option<ReasoningEffort> {
 /// 2. Nested `chat_template_kwargs.reasoning_effort` (string or finite number)
 /// 3. `chat_template_kwargs.enable_thinking == false` -> `ReasoningEffort::None`
 /// 4. Otherwise `None` (renders official HF default `High` = 0.9)
-fn resolve_chat_reasoning_effort(
+pub(crate) fn resolve_chat_reasoning_effort(
     reasoning_effort: Option<&Value>,
     chat_template_kwargs: Option<&Value>,
 ) -> Option<ReasoningEffort> {
@@ -205,6 +205,33 @@ fn resolve_chat_reasoning_effort(
         return Some(ReasoningEffort::None);
     }
     None
+}
+
+/// Shared no-thinking text-prefix policy for both server & CLI `render-template`.
+pub(crate) fn should_force_no_think_prefix_from_parts(
+    reasoning_effort: Option<&Value>,
+    chat_template_kwargs: Option<&Value>,
+    tools: Option<&[Value]>,
+    messages: &[ChatMessage],
+) -> bool {
+    let disabled = std::env::var("INKLING_DISABLE_NO_THINK_PREFIX").ok().as_deref() == Some("1");
+    if disabled {
+        return false;
+    }
+    let enable_thinking_false = chat_template_kwargs
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    let has_explicit_effort = reasoning_effort
+        .and_then(parse_reasoning_effort_value)
+        .is_some()
+        || chat_template_kwargs
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(parse_reasoning_effort_value)
+            .is_some();
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    let last_not_assistant = messages.last().is_some_and(|m| m.role != "assistant");
+    enable_thinking_false && !has_explicit_effort && !has_tools && last_not_assistant
 }
 
 /// Compliant explicit C4 thinking-disabled prefix selector:
@@ -2450,7 +2477,9 @@ fn engine_worker(
                             for &(idx, slot, _anchor, _pos, _max_l) in chunk {
                                 let hist = &step_items[idx].history;
                                 let tail_start = hist.len().saturating_sub(2048);
-                                rt.gpu.dflash_set_recent_vocab_slot(slot, &hist[tail_start..]);
+                                if rt.gpu.dflash_set_recent_vocab_slot(slot, &hist[tail_start..]) < 0 {
+                                eprintln!("[WARN] dflash_set_recent_vocab_slot(slot={slot}) failed; shortlist suppressed");
+                            }
                             }
                         }
                         let b_slots: Vec<i32> = chunk.iter().map(|x| x.1).collect();
@@ -3977,6 +4006,9 @@ fn parse_response_format(val: Option<&Value>) -> Result<ParsedResponseFormat, St
                 .filter(|s| s.is_object())
                 .cloned()
                 .ok_or_else(|| "response_format.json_schema.schema must be a JSON object".to_string())?;
+            if strict {
+                validate_strict_schema_keywords(&schema, "$")?;
+            }
             Ok(ParsedResponseFormat::JsonSchema {
                 name: name.to_string(),
                 strict,
@@ -4006,9 +4038,56 @@ fn json_type_matches(val: &Value, expected: &str) -> bool {
     }
 }
 
-fn validate_json_schema(val: &Value, schema: &Value, path: &str) -> Result<(), String> {
+fn validate_strict_schema_keywords(schema: &Value, path: &str) -> Result<(), String> {
     let Some(sobj) = schema.as_object() else {
-        return Ok(());
+        return Err(format!("{path}: strict json_schema requires object schemas (boolean schemas rejected)"));
+    };
+    for k in sobj.keys() {
+        match k.as_str() {
+            "type" | "properties" | "required" | "additionalProperties" | "items"
+            | "minItems" | "maxItems" | "minLength" | "maxLength" | "minimum"
+            | "maximum" | "enum" | "const" | "allOf" | "anyOf" | "oneOf"
+            | "description" | "title" | "default" | "$schema" => {}
+            other => {
+                return Err(format!(
+                    "{path}: unsupported keyword '{other}' in strict json_schema"
+                ));
+            }
+        }
+    }
+    if let Some(props) = sobj.get("properties").and_then(|v| v.as_object()) {
+        for (pk, pv) in props {
+            validate_strict_schema_keywords(pv, &format!("{path}.{pk}"))?;
+        }
+    }
+    if let Some(items) = sobj.get("items") {
+        validate_strict_schema_keywords(items, &format!("{path}.items"))?;
+    }
+    if let Some(addl) = sobj.get("additionalProperties") {
+        if !addl.is_boolean() {
+            validate_strict_schema_keywords(addl, &format!("{path}.additionalProperties"))?;
+        }
+    }
+    for comb in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(arr)) = sobj.get(comb) {
+            for (i, sub) in arr.iter().enumerate() {
+                validate_strict_schema_keywords(sub, &format!("{path}.{comb}[{i}]"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_json_schema(val: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    if let Some(b) = schema.as_bool() {
+        return if b {
+            Ok(())
+        } else {
+            Err(format!("{path}: boolean false schema rejects all values"))
+        };
+    }
+    let Some(sobj) = schema.as_object() else {
+        return Err(format!("{path}: invalid non-object JSON schema"));
     };
     if let Some(const_val) = sobj.get("const") {
         if val != const_val {
@@ -4221,11 +4300,22 @@ fn parse_tool_choice(
     }
 }
 
-fn tool_choice_allows(policy: &ToolChoicePolicy, name: &str) -> bool {
+fn tool_is_declared(name: &str, tools: Option<&[Value]>) -> bool {
+    let Some(list) = tools else { return false };
+    list.iter().any(|t| {
+        t.get("function")
+            .and_then(|f| f.get("name"))
+            .or_else(|| t.get("name"))
+            .and_then(|n| n.as_str())
+            == Some(name)
+    })
+}
+
+fn tool_choice_allows_declared(policy: &ToolChoicePolicy, name: &str, tools: Option<&[Value]>) -> bool {
     match policy {
         ToolChoicePolicy::None => false,
-        ToolChoicePolicy::Named(target) => name == target,
-        ToolChoicePolicy::Auto | ToolChoicePolicy::Required => true,
+        ToolChoicePolicy::Named(target) => name == target && tool_is_declared(name, tools),
+        ToolChoicePolicy::Auto | ToolChoicePolicy::Required => tool_is_declared(name, tools),
     }
 }
 
@@ -5243,7 +5333,7 @@ fn handle_client(
                     let filtered_tcs: Vec<ParsedToolCall> = out
                         .tool_calls
                         .into_iter()
-                        .filter(|tc| tool_choice_allows(&tool_choice, &tc.name))
+                        .filter(|tc| tool_choice_allows_declared(&tool_choice, &tc.name, active_tools))
                         .filter(|_| parallel_tools || *emitted_tc_allowed == 0)
                         .take(if parallel_tools { usize::MAX } else { 1 })
                         .collect();
@@ -5322,7 +5412,9 @@ fn handle_client(
 
                 let tok_cb = Arc::clone(&tokenizer);
                 let mut client_ok = true;
+                let mut streamed_token_count = 0usize;
                 let mut on_tokens = |ids: &[u32]| -> bool {
+                    streamed_token_count += ids.len();
                     let text_delta = decoder.push(&tok_cb, ids);
                     if !text_delta.is_empty() {
                         let out = parser.push(&text_delta);
@@ -5386,7 +5478,8 @@ fn handle_client(
                                 fout,
                             );
                             if matched_stop.is_none() {
-                                let rem = stop_matcher.as_mut().map(|sm| sm.finish()).unwrap_or_default();
+                                // Take matcher out BEFORE emitting remainder so tail chars are never re-buffered (P1-09).
+                                let rem = stop_matcher.take().map(|mut sm| sm.finish()).unwrap_or_default();
                                 if !rem.is_empty() {
                                     if let Some(sb) = structured_buf.as_mut() {
                                         sb.push_str(&rem);
@@ -5514,6 +5607,49 @@ fn handle_client(
                     }
                     Err(e) => {
                         if matched_stop.is_some() {
+                            if let Some(sb) = structured_buf.take() {
+                                if let Err(err_msg) = validate_structured_content(&sb, &response_fmt) {
+                                    let _ = write_sse_event(
+                                        &mut stream,
+                                        &openai_error_json(
+                                            &err_msg,
+                                            "invalid_response_error",
+                                            Some("response_format"),
+                                            Some("structured_output_validation_failed"),
+                                        ),
+                                    );
+                                    let _ = write_sse_done(&mut stream);
+                                    return;
+                                }
+                                let mut delta = Map::new();
+                                if !sent_role {
+                                    delta.insert("role".to_string(), Value::String("assistant".to_string()));
+                                }
+                                delta.insert("content".to_string(), Value::String(sb));
+                                let chunk = json!({
+                                    "id": chat_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": req.model,
+                                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                                });
+                                let _ = write_sse_event(&mut stream, &chunk);
+                            }
+                            if !soft_tool_choice_enabled()
+                                && !tool_choice_satisfied(&tool_choice, emitted_tc_allowed)
+                            {
+                                let _ = write_sse_event(
+                                    &mut stream,
+                                    &openai_error_json(
+                                        "model did not emit a required tool call",
+                                        "invalid_response_error",
+                                        Some("tool_choice"),
+                                        Some("tool_choice_not_satisfied"),
+                                    ),
+                                );
+                                let _ = write_sse_done(&mut stream);
+                                return;
+                            }
                             let final_chunk = json!({
                                 "id": chat_id,
                                 "object": "chat.completion.chunk",
@@ -5522,6 +5658,17 @@ fn handle_client(
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
                             });
                             let _ = write_sse_event(&mut stream, &final_chunk);
+                            if include_usage {
+                                let usage_chunk = json!({
+                                    "id": chat_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": req.model,
+                                    "choices": [],
+                                    "usage": usage_json(prompt_ids.len(), streamed_token_count, 0)
+                                });
+                                let _ = write_sse_event(&mut stream, &usage_chunk);
+                            }
                             let _ = write_sse_done(&mut stream);
                         } else {
                             let code = match e {
@@ -5556,7 +5703,7 @@ fn handle_client(
                             } else {
                                 InklingStreamParser::new(req.ignore_eos)
                             };
-                            let (rc_acc, vis_acc, lp_entries, hit_marker) = assemble_chat_logprobs_with(
+                            let (rc_acc, mut vis_acc, lp_entries, hit_marker) = assemble_chat_logprobs_with(
                                 &res.traces,
                                 |opt_tid| match opt_tid {
                                     Some(tid) => dec.push(&tokenizer, &[tid]),
@@ -5565,7 +5712,46 @@ fn handle_client(
                                 parser,
                                 |tid| top_token_entry_bytes(&tokenizer, tid),
                             );
-                            let stopped = !req.ignore_eos && (res.hit_eos || hit_marker);
+                            let mut matched_stop = false;
+                            if !stop_seqs.is_empty() {
+                                let mut sm = StopMatcher::new(stop_seqs);
+                                let (prefix, hit) = sm.push(&vis_acc);
+                                if hit.is_some() {
+                                    vis_acc = prefix;
+                                    matched_stop = true;
+                                } else {
+                                    vis_acc = format!("{prefix}{}", sm.finish());
+                                }
+                            }
+                            if response_fmt != ParsedResponseFormat::Text {
+                                if let Err(err_msg) = validate_structured_content(&vis_acc, &response_fmt) {
+                                    send_openai_error(
+                                        &mut stream,
+                                        "422 Unprocessable Entity",
+                                        &req_id,
+                                        &cors_origin,
+                                        &err_msg,
+                                        "invalid_response_error",
+                                        Some("response_format"),
+                                        Some("structured_output_validation_failed"),
+                                    );
+                                    return;
+                                }
+                            }
+                            if !soft_tool_choice_enabled() && !tool_choice_satisfied(&tool_choice, 0) {
+                                send_openai_error(
+                                    &mut stream,
+                                    "422 Unprocessable Entity",
+                                    &req_id,
+                                    &cors_origin,
+                                    "model did not emit a required tool call",
+                                    "invalid_response_error",
+                                    Some("tool_choice"),
+                                    Some("tool_choice_not_satisfied"),
+                                );
+                                return;
+                            }
+                            let stopped = matched_stop || (!req.ignore_eos && (res.hit_eos || hit_marker));
                             let finish_reason = if stopped { "stop" } else { "length" };
                             let mut message = Map::new();
                             message.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -5621,10 +5807,23 @@ fn handle_client(
                 ) {
                     Ok(res) => {
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let (reasoning_content, mut text, raw_tcs) =
-                            split_inkling_output_with_phase(&raw_text, req.ignore_eos, force_text_prefix);
-                        let mut matched_stop = false;
+                        let (mut raw_for_parse, mut matched_stop) = (raw_text.clone(), false);
                         if !stop_seqs.is_empty() {
+                            // Truncate raw_text on the earliest matched stop BEFORE tool-call parsing (P1-10).
+                            let mut earliest: Option<usize> = None;
+                            for s in &stop_seqs {
+                                if let Some(pos) = raw_text.find(s.as_str()) {
+                                    earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+                                }
+                            }
+                            if let Some(pos) = earliest {
+                                raw_for_parse.truncate(pos);
+                                matched_stop = true;
+                            }
+                        }
+                        let (reasoning_content, mut text, raw_tcs) =
+                            split_inkling_output_with_phase(&raw_for_parse, req.ignore_eos, force_text_prefix);
+                        if !stop_seqs.is_empty() && !matched_stop {
                             let mut sm = StopMatcher::new(stop_seqs);
                             let (prefix, hit) = sm.push(&text);
                             if hit.is_some() {
@@ -5636,7 +5835,7 @@ fn handle_client(
                         }
                         let mut tool_calls: Vec<ParsedToolCall> = raw_tcs
                             .into_iter()
-                            .filter(|tc| tool_choice_allows(&tool_choice, &tc.name))
+                            .filter(|tc| tool_choice_allows_declared(&tool_choice, &tc.name, active_tools))
                             .collect();
                         if !parallel_tools && tool_calls.len() > 1 {
                             tool_calls.truncate(1);
@@ -6752,8 +6951,9 @@ mod tests {
     #[test]
     fn phase_a_tool_choice_and_stream_options_validation() {
         use super::{
-            parse_stop_sequences, parse_stream_include_usage, parse_tool_choice,
-            tool_choice_allows, tool_choice_satisfied, ToolChoicePolicy,
+            parse_response_format, parse_stop_sequences, parse_stream_include_usage,
+            parse_tool_choice, tool_choice_allows_declared, tool_choice_satisfied, StopMatcher,
+            ToolChoicePolicy,
         };
         use serde_json::json;
 
@@ -6781,10 +6981,53 @@ mod tests {
             Some(&tools)
         )
         .is_err());
-        assert!(tool_choice_allows(&ToolChoicePolicy::Named("lookup".to_string()), "lookup"));
-        assert!(!tool_choice_allows(&ToolChoicePolicy::Named("lookup".to_string()), "other"));
+        assert!(tool_choice_allows_declared(
+            &ToolChoicePolicy::Named("lookup".to_string()),
+            "lookup",
+            Some(&tools)
+        ));
+        assert!(!tool_choice_allows_declared(
+            &ToolChoicePolicy::Named("lookup".to_string()),
+            "other",
+            Some(&tools)
+        ));
+        assert!(!tool_choice_allows_declared(
+            &ToolChoicePolicy::Auto,
+            "rogue",
+            Some(&tools)
+        ));
+        assert!(!tool_choice_allows_declared(
+            &ToolChoicePolicy::Required,
+            "rogue",
+            Some(&tools)
+        ));
         assert!(!tool_choice_satisfied(&ToolChoicePolicy::Required, 0));
         assert!(tool_choice_satisfied(&ToolChoicePolicy::Required, 1));
+
+        // P1-09 regression: taking the matcher out before emitting remainder preserves all tail chars.
+        let mut sm = Some(StopMatcher::new(vec!["STOP".to_string()]));
+        let (p1, h1) = sm.as_mut().unwrap().push("hello");
+        assert!(h1.is_none());
+        let rem = sm.take().map(|mut m| m.finish()).unwrap_or_default();
+        assert_eq!(format!("{p1}{rem}"), "hello");
+
+        // P1-11 regression: strict: true rejects unsupported keywords and boolean false schemas.
+        assert!(parse_response_format(Some(&json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "bad_kw",
+                "strict": true,
+                "schema": {"type": "object", "patternProperties": {"^a": {"type": "string"}}}
+            }
+        }))).is_err());
+        assert!(parse_response_format(Some(&json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "bad_bool",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"x": false}}
+            }
+        }))).is_err());
 
         assert!(!parse_stream_include_usage(None).unwrap());
         assert!(parse_stream_include_usage(Some(&json!({"include_usage": true}))).unwrap());

@@ -356,15 +356,23 @@ fn main() -> anyhow::Result<()> {
             let tools: Option<Vec<serde_json::Value>> = val
                 .get("tools")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let effort = val
-                .get("reasoning_effort")
-                .and_then(|v| v.as_str())
-                .map(ReasoningEffort::from_str_level);
+            let effort = server::resolve_chat_reasoning_effort(
+                val.get("reasoning_effort"),
+                val.get("chat_template_kwargs"),
+            );
             let add_gen = val
                 .get("add_generation_prompt")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let rendered = render_chat_template(&msgs, tools.as_deref(), effort, add_gen);
+            let mut rendered = render_chat_template(&msgs, tools.as_deref(), effort, add_gen);
+            if server::should_force_no_think_prefix_from_parts(
+                val.get("reasoning_effort"),
+                val.get("chat_template_kwargs"),
+                tools.as_deref(),
+                &msgs,
+            ) {
+                rendered.push_str("<|message_model|><|content_text|>");
+            }
             print!("{}", rendered);
         }
         Commands::BenchKernels {

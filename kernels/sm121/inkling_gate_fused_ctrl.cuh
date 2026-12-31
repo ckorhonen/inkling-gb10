@@ -39,7 +39,7 @@ static_assert(kGfcHidden % kGfcBK == 0, "kGfcHidden must be divisible by kGfcBK"
 inline bool pf_gate_fused_ctrl_enabled() {
     static const bool on = []() {
         const char* ev = std::getenv("INKLING_PF_GATE_FUSED_CTRL");
-        return !(ev && ev[0] == '0' && ev[1] == '\0');
+        return ev && ev[0] == '1' && ev[1] == '\0';
     }();
     return on;
 }

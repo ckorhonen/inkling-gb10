@@ -124,9 +124,10 @@ int dflash_ms_global_cap(const DFlashDrafterGpu* df);
 int dflash_inject_context_seq_strided(DFlashDrafterGpu* df, int seq_slot, int ms_mode, const float* t_feats, int count, int src_stride, int src_off, int pos_base, cudaStream_t stream);
 int dflash_inject_context_batch_strided(DFlashDrafterGpu* df, int B, const int32_t* seq_slots_host, const int32_t* src_offs_host, const int32_t* pos_bases_host, const int32_t* counts_host, int src_stride, const float* t_feats, cudaStream_t stream);
 void dflash_free_batch_scratch(DFlashDrafterGpu* df);
-void dflash_inject_context(DFlashDrafterGpu* df, const float* t_feats, int count, int pos_base, cudaStream_t stream);
-void dflash_draft_block8(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, cudaStream_t stream);
-void dflash_draft_block8_conf(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
+void dflash_destroy(DFlashDrafterGpu* df);
+int dflash_inject_context(DFlashDrafterGpu* df, const float* t_feats, int count, int pos_base, cudaStream_t stream);
+int dflash_draft_block8(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, cudaStream_t stream);
+int dflash_draft_block8_conf(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
 int dflash_draft_block_size(const DFlashDrafterGpu* df);
 int dflash_draft_block16_conf(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft16_host, float* out_probs15_host, float* out_margins15_host, float* out_mean_margin_host, cudaStream_t stream);
 int dflash_draft_block8_conf_seq(DFlashDrafterGpu* df, const __nv_bfloat16* target_embed, const __nv_bfloat16* target_embed_norm, int seq_slot, int ms_mode, int anchor_tok, int anchor_pos, int last_f_rnn_idx, int32_t* out_draft_host, float* out_mean_margin_host, cudaStream_t stream);
@@ -2260,15 +2261,36 @@ extern "C" void* inkling_runtime_create_multi_ex(int max_global_pages, int max_l
     rt->d_sconv_hist_ptrs = static_cast<float**>(gpu_alloc_copy(rt->d_sconv_hist, RT_VISITS * sizeof(float*), rt->stream));
     // 0-ULP Exact Prefix-Cache Checkpoints (2 contiguous slots for SConv4 + KV12S spill counters)
     constexpr size_t kSconvCkptElems = (size_t)RT_VISITS * RT_SCONV_CH * 3;
-    cudaMalloc(&rt->d_sconv_ckpt_buf, (size_t)InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS * kSconvCkptElems * sizeof(float));
+    cudaError_t sconv_ckpt_err = cudaMalloc(
+        &rt->d_sconv_ckpt_buf,
+        (size_t)InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS * kSconvCkptElems * sizeof(float));
+    if (sconv_ckpt_err != cudaSuccess || !rt->d_sconv_ckpt_buf) {
+        fprintf(stderr, "[ERROR] Failed to allocate SConv prefix checkpoint buffer: %s\n", cudaGetErrorString(sconv_ckpt_err));
+        rt->d_sconv_ckpt_buf = nullptr;
+        for (int s = 0; s < InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS; ++s) {
+            rt->d_sconv_ckpt[s] = nullptr;
+        }
+        inkling_runtime_destroy(rt);
+        return nullptr;
+    }
     for (int s = 0; s < InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS; ++s) {
         rt->d_sconv_ckpt[s] = rt->d_sconv_ckpt_buf + (size_t)s * kSconvCkptElems;
     }
     constexpr int kSpillCntPerCkpt = RT_GLOBAL_VISITS * 2;
     rt->d_kv12s_spill_ckpt_buf = static_cast<int32_t*>(gpu_alloc_copy(
         nullptr, (size_t)InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS * kSpillCntPerCkpt * sizeof(int32_t), rt->stream));
+    if (rt->use_kv12s && !rt->d_kv12s_spill_ckpt_buf) {
+        fprintf(stderr, "[ERROR] Failed to allocate KV12S spill checkpoint buffer\n");
+        for (int s = 0; s < InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS; ++s) {
+            rt->d_kv12s_spill_ckpt[s] = nullptr;
+        }
+        inkling_runtime_destroy(rt);
+        return nullptr;
+    }
     for (int s = 0; s < InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS; ++s) {
-        rt->d_kv12s_spill_ckpt[s] = rt->d_kv12s_spill_ckpt_buf + (size_t)s * kSpillCntPerCkpt;
+        rt->d_kv12s_spill_ckpt[s] = rt->d_kv12s_spill_ckpt_buf
+            ? (rt->d_kv12s_spill_ckpt_buf + (size_t)s * kSpillCntPerCkpt)
+            : nullptr;
     }
     cudaMalloc(&rt->d_t_feats, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
     cudaMalloc(&rt->d_t_feats_compact, (size_t)4 * BM * RT_HIDDEN * sizeof(float));
@@ -2536,10 +2558,13 @@ extern "C" int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot) {
     if (!handle || ckpt_slot < 0 || ckpt_slot >= InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS) return -1;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (!rt->d_sconv_ckpt[ckpt_slot]) return -1;
+    if (rt->use_kv12s && !rt->d_kv12s_spill_ckpt[ckpt_slot]) return -1;
     constexpr int elems_per_visit = RT_SCONV_CH * 3;
     copy_sconv_all48_ckpt_kernel<<<dim3((elems_per_visit + 255) / 256, RT_VISITS), 256, 0, rt->stream>>>(
         rt->d_sconv_state_ptrs, rt->d_sconv_ckpt[ckpt_slot], 1);
-    if (rt->use_kv12s && rt->d_kv12s_spill_ckpt[ckpt_slot]) {
+    cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
+    if (rt->use_kv12s) {
         const int32_t* live_ptrs[RT_GLOBAL_VISITS * 2];
         int32_t* ckpt_ptrs[RT_GLOBAL_VISITS * 2];
         for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
@@ -2549,18 +2574,23 @@ extern "C" int inkling_runtime_save_prefix_ckpt(void* handle, int ckpt_slot) {
             ckpt_ptrs[2 * g + 1] = rt->d_kv12s_spill_ckpt[ckpt_slot] + (2 * g + 1);
         }
         launch_snap_kv12s_spill_cnt_all8(live_ptrs, ckpt_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
+        launch_err = cudaGetLastError();
+        if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
     }
-    return static_cast<int>(cudaGetLastError());
+    return 0;
 }
 
 extern "C" int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot) {
     if (!handle || ckpt_slot < 0 || ckpt_slot >= InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS) return -1;
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (!rt->d_sconv_ckpt[ckpt_slot]) return -1;
+    if (rt->use_kv12s && !rt->d_kv12s_spill_ckpt[ckpt_slot]) return -1;
     constexpr int elems_per_visit = RT_SCONV_CH * 3;
     copy_sconv_all48_ckpt_kernel<<<dim3((elems_per_visit + 255) / 256, RT_VISITS), 256, 0, rt->stream>>>(
         rt->d_sconv_state_ptrs, rt->d_sconv_ckpt[ckpt_slot], 0);
-    if (rt->use_kv12s && rt->d_kv12s_spill_ckpt[ckpt_slot]) {
+    cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
+    if (rt->use_kv12s) {
         const int32_t* ckpt_ptrs[RT_GLOBAL_VISITS * 2];
         int32_t* live_ptrs[RT_GLOBAL_VISITS * 2];
         for (int g = 0; g < RT_GLOBAL_VISITS; ++g) {
@@ -2570,14 +2600,17 @@ extern "C" int inkling_runtime_restore_prefix_ckpt(void* handle, int ckpt_slot) 
             live_ptrs[2 * g + 1] = rt->global_v_kv12_spill_cnt[g];
         }
         launch_snap_kv12s_spill_cnt_all8(ckpt_ptrs, live_ptrs, RT_GLOBAL_VISITS * 2, rt->stream);
+        launch_err = cudaGetLastError();
+        if (launch_err != cudaSuccess) return static_cast<int>(launch_err);
         if (rt->d_kv12_any_ovf) {
-            cudaMemsetAsync(rt->d_kv12_any_ovf, 0, sizeof(int32_t), rt->stream);
+            cudaError_t me = cudaMemsetAsync(rt->d_kv12_any_ovf, 0, sizeof(int32_t), rt->stream);
+            if (me != cudaSuccess) return static_cast<int>(me);
         }
         if (rt->h_kv12_any_ovf) {
             *rt->h_kv12_any_ovf = 0;
         }
     }
-    return static_cast<int>(cudaGetLastError());
+    return 0;
 }
 
 extern "C" int inkling_runtime_upload_root(
@@ -2834,8 +2867,16 @@ extern "C" int inkling_runtime_upload_layer(
             }
         }
         if (!L.has_pal4) {
-            L.w13_scale = static_cast<uint8_t*>(gpu_alloc_copy(up->w13_scale, 128ull * 2304 * 144, rt->stream));
-            L.w2_scale = static_cast<uint8_t*>(gpu_alloc_copy(up->w2_scale, 128ull * 2304 * 72, rt->stream));
+            if (!L.w13_scale) {
+                L.w13_scale = static_cast<uint8_t*>(gpu_alloc_copy(up->w13_scale, 128ull * 2304 * 144, rt->stream));
+            }
+            if (!L.w2_scale) {
+                L.w2_scale = static_cast<uint8_t*>(gpu_alloc_copy(up->w2_scale, 128ull * 2304 * 72, rt->stream));
+            }
+            if (!L.w13_scale || !L.w2_scale) {
+                fprintf(stderr, "[ERROR] inkling_runtime_upload_layer %d: raw scale fallback allocation failed\n", phys);
+                return -1;
+            }
         }
     }
     cudaError_t sync_err = cudaStreamSynchronize(rt->stream);
@@ -3177,7 +3218,8 @@ extern "C" void inkling_runtime_destroy(void* handle) {
     cudaStreamSynchronize(rt->stream);
     inkling_cuda_moe_route_prof_dump(rt->stream);
     if (rt->dflash) {
-        inkling::dflash_free_batch_scratch(rt->dflash);
+        inkling::dflash_destroy(rt->dflash);
+        rt->dflash = nullptr;
     }
     for (int l = 6; l < 18; ++l) {
         for (int c = 0; c < 4; ++c) {
@@ -3898,12 +3940,20 @@ __global__ void compact_t_feats_kernel(
 
 extern "C" int inkling_runtime_upload_dflash(void* handle, const InklingDFlashUpload* up, int ctx_cap) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (rt->dflash) {
+        inkling::dflash_destroy(rt->dflash);
+        rt->dflash = nullptr;
+    }
     rt->dflash = inkling::dflash_create_and_init(up, rt->unembed, ctx_cap, rt->stream);
     return rt->dflash ? 0 : -1;
 }
 
 extern "C" int inkling_runtime_upload_dflash2_v5(void* handle, const InklingDFlash2V5Upload* up, int ctx_cap) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
+    if (rt->dflash) {
+        inkling::dflash_destroy(rt->dflash);
+        rt->dflash = nullptr;
+    }
     rt->dflash = inkling::dflash2_v5_create_and_init(up, rt->unembed, ctx_cap, rt->max_seqs, rt->stream);
     return rt->dflash ? 0 : -1;
 }
@@ -3996,7 +4046,8 @@ extern "C" int inkling_runtime_forward_batch(
     }
 
     if (inject_dflash_ctx && rt->dflash) {
-        dflash_inject_context(rt->dflash, rt->d_t_feats, M, pos_base, rt->stream);
+        int drc = dflash_inject_context(rt->dflash, rt->d_t_feats, M, pos_base, rt->stream);
+        if (drc != 0) return drc;
     }
 
     if (compute_logits && out_argmax_host) {
@@ -4041,8 +4092,9 @@ extern "C" int inkling_runtime_commit_spec_state(void* handle, int accepted_coun
     }
     if (rt->dflash) {
         // Bypass redundant compact_t_feats_kernel copy via strided injector (src_stride=M, src_off=0).
-        dflash_inject_context_seq_strided(
+        int drc = dflash_inject_context_seq_strided(
             rt->dflash, 0, 0, rt->d_t_feats, accepted_count, M, 0, pos_base, rt->stream);
+        if (drc != 0) return drc;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -4056,7 +4108,8 @@ extern "C" int inkling_runtime_draft_block8(
 ) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (!rt->dflash) return -1;
-    dflash_draft_block8(rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft8_host, rt->stream);
+    int rc = dflash_draft_block8(rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft8_host, rt->stream);
+    if (rc != 0) return rc;
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4070,7 +4123,8 @@ extern "C" int inkling_runtime_draft_block8_conf(
 ) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     if (!rt->dflash) return -1;
-    dflash_draft_block8_conf(rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft8_host, out_mean_margin_host, rt->stream);
+    int rc = dflash_draft_block8_conf(rt->dflash, rt->embed, rt->embed_norm, anchor_tok, anchor_pos, last_f_rnn_idx, out_draft8_host, out_mean_margin_host, rt->stream);
+    if (rc != 0) return rc;
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4761,7 +4815,8 @@ extern "C" int inkling_runtime_commit_tree_state(
     if (inject_dflash_ctx && rt->dflash) {
         inkling::launch_compact_t_feats_tree(
             rt->d_t_feats, rt->d_t_feats_compact, wp, M, accepted_len, rt->stream);
-        dflash_inject_context(rt->dflash, rt->d_t_feats_compact, accepted_len, pos_base, rt->stream);
+        int drc = dflash_inject_context(rt->dflash, rt->d_t_feats_compact, accepted_len, pos_base, rt->stream);
+        if (drc != 0) return drc;
     }
     if (rt->use_kv12s) {
         if (!rt->d_kv12_any_ovf || !rt->h_kv12_any_ovf) return -20;
@@ -5974,6 +6029,7 @@ static int prefill_chunk_impl(
         if (ckpt_slot < 0 || ckpt_slot >= InklingRuntimeHandle::RT_NUM_PREFIX_CKPTS) return -1;
         if (ckpt_m < 1 || ckpt_m > count || seq_slot != 0 || use_seq_bt != 0) return -1;
         if (!rt->d_sconv_ckpt[ckpt_slot]) return -1;
+        if (rt->use_kv12s && !rt->d_kv12s_spill_ckpt[ckpt_slot]) return -1;
     }
     for (int i = 0; i < count; ++i) {
         if (tokens_host[i] < 0 || tokens_host[i] >= RT_VOCAB_UNPADDED) return -1;
@@ -6131,8 +6187,9 @@ static int prefill_chunk_impl(
         batch_rms_norm_f32_to_bf16_kernel<<<M, 256, 0, rt->stream>>>(pf->d_mixed, rt->final_norm, pf->d_norm_q, M, RT_HIDDEN);
         copy_bf16_to_f32_kernel<<<(M * RT_HIDDEN + 255) / 256, 256, 0, rt->stream>>>(
             pf->d_norm_q, pf->d_t_feats + (size_t)3 * M * RT_HIDDEN, M * RT_HIDDEN);
-        dflash_inject_context_seq_strided(
+        int drc = dflash_inject_context_seq_strided(
             rt->dflash, seq_slot, use_seq_bt ? 1 : 0, pf->d_t_feats, M, M, 0, pos_base, rt->stream);
+        if (drc != 0) return drc;
     }
     if (_prof) pf_prof_dump("PREFILL_CHUNK", M, pos_base);
 
@@ -6426,7 +6483,8 @@ static int pf_run_visit_short_batch(
         if (rc != 0) return rc;
     }
 
-    if (rt->sector_scratch && T >= rt->sector_min_m && T <= rt->sector_max_m &&
+    static const bool sector_pf_enabled = inkling::sector_env_prefill_enabled();
+    if (sector_pf_enabled && rt->sector_scratch && T >= rt->sector_min_m && T <= rt->sector_max_m &&
         (L.is_mxfp8 ? L.sector.has_mxfp8 : L.sector.has_nvfp4)) {
         batch_moe_router_logits_kernel<<<dim3(32, T), 128, 0, rt->stream>>>(
             pf->d_norm_q, L.mlp_gate_w, L.mlp_gate_bias, rt->d_b_router_sig, rt->d_b_router_sel, T);
@@ -7490,7 +7548,8 @@ static int multiseq_spec_run_visit(
         allow_tc_moe = (ev && ev[0] == '1' && ev[1] == '\0') ? 1 : 0;
     }
     int moe_rc = 0;
-    if (rt->sector_scratch && T >= rt->sector_min_m && T <= rt->sector_max_m &&
+    static const bool sector_pf_enabled = inkling::sector_env_prefill_enabled();
+    if (sector_pf_enabled && rt->sector_scratch && T >= rt->sector_min_m && T <= rt->sector_max_m &&
         (L.is_mxfp8 ? L.sector.has_mxfp8 : L.sector.has_nvfp4)) {
         moe_rc = sector_launch_layer(
             rt->sector_scratch, L.sector, L.is_mxfp8, rt->sector_skip, rt->sector_det,

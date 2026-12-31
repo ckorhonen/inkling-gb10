@@ -7,7 +7,7 @@ inline notices identifying their origin and changes.
 
 ## `chafreaky/spark-plug` (`4d9ee1bf400dc39e862aa9e612fa20e869ac15f9`) & Upstream Frankengine (`21e4cc48`)
 
-- **License:** Apache License, Version 2.0
+- **License:** Apache License, Version 2.0 (full text included in `LICENSE-APACHE-2.0`)
 - **Sources:**
   - `https://github.com/chafreaky/spark-plug` (`4d9ee1bf400dc39e862aa9e612fa20e869ac15f9`)
   - Upstream Frankengine (`21e4cc48`, Copyright 2026 Alexintosh and contributors, fngine)
@@ -23,7 +23,8 @@ inline notices identifying their origin and changes.
       to BF16, matched `(h - tanh(bf16(f)) * h) + tanh(bf16(g)) * msg`, unified
       `GateFusedRows` (`G=1` MLP / `G=3` Attn), and added graph-capture-safe
       `cudaFuncSetAttribute` helper.
-    - Enabled by default (`INKLING_PF_GATE_FUSED_CTRL=0` kill-switch).
+    - Default OFF (`INKLING_PF_GATE_FUSED_CTRL=0`, opt-in `=1`) pending exact
+      BF16 controller rounding-boundary parity (see audit finding P0-02).
   - `kernels/sm121/sector_moe_tr32.cuh`, `kernels/sm121/sector_moe_mxfp8_tr32.cuh`
     (from `kernels/sector_moe_tr32.cuh`, `kernels/sector_moe_mxfp8_tr32.cuh`):
     - Guarded `L2::evict_first` / `L2::cache_hint` PTX behind `INKLING_L2_HINTS`
@@ -66,7 +67,7 @@ inline notices identifying their origin and changes.
 
 ## `cfkydev/Inkling-2-Mini-Looped-DFlash2`
 
-- **License:** Apache License, Version 2.0
+- **License:** Apache License, Version 2.0 (full text included in `LICENSE-APACHE-2.0`)
 - **Source:** `https://huggingface.co/cfkydev/Inkling-2-Mini-Looped-DFlash2`
 - **Model configuration & checkpoint contract:** `block_size=16` (1 anchor + 15
   draft slots), 5 `sliding_attention` layers (`window=2048`, `rope_theta=10000`),
