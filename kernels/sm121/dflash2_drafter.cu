@@ -4733,9 +4733,9 @@ __global__ __launch_bounds__(256, 2) void d5_hot_vocab_nvfp4_topk16_batch_stage1
     }
 }
 
-// R249b: Tensor Core m16n8k16 hot-vocab Top-16 stage1 kernel (4 warps/CTA, MD <= MT * 16 <= 32).
+// R249b/R253D: Tensor Core m16n8k16 hot-vocab Top-16 stage1 kernel (4 warps/CTA, MD <= MT * 16 <= 64).
 template <int MT>
-__global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
+__global__ __launch_bounds__(128, (MT >= 4) ? 1 : 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
     const __half* __restrict__ x_h,
     int MD,
     const uint8_t* __restrict__ hot_fp4,
@@ -4749,6 +4749,7 @@ __global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
 ) {
     constexpr int WARPS = 4;
     constexpr int M_MAX = MT * 16;
+    constexpr int ROW_PASSES = (M_MAX + 31) / 32;
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int g = lane >> 2;
@@ -4763,16 +4764,26 @@ __global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
     __shared__ float s_wv[WARPS][M_MAX][D5_SEL_TOPK];
     __shared__ int32_t s_wi[WARPS][M_MAX][D5_SEL_TOPK];
 
-    if (lane < M_MAX) {
-        #pragma unroll
-        for (int s = 0; s < D5_SEL_TOPK; ++s) {
-            s_wv[warp_id][lane][s] = -INFINITY;
-            s_wi[warp_id][lane][s] = INT32_MAX;
+    #pragma unroll
+    for (int rp = 0; rp < ROW_PASSES; ++rp) {
+        int m_init = rp * 32 + lane;
+        if (m_init < M_MAX) {
+            #pragma unroll
+            for (int s = 0; s < D5_SEL_TOPK; ++s) {
+                s_wv[warp_id][m_init][s] = -INFINITY;
+                s_wi[warp_id][m_init][s] = INT32_MAX;
+            }
         }
     }
-    float min_v = -INFINITY;
-    int32_t min_id = INT32_MAX;
-    int min_s = 0;
+    float min_v[ROW_PASSES];
+    int32_t min_id[ROW_PASSES];
+    int min_s[ROW_PASSES];
+    #pragma unroll
+    for (int rp = 0; rp < ROW_PASSES; ++rp) {
+        min_v[rp] = -INFINITY;
+        min_id[rp] = INT32_MAX;
+        min_s[rp] = 0;
+    }
     __syncwarp();
 
     for (int row_base = (blockIdx.x * WARPS + warp_id) * 8; row_base < hot_vocab_n; row_base += stride_rows) {
@@ -4843,28 +4854,31 @@ __global__ __launch_bounds__(128, 2) void d5_hot_vocab_nvfp4_mma_stage1_kernel(
         }
         __syncwarp();
 
-        if (lane < MD) {
-            int m = lane;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                int32_t gid = s_gids[warp_id][j];
-                if (gid == INT32_MAX) continue;
-                float v = s_tile[warp_id][m][j];
-                if (v > min_v || (v == min_v && gid < min_id)) {
-                    s_wv[warp_id][m][min_s] = v;
-                    s_wi[warp_id][m][min_s] = gid;
-                    float nv = s_wv[warp_id][m][0];
-                    int32_t ni = s_wi[warp_id][m][0];
-                    int ns = 0;
-                    #pragma unroll
-                    for (int s = 1; s < D5_SEL_TOPK; ++s) {
-                        float cv = s_wv[warp_id][m][s];
-                        int32_t ci = s_wi[warp_id][m][s];
-                        if (cv < nv || (cv == nv && ci > ni)) {
-                            nv = cv; ni = ci; ns = s;
+        #pragma unroll
+        for (int rp = 0; rp < ROW_PASSES; ++rp) {
+            int m = rp * 32 + lane;
+            if (m < MD) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int32_t gid = s_gids[warp_id][j];
+                    if (gid == INT32_MAX) continue;
+                    float v = s_tile[warp_id][m][j];
+                    if (v > min_v[rp] || (v == min_v[rp] && gid < min_id[rp])) {
+                        s_wv[warp_id][m][min_s[rp]] = v;
+                        s_wi[warp_id][m][min_s[rp]] = gid;
+                        float nv = s_wv[warp_id][m][0];
+                        int32_t ni = s_wi[warp_id][m][0];
+                        int ns = 0;
+                        #pragma unroll
+                        for (int s = 1; s < D5_SEL_TOPK; ++s) {
+                            float cv = s_wv[warp_id][m][s];
+                            int32_t ci = s_wi[warp_id][m][s];
+                            if (cv < nv || (cv == nv && ci > ni)) {
+                                nv = cv; ni = ci; ns = s;
+                            }
                         }
+                        min_v[rp] = nv; min_id[rp] = ni; min_s[rp] = ns;
                     }
-                    min_v = nv; min_id = ni; min_s = ns;
                 }
             }
         }
@@ -5083,22 +5097,35 @@ static void d5_emit_draft_batch_graph_body(
             btile_a.store(btile, std::memory_order_relaxed);
         }
         if (d5_head_mma_enabled() && B >= 2) {
-            for (int m0 = 0; m0 < MD_tot; m0 += 32) {
-                int ch_m = (MD_tot - m0 < 32) ? (MD_tot - m0) : 32;
-                if (ch_m <= 16) {
-                    d5_hot_vocab_nvfp4_mma_stage1_kernel<1><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
-                        df->b_h_draft_h + (size_t)m0 * D5_HIDDEN, ch_m,
-                        df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
-                        df->hot_vocab_n, D5_HIDDEN,
-                        df->b_topk_s1_vals + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK,
-                        df->b_topk_s1_ids + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK);
-                } else {
-                    d5_hot_vocab_nvfp4_mma_stage1_kernel<2><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
-                        df->b_h_draft_h + (size_t)m0 * D5_HIDDEN, ch_m,
-                        df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
-                        df->hot_vocab_n, D5_HIDDEN,
-                        df->b_topk_s1_vals + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK,
-                        df->b_topk_s1_ids + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+            static const bool head_mt4 = []() {
+                const char* ev = getenv("INKLING_D5_HEAD_MT4");
+                return (ev && ev[0] == '1' && ev[1] == '\0');
+            }();
+            if (head_mt4 && MD_tot > 32 && MD_tot <= 64) {
+                d5_hot_vocab_nvfp4_mma_stage1_kernel<4><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
+                    df->b_h_draft_h, MD_tot,
+                    df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+                    df->hot_vocab_n, D5_HIDDEN,
+                    df->b_topk_s1_vals,
+                    df->b_topk_s1_ids);
+            } else {
+                for (int m0 = 0; m0 < MD_tot; m0 += 32) {
+                    int ch_m = (MD_tot - m0 < 32) ? (MD_tot - m0) : 32;
+                    if (ch_m <= 16) {
+                        d5_hot_vocab_nvfp4_mma_stage1_kernel<1><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
+                            df->b_h_draft_h + (size_t)m0 * D5_HIDDEN, ch_m,
+                            df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+                            df->hot_vocab_n, D5_HIDDEN,
+                            df->b_topk_s1_vals + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK,
+                            df->b_topk_s1_ids + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+                    } else {
+                        d5_hot_vocab_nvfp4_mma_stage1_kernel<2><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(
+                            df->b_h_draft_h + (size_t)m0 * D5_HIDDEN, ch_m,
+                            df->hot_fp4, df->hot_fp4_scale, df->hot_fp4_outer, df->hot_to_vocab,
+                            df->hot_vocab_n, D5_HIDDEN,
+                            df->b_topk_s1_vals + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK,
+                            df->b_topk_s1_ids + (size_t)m0 * D5_TOPK_CHUNKS * D5_SEL_TOPK);
+                    }
                 }
             }
         } else if (btile == 4 && B >= 3) {

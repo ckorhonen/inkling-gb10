@@ -3537,6 +3537,350 @@ __global__ __launch_bounds__(1024, 1) void pf_nvfp4_tc_128x256_w2_wl_kernel(
         w2_amax, w2_outer_denom, y_slots);
 }
 
+// R254B: Shared early helpers for ldmatrix.x4 in NVFP4 prefill & FA2.
+__device__ __forceinline__ uint32_t pf_cvta_smem_early(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void pf_ldmatrix_x4_early(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
+) {
+    uint32_t s = pf_cvta_smem_early(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
+}
+
+__device__ __forceinline__ int pf_ldm_swizzle64(int row) {
+    return ((row >> 1) & 3) << 4;
+}
+
+// ---------------------------------------------------------------------------
+// R254B (Astra C2 W2): 512-thread BM=128 x BN=256 x BK=128 ldmatrix.x4 NVFP4 TC MoE
+//   - 4x4 warp grid (32x64 warp tile, 64 FP32 acc/thr), 2 stages, 56,352 B dynamic SMEM.
+//   - Vectorized uint4 epilogue reusing expired SMEM (exact BF16 / FP16 SiTU boundaries).
+//   - Strict lossless: Version A keeps exact FourOverSix (1536) row quantizer unchanged.
+// ---------------------------------------------------------------------------
+template <bool USE_PAL4, bool IS_W13, bool TRANSPOSED_NIB = false>
+__device__ __forceinline__ void pf_nvfp4_tc_128x256_ldm_impl(
+    const uint8_t* __restrict__ x_fp4,
+    const uint8_t* __restrict__ x_sc,
+    const float* __restrict__ x_rscale,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_idx,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w_fp4,
+    const uint8_t* __restrict__ w_scale,
+    const uint8_t* __restrict__ w_pal,
+    const uint8_t* __restrict__ w_nibbles,
+    const uint32_t* __restrict__ w_row_esc_off,
+    const uint16_t* __restrict__ w_esc_pairs,
+    const float* __restrict__ w_amax,
+    float w_outer_denom,
+    __nv_bfloat16* __restrict__ out_buf
+) {
+    constexpr int BM = 128;
+    constexpr int BN = 256;
+    constexpr int BK = 128;
+    constexpr int BKB = 64;
+    constexpr int BKS = 8;
+    constexpr int K_TOTAL = IS_W13 ? PF_HIDDEN : PF_INTER;
+    constexpr int N_TOTAL = IS_W13 ? (2 * PF_INTER) : PF_HIDDEN;
+    constexpr int K_BYTES = K_TOTAL >> 1;
+    constexpr int K_SC = K_TOTAL >> 4;
+    constexpr int NK_STEPS = K_TOTAL / BK; // 18 (W13) or 9 (W2)
+
+    constexpr int OFF_X    = 0;
+    constexpr int OFF_W    = 16384;
+    constexpr int OFF_XS   = 49152;
+    constexpr int OFF_WS   = 51200;
+    constexpr int OFF_IDX  = 55296;
+    constexpr int OFF_RS   = 55808;
+    constexpr int OFF_META = 56320;
+    constexpr int OFF_PAL  = 56336;
+
+    extern __shared__ __align__(16) unsigned char sm[];
+    uint8_t* sx_base = sm + OFF_X;
+    uint8_t* sw_base = sm + OFF_W;
+    uint8_t* sxs_base = sm + OFF_XS;
+    uint8_t* sws_base = sm + OFF_WS;
+    int32_t* s_idx = reinterpret_cast<int32_t*>(sm + OFF_IDX);
+    float* s_x_rs = reinterpret_cast<float*>(sm + OFF_RS);
+    int32_t* s_meta = reinterpret_cast<int32_t*>(sm + OFF_META);
+    uint8_t* s_pal = sm + OFF_PAL;
+
+    const int w_idx = blockIdx.y;
+    if (w_idx >= __ldg(num_tiles)) return;
+
+    uint32_t item = __ldg(worklist + w_idx);
+    int e = static_cast<int>(item >> 16);
+    int mb = static_cast<int>(item & 0xFFFFu) * BM;
+    int off = __ldg(exp_offsets + e);
+    int tile_m = min(BM, __ldg(exp_offsets + e + 1) - off - mb);
+    if (tile_m <= 0) return;
+
+    const int n_base = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = wid >> 2;
+    const int wn = wid & 3;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int q = lane >> 3;
+    const int u = lane & 7;
+
+    if (tid == 0) {
+        s_meta[0] = e;
+        s_meta[1] = off;
+        s_meta[2] = mb;
+        s_meta[3] = tile_m;
+    }
+    if (tid < tile_m) {
+        int id = __ldg(exp_idx + off + mb + tid);
+        s_idx[tid] = id;
+        s_x_rs[tid] = __ldg(x_rscale + (IS_W13 ? id : (off + mb + tid)));
+    }
+    if constexpr (USE_PAL4) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(s_pal) =
+                __ldg(reinterpret_cast<const uint4*>(w_pal + (size_t)e * SCALEPAL4_PALETTE_STRIDE));
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* w_exp = w_fp4 + (size_t)e * N_TOTAL * K_BYTES + (size_t)n_base * K_BYTES;
+    const uint8_t* s_exp = USE_PAL4 ? nullptr : (w_scale + (size_t)e * N_TOTAL * K_SC);
+    const uint8_t* nib_exp = USE_PAL4
+        ? (TRANSPOSED_NIB
+            ? (w_nibbles + (size_t)e * (K_TOTAL >> 7) * (N_TOTAL * 4))
+            : (w_nibbles + (size_t)e * N_TOTAL * (K_TOTAL >> 5)))
+        : nullptr;
+
+    const int copy_r = tid >> 2;        // 0..127
+    const int copy_c = (tid & 3) << 4;  // 0, 16, 32, 48
+    const int sw_x = pf_ldm_swizzle64(copy_r);
+    const int sw_w0 = pf_ldm_swizzle64(copy_r);
+    const int sw_w1 = pf_ldm_swizzle64(copy_r + 128);
+    const bool row_ok = (copy_r < tile_m);
+    const int x_row_id = row_ok ? (IS_W13 ? s_idx[copy_r] : (off + mb + copy_r)) : 0;
+
+    auto issue = [&](int buf, int k_base) {
+        uint8_t* sx = sx_base + buf * (BM * BKB);
+        uint8_t* sw = sw_base + buf * (BN * BKB);
+        uint8_t* sxs = sxs_base + buf * (BM * BKS);
+        uint8_t* sws = sws_base + buf * (BN * BKS);
+        const int kb = k_base >> 1;
+
+        const void* gx = x_fp4 + (size_t)x_row_id * K_BYTES + kb + copy_c;
+        pf_cp_async_16b_zero(sx + copy_r * BKB + (copy_c ^ sw_x), gx, row_ok ? 16 : 0);
+        pf_cp_async_16b_zero(sw + copy_r * BKB + (copy_c ^ sw_w0), w_exp + (size_t)copy_r * K_BYTES + kb + copy_c, 16);
+        pf_cp_async_16b_zero(sw + (copy_r + 128) * BKB + (copy_c ^ sw_w1), w_exp + (size_t)(copy_r + 128) * K_BYTES + kb + copy_c, 16);
+        pf_cp_async_commit();
+
+        if (tid < BM) {
+            if (tid < tile_m) {
+                int rid = IS_W13 ? s_idx[tid] : (off + mb + tid);
+                *reinterpret_cast<uint2*>(sxs + tid * BKS) =
+                    __ldg(reinterpret_cast<const uint2*>(x_sc + (size_t)rid * K_SC + (k_base >> 4)));
+            } else {
+                *reinterpret_cast<uint2*>(sxs + tid * BKS) = make_uint2(0u, 0u);
+            }
+        }
+        if (tid < BN) {
+            *reinterpret_cast<uint2*>(sws + tid * BKS) = pf_load_w_sc8_u2<USE_PAL4, TRANSPOSED_NIB>(
+                s_exp, s_pal, nib_exp, w_row_esc_off, w_esc_pairs,
+                n_base + tid, k_base, N_TOTAL, K_TOTAL, e);
+        }
+    };
+
+    float acc[2][8][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt)
+            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    issue(0, 0);
+    for (int st = 0; st < NK_STEPS; ++st) {
+        int next = st + 1;
+        if (next < NK_STEPS) {
+            issue(next & 1, next * BK);
+            pf_cp_async_wait1();
+        } else {
+            pf_cp_async_wait_all();
+        }
+        __syncthreads();
+        const int buf = st & 1;
+        if (wm * 32 < s_meta[3]) {
+            const uint8_t* sx = sx_base + buf * (BM * BKB);
+            const uint8_t* sw = sw_base + buf * (BN * BKB);
+            const uint8_t* sxs = sxs_base + buf * (BM * BKS);
+            const uint8_t* sws = sws_base + buf * (BN * BKS);
+            #pragma unroll 1
+            for (int ks = 0; ks < 2; ++ks) {
+                const int koff = ks * 32;
+                uint32_t a[2][4], sa[2];
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    int ar = wm * 32 + mt * 16 + u + 8 * (q & 1);
+                    int ac = koff + 16 * (q >> 1);
+                    pf_ldmatrix_x4_early(a[mt][0], a[mt][1], a[mt][2], a[mt][3],
+                                         sx + ar * BKB + (ac ^ pf_ldm_swizzle64(ar)));
+                    int sr = wm * 32 + mt * 16 + g + ((t & 1) << 3);
+                    sa[mt] = *reinterpret_cast<const uint32_t*>(sxs + sr * BKS + ks * 4);
+                }
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    int br = wn * 64 + p * 16 + u + 8 * (q >> 1);
+                    int bc = koff + 16 * (q & 1);
+                    uint32_t b0, b1, b2, b3;
+                    pf_ldmatrix_x4_early(b0, b1, b2, b3,
+                                         sw + br * BKB + (bc ^ pf_ldm_swizzle64(br)));
+                    uint32_t be[2] = {b0, b1};
+                    uint32_t bo[2] = {b2, b3};
+                    uint32_t sbe = *reinterpret_cast<const uint32_t*>(sws + (wn * 64 + (2 * p + 0) * 8 + g) * BKS + ks * 4);
+                    uint32_t sbo = *reinterpret_cast<const uint32_t*>(sws + (wn * 64 + (2 * p + 1) * 8 + g) * BKS + ks * 4);
+                    #pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        pf_mma_m16n8k64_nvfp4_f32(acc[mt][2 * p + 0], a[mt], be, sa[mt], sbe);
+                        pf_mma_m16n8k64_nvfp4_f32(acc[mt][2 * p + 1], a[mt], bo, sa[mt], sbo);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Vectorized uint4 epilogue reusing expired pipeline SMEM (warp_epi = sm + wid * 2048).
+    const int ep_e = s_meta[0];
+    const int ep_off = s_meta[1];
+    const int ep_mb = s_meta[2];
+    const int ep_tm = s_meta[3];
+    if (wm * 32 < ep_tm) {
+        unsigned char* warp_epi = sm + wid * 2048;
+        const float gscale = (w_outer_denom > 0.0f) ? (__ldg(w_amax + ep_e) / w_outer_denom) : 1.0f;
+        if constexpr (IS_W13) {
+            __half* epi_h = reinterpret_cast<__half*>(warp_epi);
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    int rr = mt * 16 + g + 8 * h;
+                    int r = wm * 32 + rr;
+                    float gs = (r < ep_tm) ? (gscale * s_x_rs[r]) : 0.0f;
+                    #pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        int vc = (nt >> 1) ^ ((rr >> 1) & 3);
+                        int j = (nt & 1) * 4 + t;
+                        __half v = (r < ep_tm)
+                            ? __float2half(pf_situ_softcap(acc[mt][nt][2 * h] * gs, acc[mt][nt][2 * h + 1] * gs))
+                            : __float2half(0.0f);
+                        epi_h[rr * 32 + vc * 8 + j] = v;
+                    }
+                }
+            }
+            __syncwarp();
+            __half* inter_h = reinterpret_cast<__half*>(out_buf);
+            #pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                int rr = 8 * iter + (lane >> 2);
+                int v = lane & 3;
+                int r = wm * 32 + rr;
+                if (r < ep_tm) {
+                    int physical = v ^ ((rr >> 1) & 3);
+                    int col = blockIdx.x * 128 + wn * 32 + v * 8;
+                    uint4 data = *reinterpret_cast<const uint4*>(epi_h + rr * 32 + physical * 8);
+                    *reinterpret_cast<uint4*>(inter_h + (size_t)(ep_off + ep_mb + r) * PF_INTER + col) = data;
+                }
+            }
+        } else {
+            uint32_t* epi_u32 = reinterpret_cast<uint32_t*>(warp_epi);
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    int rr = g + 8 * h;
+                    int r = wm * 32 + mt * 16 + rr;
+                    float gs = (r < ep_tm) ? (gscale * s_x_rs[r]) : 0.0f;
+                    #pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        int chunk = nt ^ (rr & 7);
+                        uint32_t packed = (r < ep_tm)
+                            ? pf_pack_bf16x2(acc[mt][nt][2 * h] * gs, acc[mt][nt][2 * h + 1] * gs)
+                            : 0u;
+                        epi_u32[rr * 32 + chunk * 4 + t] = packed;
+                    }
+                }
+                __syncwarp();
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int rr = 4 * j + (lane >> 3);
+                    int v = lane & 7;
+                    int r = wm * 32 + mt * 16 + rr;
+                    if (r < ep_tm) {
+                        uint4 data = reinterpret_cast<const uint4*>(warp_epi)[rr * 8 + (v ^ (rr & 7))];
+                        int col = blockIdx.x * 256 + wn * 64 + v * 8;
+                        *reinterpret_cast<uint4*>(out_buf + (size_t)s_idx[r] * PF_HIDDEN + col) = data;
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false>
+__global__ __launch_bounds__(512, 1) void pf_nvfp4_tc_128x256_ldm_w13_wl_kernel(
+    const uint8_t* __restrict__ x_fp4,
+    const uint8_t* __restrict__ x_sc,
+    const float* __restrict__ x_rscale,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_tokens,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w13_fp4,
+    const uint8_t* __restrict__ w13_scale,
+    const uint8_t* __restrict__ w13_pal,
+    const uint8_t* __restrict__ w13_nibbles,
+    const uint32_t* __restrict__ w13_row_esc_off,
+    const uint16_t* __restrict__ w13_esc_pairs,
+    const float* __restrict__ w13_amax,
+    float w13_outer_denom,
+    __nv_bfloat16* __restrict__ inter_sorted
+) {
+    pf_nvfp4_tc_128x256_ldm_impl<USE_PAL4, true, TRANSPOSED_NIB>(
+        x_fp4, x_sc, x_rscale, exp_offsets, exp_tokens, worklist, num_tiles,
+        w13_fp4, w13_scale, w13_pal, w13_nibbles, w13_row_esc_off, w13_esc_pairs,
+        w13_amax, w13_outer_denom, inter_sorted);
+}
+
+template <bool USE_PAL4, bool TRANSPOSED_NIB = false>
+__global__ __launch_bounds__(512, 1) void pf_nvfp4_tc_128x256_ldm_w2_wl_kernel(
+    const uint8_t* __restrict__ inter_fp4,
+    const uint8_t* __restrict__ inter_sc,
+    const float* __restrict__ inter_rscale,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ exp_slots,
+    const uint32_t* __restrict__ worklist,
+    const int32_t* __restrict__ num_tiles,
+    const uint8_t* __restrict__ w2_fp4,
+    const uint8_t* __restrict__ w2_scale,
+    const uint8_t* __restrict__ w2_pal,
+    const uint8_t* __restrict__ w2_nibbles,
+    const uint32_t* __restrict__ w2_row_esc_off,
+    const uint16_t* __restrict__ w2_esc_pairs,
+    const float* __restrict__ w2_amax,
+    float w2_outer_denom,
+    __nv_bfloat16* __restrict__ y_slots
+) {
+    pf_nvfp4_tc_128x256_ldm_impl<USE_PAL4, false, TRANSPOSED_NIB>(
+        inter_fp4, inter_sc, inter_rscale, exp_offsets, exp_slots, worklist, num_tiles,
+        w2_fp4, w2_scale, w2_pal, w2_nibbles, w2_row_esc_off, w2_esc_pairs,
+        w2_amax, w2_outer_denom, y_slots);
+}
+
 // R228: MXFP8 BM=128, BN=128, BK=64, 3-stage dynamic SMEM (50.0 KiB), 512 thr (16w), 98.2 TFLOPS standalone
 template <bool IS_W13>
 __device__ __forceinline__ void pf_mxfp8_tc_128x128x64_wl_impl(
@@ -3950,6 +4294,34 @@ int pf_run_moe_layer_pal4(
                            (is_mxfp8 ? (fp8_tc && pf->d_x_fp8 && pf->d_inter_fp8 && fp8_st > 0)
                                      : (fp4_tc && pf->d_x_fp4 && pf->d_inter_fp4));
         const bool use_bn256 = (!is_mxfp8) && bm128 && (use_bn256_env != 0) && (bn256_st > 0);
+        // R254B: 512-thread BM=128xBN=256xBK=128 ldmatrix.x4 (1=W2, 2=W13, 3=both).
+        static std::atomic<int> bn256_ldm_a{-1};
+        int ldm_mode = bn256_ldm_a.load(std::memory_order_relaxed);
+        if (ldm_mode < 0) {
+            const char* ev = getenv("INKLING_PF_NVFP4_BN256_LDM");
+            int mv = (ev && ev[0]) ? atoi(ev) : 0;
+            ldm_mode = (mv >= 1 && mv <= 3) ? mv : 0;
+            bn256_ldm_a.store(ldm_mode, std::memory_order_relaxed);
+        }
+        constexpr size_t kNvfp4Bn256LdmSmem = 56352;
+        static std::atomic<int> bn256_ldm_attr_state{0};
+        int ldm_st = bn256_ldm_attr_state.load(std::memory_order_acquire);
+        if (!is_mxfp8 && fp4_tc && ldm_mode > 0 && M > 1024 && pf->d_x_fp4 && pf->d_inter_fp4 && ldm_st == 0) {
+            cudaError_t e1 = cudaFuncSetAttribute(pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kNvfp4Bn256LdmSmem));
+            cudaError_t e2 = cudaFuncSetAttribute(pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<true, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kNvfp4Bn256LdmSmem));
+            cudaError_t e3 = cudaFuncSetAttribute(pf_nvfp4_tc_128x256_ldm_w2_wl_kernel<true, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kNvfp4Bn256LdmSmem));
+            cudaError_t e4 = cudaFuncSetAttribute(pf_nvfp4_tc_128x256_ldm_w2_wl_kernel<true, true>,   cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kNvfp4Bn256LdmSmem));
+            cudaError_t e5 = cudaFuncSetAttribute(pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kNvfp4Bn256LdmSmem));
+            cudaError_t e6 = cudaFuncSetAttribute(pf_nvfp4_tc_128x256_ldm_w2_wl_kernel<false, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kNvfp4Bn256LdmSmem));
+            ldm_st = (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess && e4 == cudaSuccess && e5 == cudaSuccess && e6 == cudaSuccess) ? 1 : -1;
+            if (ldm_st < 0) {
+                fprintf(stderr, "[WARN] pf_nvfp4_tc_128x256_ldm cudaFuncSetAttribute failed; falling back to BN128\n");
+                cudaGetLastError();
+            }
+            bn256_ldm_attr_state.store(ldm_st, std::memory_order_release);
+        }
+        const bool use_ldm_w2  = (!is_mxfp8) && bm128 && (ldm_st > 0) && ((ldm_mode & 1) != 0);
+        const bool use_ldm_w13 = (!is_mxfp8) && bm128 && (ldm_st > 0) && ((ldm_mode & 2) != 0);
         const int wl_bm = bm128 ? 128 : PF_BIG_BM;
         const int max_tiles = (n_pairs < (n_pairs / wl_bm + PF_NUM_EXPERTS))
             ? n_pairs : (n_pairs / wl_bm + PF_NUM_EXPERTS);
@@ -4123,7 +4495,19 @@ int pf_run_moe_layer_pal4(
                     } else {
                     {
                         ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W13);
-                        if (use_bn256) {
+                        if (use_ldm_w13 && do_w13_t) {
+                            pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<true, true><<<g_w13_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
+                                pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles_t, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
+                                w13_amax, w13_outer_denom, pf->d_inter_sorted);
+                        } else if (use_ldm_w13) {
+                            pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<true, false><<<g_w13_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
+                                pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
+                                w13_amax, w13_outer_denom, pf->d_inter_sorted);
+                        } else if (use_bn256) {
                             pf_nvfp4_tc_128x256_w13_wl_kernel<true><<<g_w13_256, 1024, kNvfp4Bn256Smem, stream>>>(
                                 pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
                                 pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
@@ -4167,7 +4551,19 @@ int pf_run_moe_layer_pal4(
                     }
                     {
                         ScopedEventTimer _t(_prof, stream, PFP_MOE_FP4_W2);
-                        if (use_bn256) {
+                        if (use_ldm_w2 && do_w2_t) {
+                            pf_nvfp4_tc_128x256_ldm_w2_wl_kernel<true, true><<<g_w2_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
+                                pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles_t, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                w2_amax, w2_outer_denom, pf->d_y_slots);
+                        } else if (use_ldm_w2) {
+                            pf_nvfp4_tc_128x256_ldm_w2_wl_kernel<true, false><<<g_w2_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
+                                pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
+                                pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                w2_fp4, nullptr, w2_pal4->d_pal, w2_pal4->d_nibbles, w2_pal4->d_row_esc_off, w2_pal4->d_esc_pairs,
+                                w2_amax, w2_outer_denom, pf->d_y_slots);
+                        } else if (use_bn256) {
                             pf_nvfp4_tc_128x256_w2_wl_kernel<true><<<g_w2_256, 1024, kNvfp4Bn256Smem, stream>>>(
                                 pf->d_inter_fp4, pf->d_inter_sc, pf->d_inter_rscale,
                                 pf->d_exp_offsets, pf->d_exp_slots, pf->d_moe_worklist, pf->d_moe_num_tiles,
