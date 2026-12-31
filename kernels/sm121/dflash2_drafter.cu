@@ -5099,7 +5099,7 @@ static void d5_emit_draft_batch_graph_body(
         if (d5_head_mma_enabled() && B >= 2) {
             static const bool head_mt4 = []() {
                 const char* ev = getenv("INKLING_D5_HEAD_MT4");
-                return (ev && ev[0] == '1' && ev[1] == '\0');
+                return !(ev && ev[0] == '0' && ev[1] == '\0');
             }();
             if (head_mt4 && MD_tot > 32 && MD_tot <= 64) {
                 d5_hot_vocab_nvfp4_mma_stage1_kernel<4><<<D5_TOPK_CHUNKS, 128, 0, stream>>>(

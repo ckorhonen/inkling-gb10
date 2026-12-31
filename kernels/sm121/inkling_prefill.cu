@@ -4598,7 +4598,7 @@ int pf_run_moe_layer_pal4(
         int fp8_w13_fuse = use_fp8_w13_fuse.load(std::memory_order_relaxed);
         if (fp8_w13_fuse < 0) {
             const char* ev = getenv("INKLING_PF_MXFP8_W13_FUSE");
-            fp8_w13_fuse = (ev && ev[0] == '1' && ev[1] == '\0') ? 1 : 0;
+            fp8_w13_fuse = (ev && ev[0] == '0' && ev[1] == '\0') ? 0 : 1;
             use_fp8_w13_fuse.store(fp8_w13_fuse, std::memory_order_relaxed);
         }
         static std::atomic<int> fp8_fuse_attr_state{0};
@@ -4646,7 +4646,7 @@ int pf_run_moe_layer_pal4(
         int ldm_mode = bn256_ldm_a.load(std::memory_order_relaxed);
         if (ldm_mode < 0) {
             const char* ev = getenv("INKLING_PF_NVFP4_BN256_LDM");
-            int mv = (ev && ev[0]) ? atoi(ev) : 0;
+            int mv = (ev && ev[0]) ? atoi(ev) : 2;
             ldm_mode = (mv >= 1 && mv <= 3) ? mv : 0;
             bn256_ldm_a.store(ldm_mode, std::memory_order_relaxed);
         }
@@ -4673,7 +4673,7 @@ int pf_run_moe_layer_pal4(
         int w2_128_ldm_env = w2_128_ldm_a.load(std::memory_order_relaxed);
         if (w2_128_ldm_env < 0) {
             const char* ev = getenv("INKLING_PF_NVFP4_W2_128_LDM");
-            w2_128_ldm_env = (ev && ev[0] == '1' && ev[1] == '\0') ? 1 : 0;
+            w2_128_ldm_env = (ev && ev[0] == '0' && ev[1] == '\0') ? 0 : 1;
             w2_128_ldm_a.store(w2_128_ldm_env, std::memory_order_relaxed);
         }
         const bool use_w2_128_ldm = (!is_mxfp8) && bm128 && (w2_128_ldm_env != 0) && !use_ldm_w2;
@@ -7260,7 +7260,7 @@ static void pf_fa2_ensure_smem() {
 static bool pf_fa2_swa_rel_stage_enabled() {
     static const bool en = []() {
         const char* env = getenv("INKLING_PF_FA2_SWA_REL_STAGE");
-        return (env && env[0] == '1' && env[1] == '\0');
+        return !(env && env[0] == '0' && env[1] == '\0');
     }();
     return en;
 }

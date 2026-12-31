@@ -1308,11 +1308,11 @@ inline void launch_nvfp4_moe_r4_h2(
     }();
     static const bool t32_mb2 = []() {
         const char* ev = getenv("INKLING_MOE_T32_MB2");
-        return (ev && ev[0] == '1' && ev[1] == '\0');
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
     }();
     static const bool solo_g68_mb2 = []() {
         const char* ev = getenv("INKLING_MOE_SOLO_G68_MB2");
-        return (ev && ev[0] == '1' && ev[1] == '\0');
+        return !(ev && ev[0] == '0' && ev[1] == '\0');
     }();
     if (M == 1) {
         launch_pair(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});

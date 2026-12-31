@@ -336,11 +336,19 @@ fn ms_spec_draft_k_info_with(
         5usize
     } else if batch_size <= 4 {
         3usize
-    } else if batch_size == 5 || batch_size > 8 {
+    } else if batch_size > 8 {
         if shared16 > 0 && adaptive { 7usize } else { 0usize }
+    } else if batch_size == 5 {
+        if shared16 > 0 && adaptive {
+            7usize
+        } else if budget_c68 == 0 && adaptive {
+            7usize
+        } else {
+            0usize
+        }
     } else if budget_c68 > 0 && adaptive {
         3usize
-    } else if shared16 > 0 && adaptive {
+    } else if adaptive {
         7usize
     } else {
         0usize
@@ -401,7 +409,12 @@ const MS_DP_R253D: usize = 4;
 
 fn ms_r253d_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("INKLING_MS_VERIFY_CURVE").as_deref() == Ok("r253d"))
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("INKLING_MS_VERIFY_CURVE").ok().as_deref(),
+            Some("legacy" | "r253" | "0")
+        )
+    })
 }
 
 fn ms_r253d_floor() -> usize {
@@ -415,13 +428,13 @@ fn ms_r253d_floor() -> usize {
     })
 }
 
-/// R255: Opt-in zero-allocation cooldown policy for short C6-C8 (`legacy` = 2->3, `4_1` = 4->1, `off` = disabled).
+/// R255: Zero-allocation cooldown policy for short C6-C8 (default: `4_1`; overrides: `legacy`=2->3, `off`=disabled).
 fn ms_zero_alloc_cd_mode() -> usize {
     static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("INKLING_MS_ZERO_ALLOC_CD").ok().as_deref() {
-        Some("4_1") => 1,
+        Some("legacy" | "2_3" | "0") => 0,
         Some("off") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -5158,5 +5171,13 @@ mod tests {
         assert_eq!(super::ms_spec_draft_k_info_with(8, none4, 0, 32, true), (3, false));
         assert_eq!(super::ms_spec_draft_k_info_with(9, none4, 0, 32, true), (0, false));
         assert_eq!(super::ms_spec_draft_k_info_with(6, none4, 0, 32, false), (0, false));
+        // Promoted defaults (budget_c68=0, shared16=0, adaptive=true): K=7 for B=5..=8, explicit 0 kill-switch respected.
+        assert_eq!(super::ms_spec_draft_k_info_with(5, none4, 0, 0, true), (7, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(6, none4, 0, 0, true), (7, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(8, none4, 0, 0, true), (7, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(9, none4, 0, 0, true), (0, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(6, none4, 0, 0, false), (0, false));
+        assert_eq!(super::ms_spec_draft_k_info_with(6, [None, None, Some(0), None], 0, 0, true), (0, true));
+        assert_eq!(super::ms_spec_draft_k_info_with(8, [None, None, None, Some(0)], 0, 0, true), (0, true));
     }
 }

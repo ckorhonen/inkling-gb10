@@ -104,7 +104,11 @@ fn main() {
 
     if !to_build.is_empty() {
         // Invalidate fingerprint BEFORE compiling so a failed A->B->A arch switch cannot poison cache.
-        let _ = std::fs::remove_file(&arch_stamp);
+        if let Err(e) = std::fs::remove_file(&arch_stamp) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                panic!("failed to remove stale arch stamp {:?}: {}", arch_stamp, e);
+            }
+        }
         let gencode = format!("arch=compute_{},code={}", arch.trim_start_matches("sm_"), arch);
         let max_jobs = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))

@@ -158,7 +158,7 @@ fn spec_min_p1_env() -> f64 {
         std::env::var("INKLING_SPEC_MIN_P1")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(0.30)
+            .unwrap_or(0.20)
             .clamp(0.0, 0.95)
     })
 }
@@ -386,9 +386,13 @@ fn sam_record_enabled() -> bool {
 fn sam_match_depth_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("INKLING_SAM_MATCH_DEPTH")
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false)
+        !matches!(
+            std::env::var("INKLING_SAM_MATCH_DEPTH")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
     })
 }
 
@@ -3316,7 +3320,7 @@ impl InklingEngineRuntime {
                 if enable_ddtree {
                     None
                 } else {
-                    Some(2.0)
+                    Some(2.3)
                 }
             }
         };

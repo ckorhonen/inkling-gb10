@@ -4725,7 +4725,7 @@ static int pf_ctrl_mlp_window_rows() {
 static bool pf_fused_moe_sconv4_enabled() {
     static const bool en = []() {
         const char* env = getenv("INKLING_PF_FUSED_MOE_SCONV4");
-        return (env && env[0] == '1' && env[1] == '\0');
+        return !(env && env[0] == '0' && env[1] == '\0');
     }();
     return en;
 }
@@ -4733,10 +4733,11 @@ static bool pf_fused_moe_sconv4_enabled() {
 static int pf_ctrl_graph_mode() {
     static const int m = []() {
         const char* env = getenv("INKLING_PF_CTRL_GRAPH");
-        if (!env || !env[0]) return 0;
+        if (!env || !env[0]) return 2;
+        if (env[0] == '0' && env[1] == '\0') return 0;
         if (env[0] == '1' && env[1] == '\0') return 1;
         if (env[0] == '2' && env[1] == '\0') return 2;
-        return 0;
+        return 2;
     }();
     return m;
 }
@@ -4752,7 +4753,7 @@ static bool pf_ctrl_fuse_in_enabled() {
 static bool pf_cublaslt_enabled() {
     static const bool en = []() {
         const char* env = getenv("INKLING_PF_CUBLASLT");
-        return (env && env[0] == '1' && env[1] == '\0');
+        return !(env && env[0] == '0' && env[1] == '\0');
     }();
     return en;
 }
@@ -4826,7 +4827,7 @@ static int pf_cublas_gemm_bf16_opt(
 static bool pf_bank_alias_enabled() {
     static const bool en = []() {
         const char* env = getenv("INKLING_PF_BANK_ALIAS");
-        return (env && env[0] == '1' && env[1] == '\0');
+        return !(env && env[0] == '0' && env[1] == '\0');
     }();
     return en;
 }
