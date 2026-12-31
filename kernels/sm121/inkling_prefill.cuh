@@ -158,7 +158,8 @@ int pf_run_moe_layer_pal4(
     float w2_outer_denom,
     __nv_bfloat16* moe_out_bf16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool defer_reduce = false
 );
 
 // R213: Lightweight CUDA-Graph-safe pre-allocated scratchpad for Grouped TC MoE (M <= 256).
@@ -243,6 +244,12 @@ void launch_pf_sconv4_residual_add_parallel(
     const __nv_bfloat16* cur, const __nv_bfloat16* w_stat, const float* dyn_taps,
     float* state, float* res_cur_f32, int add_a,
     int M, int C, int n_heads, float inv_sqrt_scale, cudaStream_t stream);
+
+void launch_pf_fused_moe_reduce_sconv4_res(
+    const __nv_bfloat16* y_slots, const float* top8_w,
+    const __nv_bfloat16* w_stat, float* state,
+    __nv_bfloat16* tail_bf16, float* res_cur_f32,
+    int M, float inv_sqrt_scale, cudaStream_t stream);
 
 // R227 Milestone C: Single-pass register-cached multi-Q DepthMix + fused Loop-Control RMSNorm
 bool pf_legacy_dm_ctrl_enabled();

@@ -4680,6 +4680,27 @@ static int pf_ctrl_window_rows() {
     return w;
 }
 
+static int pf_ctrl_mlp_window_rows() {
+    static const int w = []() {
+        const char* env = getenv("INKLING_PF_CTRL_MLP_WINDOW");
+        if (!env || !env[0]) return -1; // default: 2 * pf_ctrl_window_rows()
+        char* end = nullptr;
+        long v = strtol(env, &end, 10);
+        if (end == env || *end != '\0') return -1;
+        if (v <= 0) return 0; // 0 = full-chunk MLP window (explicit msg-3 regen!)
+        return (v >= 32 && v <= 8192) ? static_cast<int>(v) : -1;
+    }();
+    return w;
+}
+
+static bool pf_fused_moe_sconv4_enabled() {
+    static const bool en = []() {
+        const char* env = getenv("INKLING_PF_FUSED_MOE_SCONV4");
+        return (env && env[0] == '1' && env[1] == '\0');
+    }();
+    return en;
+}
+
 static int pf_ctrl_graph_mode() {
     static const int m = []() {
         const char* env = getenv("INKLING_PF_CTRL_GRAPH");
@@ -5162,8 +5183,9 @@ static int pf_run_visit(
             }
         } else {
             const int ctrl_win = pf_ctrl_window_rows();
-            const int mlp_win = ctrl_win * 2;
-            if (ctrl_win > 0 && pass_bank_n >= 0 && pass_bank_n <= 4 && num_blocks <= 8 &&
+            const int mlp_override = pf_ctrl_mlp_window_rows();
+            const int mlp_win = (mlp_override == 0) ? M : ((mlp_override > 0) ? mlp_override : (ctrl_win * 2));
+            if (ctrl_win > 0 && mlp_win > 0 && pass_bank_n >= 0 && pass_bank_n <= 4 && num_blocks <= 8 &&
                 !(ls && ls->loaded) && L.ctrl_down[3] && L.ctrl_fg[3] &&
                 pf->d_ctrl_in && pf->d_ctrl_mid && pf->d_ctrl_fg && !pf_legacy_dm_ctrl_enabled()) {
                 rc = pf_run_ctrl_window_maybe_graphed(
@@ -5204,19 +5226,30 @@ static int pf_run_visit(
         }
     }
 
+    const bool fuse_post = pf_fused_moe_sconv4_enabled() &&
+                           M >= 128 && M <= PF_MAX && RT_HIDDEN == 2304 &&
+                           pf->d_y_slots && pf->d_top8_w && pf->d_moe_out && pf->d_cur &&
+                           L.mlp_sconv && st_visit;
     rc = pf_run_moe_layer_pal4(
         rt->cublas, pf, pf->d_norm_q,
         L.mlp_gate_w, L.mlp_gate_bias, L.is_mxfp8,
         L.w13_fp4, L.w13_scale, L.has_pal4 ? &L.w13_pal4 : nullptr, L.w13_amax, L.w13_outer_denom,
         L.w2_fp4, L.w2_scale, L.has_pal4 ? &L.w2_pal4 : nullptr, L.w2_amax, L.w2_outer_denom,
-        pf->d_moe_out, M, rt->stream);
+        pf->d_moe_out, M, rt->stream, fuse_post);
     if (rc != 0) return rc;
 
     {
         RtScopedEv _t(_prof, rt->stream, PFP_POST_MLP_SCONV);
-        launch_pf_sconv4_residual_add_parallel(
-            pf->d_moe_out, L.mlp_sconv, nullptr, st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3,
-            pf->d_cur, 1, M, RT_HIDDEN, 1, inv_s5, rt->stream);
+        if (fuse_post) {
+            launch_pf_fused_moe_reduce_sconv4_res(
+                pf->d_y_slots, pf->d_top8_w, L.mlp_sconv,
+                st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3,
+                pf->d_moe_out, pf->d_cur, M, inv_s5, rt->stream);
+        } else {
+            launch_pf_sconv4_residual_add_parallel(
+                pf->d_moe_out, L.mlp_sconv, nullptr, st_visit + (2 * RT_KV_DIM + RT_HIDDEN) * 3,
+                pf->d_cur, 1, M, RT_HIDDEN, 1, inv_s5, rt->stream);
+        }
     }
     return 0;
 }

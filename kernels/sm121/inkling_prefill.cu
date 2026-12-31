@@ -1410,6 +1410,114 @@ __global__ void pf_reduce_slots_to_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// R254A (Astra C2 W2): 128x128 strip fused moe_reduce + sconv4 + residual add
+//   - Preserves BF16 boundary 1 (post-rank-0..7 weighted reduce) AND BF16 boundary 2
+//     (post (x3+y)*inv_s5 before FP32 residual add).
+//   - Writes only last min(M, 3) rows (guarded r >= 3) into tail_bf16 for race-free state update.
+//   - SMEM = 131*128*2 (z) + 131*8*4 (sw) = 37,728 bytes.
+// ---------------------------------------------------------------------------
+__global__ void pf_fused_moe_reduce_sconv4_res_kernel(
+    const __nv_bfloat16* __restrict__ y_slots, // [M * 8, 2304]
+    const float* __restrict__ top8_w,          // [M, 8]
+    const __nv_bfloat16* __restrict__ w_stat,  // [2304, 4]
+    const float* __restrict__ state,           // [2304, 3]
+    __nv_bfloat16* __restrict__ tail_bf16,     // [M, 2304] (only last 3 rows written)
+    float* __restrict__ res_cur_f32,           // [M, 2304]
+    int M,
+    float inv_s5
+) {
+    __shared__ __align__(16) __nv_bfloat16 z[131][128];
+    __shared__ float sw[131][8];
+
+    const int c0 = blockIdx.x * 128;
+    const int m0 = blockIdx.y * 128;
+    const int rows = min(128, M - m0);
+    if (rows <= 0) return;
+
+    // Load top-8 weights for rows [m0-3, m0+rows)
+    for (int idx = threadIdx.x; idx < 131 * 8; idx += 256) {
+        int r = idx >> 3;
+        int k = idx & 7;
+        int m = m0 + r - 3;
+        sw[r][k] = (m >= 0 && m < M) ? __ldg(top8_w + (size_t)m * PF_TOP_K + k) : 0.0f;
+    }
+    __syncthreads();
+
+    // Phase A: Deterministic rank 0..7 FP32 weighted reduce -> BF16 boundary 1 in SMEM z[][]
+    {
+        const int total_vecs = (rows + 3) * 16; // 16 uint4s (8 bf16 each) = 128 channels
+        for (int task = threadIdx.x; task < total_vecs; task += 256) {
+            int r = task >> 4;
+            int v = task & 15;
+            int m = m0 + r - 3;
+            if (m < 0 || m >= M) continue;
+            int c = c0 + v * 8;
+            float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int k = 0; k < PF_TOP_K; ++k) {
+                uint4 bits = __ldg(reinterpret_cast<const uint4*>(
+                    y_slots + ((size_t)m * PF_TOP_K + k) * PF_HIDDEN + c));
+                const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&bits);
+                float wk = sw[r][k];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f = __bfloat1622float2(p[j]);
+                    a[2 * j]     = fmaf(f.x, wk, a[2 * j]);
+                    a[2 * j + 1] = fmaf(f.y, wk, a[2 * j + 1]);
+                }
+            }
+            alignas(16) __nv_bfloat162 out2[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                out2[j] = __floats2bfloat162_rn(a[2 * j], a[2 * j + 1]);
+            }
+            uint4 packed = *reinterpret_cast<const uint4*>(out2);
+            *reinterpret_cast<uint4*>(&z[r][v * 8]) = packed;
+            if (r >= 3 && m >= M - 3) {
+                *reinterpret_cast<uint4*>(tail_bf16 + (size_t)m * PF_HIDDEN + c) = packed;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Phase B: Causal 4-tap depthwise conv -> BF16 boundary 2 -> FP32 residual add
+    {
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int begin = warp * 16;
+        const int end = min(rows, begin + 16);
+        if (begin >= end) return;
+        const int ch_base = c0 + lane * 4;
+        float w0[4], w1[4], w2[4], w3[4], h0[4], h1[4], h2[4];
+        const int gm = m0 + begin;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int ch = ch_base + j;
+            w0[j] = __bfloat162float(__ldg(w_stat + ch * 4 + 0));
+            w1[j] = __bfloat162float(__ldg(w_stat + ch * 4 + 1));
+            w2[j] = __bfloat162float(__ldg(w_stat + ch * 4 + 2));
+            w3[j] = __bfloat162float(__ldg(w_stat + ch * 4 + 3));
+            h0[j] = (gm >= 3) ? __bfloat162float(z[begin + 0][lane * 4 + j]) : __ldg(state + ch * 3 + gm);
+            h1[j] = (gm >= 2) ? __bfloat162float(z[begin + 1][lane * 4 + j]) : __ldg(state + ch * 3 + gm + 1);
+            h2[j] = (gm >= 1) ? __bfloat162float(z[begin + 2][lane * 4 + j]) : __ldg(state + ch * 3 + 2);
+        }
+        for (int r = begin; r < end; ++r) {
+            size_t row_off = (size_t)(m0 + r) * PF_HIDDEN + ch_base;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float x3 = __bfloat162float(z[r + 3][lane * 4 + j]);
+                float y = h0[j] * w0[j] + h1[j] * w1[j] + h2[j] * w2[j] + x3 * w3[j];
+                float rounded = __bfloat162float(__float2bfloat16((x3 + y) * inv_s5));
+                res_cur_f32[row_off + j] = res_cur_f32[row_off + j] + rounded;
+                h0[j] = h1[j];
+                h1[j] = h2[j];
+                h2[j] = x3;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // R220: GPU LPT Flat Worklist directly on BN=128 (BM=64, BN=128, BK=64)
 //   - Keeps optimal BN=128 X-reuse (2x less s_x traffic, 18 N-tiles, 27.3 KiB SMEM).
 //   - Eliminates serial m_base tail-SM stragglers & empty expert CTAs via bitonic LPT sort.
@@ -3746,7 +3854,8 @@ int pf_run_moe_layer_pal4(
     float w2_outer_denom,
     __nv_bfloat16* moe_out_bf16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool defer_reduce
 ) {
     // 1. Router GEMM (cuBLAS BF16->FP32 Tensor Cores)
     const bool _prof = pf_prof_enabled();
@@ -4216,7 +4325,7 @@ int pf_run_moe_layer_pal4(
     }
 
     // 4. Deterministic k=0..7 FP32 weighted reduce directly into moe_out_bf16 (zero atomics!)
-    {
+    if (!defer_reduce) {
         ScopedEventTimer _t(_prof, stream, PFP_MOE_REDUCE);
         pf_reduce_slots_to_bf16_kernel<<<M, PF_HIDDEN / 8, 0, stream>>>(
             pf->d_y_slots, pf->d_top8_w, moe_out_bf16, M);
@@ -5709,7 +5818,7 @@ __device__ __forceinline__ float pf_ex2f(float x) {
     return r;
 }
 
-template <bool IS_SWA, bool SKIP_ONE = false, bool FORCE_FAR = false>
+template <bool IS_SWA, bool SKIP_ONE = false, bool FORCE_FAR = false, bool SWA_INTERIOR = false>
 __device__ __forceinline__ void pf_fa2_compute_tile_tc(
     const uint32_t (&q_reg)[8][4],
     const __nv_bfloat16 (*s_k)[PF_FA2_STRIDE],
@@ -5782,6 +5891,63 @@ __device__ __forceinline__ void pf_fa2_compute_tile_tc(
                     s_acc[c][2 + j] = sc1;
                     tile_m0 = fmaxf(tile_m0, sc0);
                     tile_m1 = fmaxf(tile_m1, sc1);
+                }
+            }
+        } else if constexpr (IS_SWA && SWA_INTERIOR) {
+            const int qa = pos_base + m_base;
+            const int qb = pos_base + min(M - 1, m_base + 15);
+            const bool is_int = (m_base + 15 < M) && (sub_len == 32)
+                             && (sub_t_base >= qb - 1023)
+                             && (sub_t_base + 31 <= qa);
+            const __nv_bfloat16* r_row0 = s_r[m0_local][gqa_idx];
+            const __nv_bfloat16* r_row1 = s_r[m1_local][gqa_idx];
+            if (is_int) {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        int ti = c * 8 + t * 2 + j;
+                        int pos = sub_t_base + ti;
+                        int d0 = cur_pos0 - pos;
+                        int d1 = cur_pos1 - pos;
+                        float rb0 = pf_fa_rel_dot16(r_row0, rel_proj_t + (size_t)d0 * 16) * LOG2E + neg_sink0_log2;
+                        float rb1 = pf_fa_rel_dot16(r_row1, rel_proj_t + (size_t)d1 * 16) * LOG2E + neg_sink1_log2;
+                        float sc0 = fmaf(s_acc[c][j], inv_sqrt_d_log2, rb0);
+                        float sc1 = fmaf(s_acc[c][2 + j], inv_sqrt_d_log2, rb1);
+                        s_acc[c][j] = sc0;
+                        s_acc[c][2 + j] = sc1;
+                        tile_m0 = fmaxf(tile_m0, sc0);
+                        tile_m1 = fmaxf(tile_m1, sc1);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        int ti = c * 8 + t * 2 + j;
+                        int pos = sub_t_base + ti;
+                        int d0 = cur_pos0 - pos;
+                        int d1 = cur_pos1 - pos;
+                        bool v0 = (ti < sub_len) && (m0 < M) && (d0 >= 0) && (d0 < 1024);
+                        bool v1 = (ti < sub_len) && (m1 < M) && (d1 >= 0) && (d1 < 1024);
+                        if (v0) {
+                            float rb0 = pf_fa_rel_dot16(r_row0, rel_proj_t + (size_t)d0 * 16) * LOG2E + neg_sink0_log2;
+                            float sc = fmaf(s_acc[c][j], inv_sqrt_d_log2, rb0);
+                            s_acc[c][j] = sc;
+                            tile_m0 = fmaxf(tile_m0, sc);
+                        } else {
+                            s_acc[c][j] = -INFINITY;
+                        }
+                        if (v1) {
+                            float rb1 = pf_fa_rel_dot16(r_row1, rel_proj_t + (size_t)d1 * 16) * LOG2E + neg_sink1_log2;
+                            float sc = fmaf(s_acc[c][2 + j], inv_sqrt_d_log2, rb1);
+                            s_acc[c][2 + j] = sc;
+                            tile_m1 = fmaxf(tile_m1, sc);
+                        } else {
+                            s_acc[c][2 + j] = -INFINITY;
+                        }
+                    }
                 }
             }
         } else {
@@ -6112,11 +6278,19 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
                     int t_base = TILED ? (k_start + cur_tb) : cur_tb;
                     if (t_base <= (pos_base + min(M - 1, m_base + 15)) &&
                         (!IS_SWA || (t_base + cur_tl - 1) > (pos_base + m_base - 1024))) {
-                        pf_fa2_compute_tile_tc<IS_SWA, SKIP_ONE>(
-                            q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
-                            m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
-                            cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
-                            m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        if constexpr (IS_SWA) {
+                            pf_fa2_compute_tile_tc<true, SKIP_ONE, false, true>(
+                                q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                                m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                                cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        } else {
+                            pf_fa2_compute_tile_tc<false, SKIP_ONE>(
+                                q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                                m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                                cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        }
                     }
                 }
                 if (!has_nxt) break;
@@ -6142,11 +6316,19 @@ __global__ __launch_bounds__(PF_FA2_THR, 1) void pf_causal_attn_bf16_tc_fast_ker
                     int t_base = TILED ? (k_start + cur_tb) : cur_tb;
                     if (t_base <= (pos_base + min(M - 1, m_base + 15)) &&
                         (!IS_SWA || (t_base + cur_tl - 1) > (pos_base + m_base - 1024))) {
-                        pf_fa2_compute_tile_tc<IS_SWA, SKIP_ONE>(
-                            q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
-                            m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
-                            cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
-                            m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        if constexpr (IS_SWA) {
+                            pf_fa2_compute_tile_tc<true, SKIP_ONE, false, true>(
+                                q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                                m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                                cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        } else {
+                            pf_fa2_compute_tile_tc<false, SKIP_ONE>(
+                                q_reg, s_k[buf], s_v[buf], s_r, rel_proj_t, neg_sink0, neg_sink1,
+                                m0_local, m1_local, gqa_idx, m_base, m0, m1, pos_base,
+                                cur_pos0, cur_pos1, M, t_base, cur_tl, inv_sqrt_d,
+                                m_run0, m_run1, l_run0, l_run1, o_acc, g, t, lane);
+                        }
                     }
                 }
                 __syncthreads();
@@ -6736,6 +6918,20 @@ void launch_pf_sconv4_residual_add_parallel(
     pf_sconv4_parallel_kernel<true><<<grid, 256, 0, stream>>>(
         cur, w_stat, dyn_taps, state, nullptr, res_cur_f32, add_a, M, C, n_heads, inv_sqrt_scale);
     pf_sconv4_update_state_kernel<<<(C + 255) / 256, 256, 0, stream>>>(cur, state, M, C);
+}
+
+void launch_pf_fused_moe_reduce_sconv4_res(
+    const __nv_bfloat16* y_slots, const float* top8_w,
+    const __nv_bfloat16* w_stat, float* state,
+    __nv_bfloat16* tail_bf16, float* res_cur_f32,
+    int M, float inv_sqrt_scale, cudaStream_t stream
+) {
+    if (M <= 0) return;
+    dim3 grid(PF_HIDDEN / 128, (M + 127) / 128);
+    pf_fused_moe_reduce_sconv4_res_kernel<<<grid, 256, 0, stream>>>(
+        y_slots, top8_w, w_stat, state, tail_bf16, res_cur_f32, M, inv_sqrt_scale);
+    pf_sconv4_update_state_kernel<<<(PF_HIDDEN + 255) / 256, 256, 0, stream>>>(
+        tail_bf16, state, M, PF_HIDDEN);
 }
 
 // ===========================================================================
