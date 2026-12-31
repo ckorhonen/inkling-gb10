@@ -1,0 +1,21 @@
+; Premise-satisfiability witness for Theorem 40 (expected: sat).
+(set-logic QF_UFLIA)
+(declare-const p Int) (declare-const i Int)
+(declare-const P Int) (declare-const I Int)
+(declare-const a Bool) (declare-const b Bool)
+(declare-const m Int) (declare-const M Int)
+(declare-const n Int) (declare-const N Int)
+(declare-const k Int) (declare-const K Int)
+(declare-const w Int) (declare-const W Int)
+(declare-const o Int) (declare-const j Int)
+; Fixed runtime and immutable per-layer bindings. a,b mean MLP.
+(declare-fun ptr (Int Int) Int)
+(assert (and (<= 1 p 2) (<= 1 P 2) (<= 0 i 11) (<= 0 I 11)
+             (<= 1 m 8192) (<= 0 n 8) (<= 0 k 4)
+             (<= 1 w 8192) (<= 0 o) (< o m) (<= 0 j (ite a 0 2))
+             (= (+ 6 (* 12 p) i) (+ 6 (* 12 P) I))
+             (= a b) (= m M) (= n N) (= k K) (= w W)))
+
+(assert (and a (= p 2) (= i 11) (= m 8192) (= w 384)
+             (= o 8064) (= n 3) (= k 1)))
+(check-sat)

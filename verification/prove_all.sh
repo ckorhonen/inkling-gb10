@@ -44,8 +44,8 @@ for f in verification/smt/*.smt2; do
   queries=$((queries + q_count))
 done
 echo "  Verified ${proved}/${total} standalone Z3 SMT-LIB2 files (${queries} queries QED)."
-if [[ "$total" -lt 37 ]]; then
-  echo "ERROR: expected at least 37 SMT theorems, found $total" >&2
+if [[ "$total" -lt 43 ]]; then
+  echo "ERROR: expected at least 43 SMT theorems, found $total" >&2
   exit 1
 fi
 
