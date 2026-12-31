@@ -166,14 +166,20 @@ int inkling_cuda_nvfp4_moe_layer_pal4_wt(
 
 void inkling_cuda_moe_route_prof_dump(void* cuda_stream);
 
+typedef struct {
+    const uint8_t* raw;
+    const uint8_t* packed;
+    uint32_t tail_bytes;
+} InklingMxScaleView;
+
 int inkling_cuda_mxfp8_moe_layer(
     const void* x_bf16,            // [M, 2304]
     const int32_t* expert_ids,     // [M, 8]
     const float* expert_weights,   // [M, 8]
     const uint8_t* w13_fp8,        // [128, 2304, 2304] F8_E4M3
-    const uint8_t* w13_scale_ue8m0,// [128, 2304, 72] U8 (block 32)
+    InklingMxScaleView w13_scale_ue8m0,
     const uint8_t* w2_fp8,         // [128, 2304, 1152] F8_E4M3
-    const uint8_t* w2_scale_ue8m0, // [128, 2304, 36] U8 (block 32)
+    InklingMxScaleView w2_scale_ue8m0,
     void* out_bf16,                // [M, 2304]
     int M,
     void* cuda_stream
@@ -188,13 +194,13 @@ int inkling_cuda_mxfp8_moe_layer_exppal3(
     const uint16_t* w13_exp3,
     const uint32_t* w13_row_esc_off,
     const uint16_t* w13_esc_pairs,
-    const uint8_t* w13_scale_ue8m0,
+    InklingMxScaleView w13_scale_ue8m0,
     const uint8_t* w2_pal,
     const uint64_t* w2_sm4,
     const uint16_t* w2_exp3,
     const uint32_t* w2_row_esc_off,
     const uint16_t* w2_esc_pairs,
-    const uint8_t* w2_scale_ue8m0,
+    InklingMxScaleView w2_scale_ue8m0,
     void* out_bf16,
     int M,
     void* cuda_stream
@@ -321,6 +327,8 @@ typedef struct {
     const void* w2_scale;
     const void* w2_amax;
     float w2_outer_denom;
+    const uint8_t* mxsp2_data[2]; // Verified host slabs, W13 then W2
+    size_t mxsp2_bytes[2];
 } InklingLayerUpload;
 
 void* inkling_runtime_create(int max_global_pages, int max_lora_slots);

@@ -1433,9 +1433,10 @@ inline void launch_nvfp4_moe_r4_h2(
     }();
     auto read_mode = [](const char* name) {
         const char* v = getenv(name);
-        if (!v) return -1;
+        if (!v) return 8;
         if (!v[0] || v[1]) return 0;
         switch (v[0]) {
+            case 'a': case 'A': return -1;
             case '1': return 1;
             case '6': return 6;
             case '8': return 8;
@@ -1725,6 +1726,46 @@ __device__ __forceinline__ float decode_ue8m0(uint8_t raw) {
     return __int_as_float(static_cast<uint32_t>(raw) << 23);
 }
 
+template <int STRIDE, bool PACKED>
+__device__ __forceinline__ float mx_scale(
+    InklingMxScaleView v, uint32_t row, uint32_t blk, uint32_t expert
+) {
+    static_assert(STRIDE == 72 || STRIDE == 36);
+    if constexpr (!PACKED)
+        return decode_ue8m0(__ldg(v.raw + row * STRIDE + blk));
+
+    constexpr uint32_t n = 128u * 2304 * STRIDE;
+    constexpr uint32_t full = 0xffffffffu;
+    const uint32_t lane = threadIdx.x & 31u;
+    // Every warp covers eight physical rows. Both loop bounds are exactly nine steps.
+    const uint32_t group = STRIDE == 72
+        ? (blk >> 3) * 64 + (row & 1u) * 32
+        : (blk >> 2) * 32;
+    const uint32_t i = (row >> 3) * (8 * STRIDE) + group + lane;
+    const uint32_t* pal = reinterpret_cast<const uint32_t*>(v.packed);
+    const uint32_t* codes = pal + 128;
+    const uint32_t word = __ldg(codes + (i >> 4));
+    const uint32_t code = (word >> (2 * (lane & 15u))) & 3u;
+    const uint32_t hits = __ballot_sync(full, code == 3u);
+    if (hits) {
+        // Count whole words preceding this aligned pair, then earlier lanes in the pair.
+        const uint32_t page = i >> 9;
+        const uint32_t w = __ldg(codes + page * 32 + lane);
+        const uint32_t count = __popc(w & (w >> 1) & 0x55555555u);
+        const uint32_t prior = __reduce_add_sync(full, lane < ((i >> 4) & 30u) ? count : 0u);
+        if (code == 3u) {
+            const uint32_t* dir = codes + n / 16;
+            const uint32_t base = __ldg(dir + page);
+            const uint32_t rank = prior + __popc(hits & ((1u << lane) - 1u));
+            if (base >= v.tail_bytes || rank >= v.tail_bytes - base)
+                return decode_ue8m0(__ldg(v.raw + row * STRIDE + blk));
+            const uint8_t* tail = reinterpret_cast<const uint8_t*>(dir + n / 512);
+            return decode_ue8m0(__ldg(tail + base + rank));
+        }
+    }
+    return decode_ue8m0(static_cast<uint8_t>(__ldg(pal + expert) >> (8 * code)));
+}
+
 __device__ __forceinline__ uint4 exppal3_load_decode_u4(
     const uint64_t* __restrict__ sm4_base,
     const uint16_t* __restrict__ exp3_base,
@@ -1795,7 +1836,7 @@ __device__ __forceinline__ void mxfp8_accum_half16(
     }
 }
 
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_EXPPAL3 = false, int MIN_BLOCKS = 4>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_EXPPAL3 = false, int MIN_BLOCKS = 4, bool PACKED = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel(
     const __half* __restrict__ x_h,            // [M, 2304] FP16
     const int32_t* __restrict__ uniq_experts,
@@ -1808,7 +1849,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
     const uint16_t* __restrict__ w13_exp3,     // [128, 2304, 144 * 3] (USE_EXPPAL3)
     const uint32_t* __restrict__ w13_row_esc_off, // [128 * 2304 + 1] (USE_EXPPAL3)
     const uint16_t* __restrict__ w13_esc_pairs,// [total_escapes] (USE_EXPPAL3, nullable)
-    const uint8_t* __restrict__ w13_ue8m0,     // [128, 2304, 72]
+    InklingMxScaleView w13_ue8m0,
     __half* __restrict__ hidden_act_h          // [M * 8, 1152] FP16
 ) {
     // Hill-Climb R15A: R13 Block-0/Block-1 (16-weight half-block) register split +
@@ -1850,7 +1891,6 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
     const uint4* g_w4 = USE_EXPPAL3 ? nullptr : reinterpret_cast<const uint4*>(w13_fp8 + gate_row * HIDDEN);
     const uint64_t* g_sm4 = USE_EXPPAL3 ? (w13_sm4 + gate_row * W4_ROW_STRIDE) : nullptr;
     const uint16_t* g_exp3 = USE_EXPPAL3 ? (w13_exp3 + gate_row * W4_ROW_STRIDE * 3) : nullptr;
-    const uint8_t* g_s = w13_ue8m0 + gate_row * S_ROW_STRIDE;
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_mxfp8_pair = [](uint4 gw, uint4 uw, const uint4* xv) -> float2 {
@@ -1902,8 +1942,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
             float ag0 = 0.0f, au0 = 0.0f;
             #pragma unroll 1
             for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
-                float sg = decode_ue8m0(__ldg(g_s + blk));
-                float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                float sg = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32, blk, exp_id);
+                float su = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32 + 1u, blk, exp_id);
                 const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + blk * 32);
                 uint4 gw0, uw0;
                 if constexpr (USE_EXPPAL3) {
@@ -1940,8 +1980,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                 float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
                 #pragma unroll 1
                 for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
-                    float sg = decode_ue8m0(__ldg(g_s + blk));
-                    float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                    float sg = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32, blk, exp_id);
+                    float su = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32 + 1u, blk, exp_id);
                     int k0 = blk * 32;
                     const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + k0);
                     const uint4* xv1 = reinterpret_cast<const uint4*>(xm1 + k0);
@@ -1986,8 +2026,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                 float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f, ag2 = 0.0f, au2 = 0.0f;
                 #pragma unroll 1
                 for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
-                    float sg = decode_ue8m0(__ldg(g_s + blk));
-                    float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                    float sg = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32, blk, exp_id);
+                    float su = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32 + 1u, blk, exp_id);
                     int k0 = blk * 32;
                     const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + k0);
                     const uint4* xv1 = reinterpret_cast<const uint4*>(xm1 + k0);
@@ -2041,8 +2081,8 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                 float ag2 = 0.0f, au2 = 0.0f, ag3 = 0.0f, au3 = 0.0f;
                 #pragma unroll 1
                 for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
-                    float sg = decode_ue8m0(__ldg(g_s + blk));
-                    float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                    float sg = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32, blk, exp_id);
+                    float su = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32 + 1u, blk, exp_id);
                     int k0 = blk * 32;
                     const uint4* xv0 = reinterpret_cast<const uint4*>(xm0 + k0);
                     const uint4* xv1 = reinterpret_cast<const uint4*>(xm1 + k0);
@@ -2102,7 +2142,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                 for (int blk = lane; blk < S_ROW_STRIDE; blk += 8) {
                     int k0 = blk * 32;
                     {
-                        float sg = decode_ue8m0(__ldg(g_s + blk));
+                        float sg = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32, blk, exp_id);
                         uint4 gw0 = USE_EXPPAL3
                             ? exppal3_load_decode_u4(g_sm4, g_exp3, blk * 2 + 0, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32, static_cast<uint16_t>(k0))
                             : ld_stream_evict_first_u4(g_w4 + blk * 2 + 0, l2_pol);
@@ -2113,7 +2153,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
                         mxfp8_accum_half16<MAX_G>(gw1, sg, x_h, HIDDEN, k0 + 16, s_m, g_cnt, acc_g);
                     }
                     {
-                        float su = decode_ue8m0(__ldg(g_s + S_ROW_STRIDE + blk));
+                        float su = mx_scale<72, PACKED>(w13_ue8m0, gate_row_u32 + 1u, blk, exp_id);
                         uint4 uw0 = USE_EXPPAL3
                             ? exppal3_load_decode_u4(g_sm4 + W4_ROW_STRIDE, g_exp3 + W4_ROW_STRIDE * 3, blk * 2 + 0, s_pal, w13_row_esc_off, w13_esc_pairs, gate_row_u32 + 1u, static_cast<uint16_t>(k0))
                             : ld_stream_evict_first_u4(g_w4 + W4_ROW_STRIDE + blk * 2 + 0, l2_pol);
@@ -2145,7 +2185,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w13_situ_grouped_kernel
     }
 }
 
-template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_EXPPAL3 = false, int MIN_BLOCKS = 4>
+template <int MAX_G, bool ALLOW_CHUNKING = false, bool USE_EXPPAL3 = false, int MIN_BLOCKS = 4, bool PACKED = false>
 __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
     const __half* __restrict__ hidden_act_h,   // [M * 8, 1152] FP16
     const float* __restrict__ expert_weights,  // [M * 8]
@@ -2159,7 +2199,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
     const uint16_t* __restrict__ w2_exp3,      // [128, 2304, 72 * 3] (USE_EXPPAL3)
     const uint32_t* __restrict__ w2_row_esc_off, // [128 * 2304 + 1] (USE_EXPPAL3)
     const uint16_t* __restrict__ w2_esc_pairs, // [total_escapes] (USE_EXPPAL3, nullable)
-    const uint8_t* __restrict__ w2_ue8m0,      // [128, 2304, 36]
+    InklingMxScaleView w2_ue8m0,
     float* __restrict__ w2_slots               // [M * 8, 2304] deterministic per-slot buffer!
 ) {
     // Hill-Climb R15A: R13 Block-0/Block-1 split + SMEM s_slots/s_rw + __launch_bounds__(256, 4)
@@ -2199,7 +2239,6 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
     const uint4* w4 = USE_EXPPAL3 ? nullptr : reinterpret_cast<const uint4*>(w2_fp8 + row * INTER);
     const uint64_t* sm4_row = USE_EXPPAL3 ? (w2_sm4 + row * BLK16_STRIDE) : nullptr;
     const uint16_t* exp3_row = USE_EXPPAL3 ? (w2_exp3 + row * BLK16_STRIDE * 3) : nullptr;
-    const uint8_t* sc = w2_ue8m0 + row * (INTER / 32);
     const uint64_t l2_pol = l2_policy_evict_first();
 
     auto dot16_mxfp8 = [](uint4 w_vec, const uint4* xv) -> float {
@@ -2242,7 +2281,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
             float acc0 = 0.0f;
             #pragma unroll 1
             for (int blk = lane; blk < INTER / 32; blk += 4) {
-                float s = decode_ue8m0(__ldg(sc + blk));
+                float s = mx_scale<36, PACKED>(w2_ue8m0, row_u32, blk, exp_id);
                 int k0 = blk * 32;
                 const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
                 uint4 pw0 = USE_EXPPAL3
@@ -2263,7 +2302,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
                 float acc0 = 0.0f, acc1 = 0.0f;
                 #pragma unroll 1
                 for (int blk = lane; blk < INTER / 32; blk += 4) {
-                    float s = decode_ue8m0(__ldg(sc + blk));
+                    float s = mx_scale<36, PACKED>(w2_ue8m0, row_u32, blk, exp_id);
                     int k0 = blk * 32;
                     const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
                     const uint4* xv1 = reinterpret_cast<const uint4*>(a1 + k0);
@@ -2292,7 +2331,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
                 float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
                 #pragma unroll 1
                 for (int blk = lane; blk < INTER / 32; blk += 4) {
-                    float s = decode_ue8m0(__ldg(sc + blk));
+                    float s = mx_scale<36, PACKED>(w2_ue8m0, row_u32, blk, exp_id);
                     int k0 = blk * 32;
                     const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
                     const uint4* xv1 = reinterpret_cast<const uint4*>(a1 + k0);
@@ -2327,7 +2366,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
                 float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
                 #pragma unroll 1
                 for (int blk = lane; blk < INTER / 32; blk += 4) {
-                    float s = decode_ue8m0(__ldg(sc + blk));
+                    float s = mx_scale<36, PACKED>(w2_ue8m0, row_u32, blk, exp_id);
                     int k0 = blk * 32;
                     const uint4* xv0 = reinterpret_cast<const uint4*>(a0 + k0);
                     const uint4* xv1 = reinterpret_cast<const uint4*>(a1 + k0);
@@ -2365,7 +2404,7 @@ __global__ __launch_bounds__(256, MIN_BLOCKS) void mxfp8_w2_grouped_kernel(
 
                 #pragma unroll 1
                 for (int blk = lane; blk < INTER / 32; blk += 4) {
-                    float s = decode_ue8m0(__ldg(sc + blk));
+                    float s = mx_scale<36, PACKED>(w2_ue8m0, row_u32, blk, exp_id);
                     int k0 = blk * 32;
                     uint4 pw0 = USE_EXPPAL3
                         ? exppal3_load_decode_u4(sm4_row, exp3_row, blk * 2 + 0, s_pal, w2_row_esc_off, w2_esc_pairs, row_u32, static_cast<uint16_t>(k0))
@@ -2407,14 +2446,14 @@ inline int launch_mxfp8_moe_impl(
     const uint16_t* w13_exp3,
     const uint32_t* w13_row_esc_off,
     const uint16_t* w13_esc_pairs,
-    const uint8_t* w13_scale_ue8m0,
+    InklingMxScaleView w13_scale_ue8m0,
     const uint8_t* w2_fp8,
     const uint8_t* w2_pal,
     const uint64_t* w2_sm4,
     const uint16_t* w2_exp3,
     const uint32_t* w2_row_esc_off,
     const uint16_t* w2_esc_pairs,
-    const uint8_t* w2_scale_ue8m0,
+    InklingMxScaleView w2_scale_ue8m0,
     void* out_bf16,
     int M,
     void* cuda_stream
@@ -2460,12 +2499,17 @@ inline int launch_mxfp8_moe_impl(
         constexpr bool CHUNK = decltype(chunk_tag)::value;
         constexpr int MB13 = decltype(mb13_tag)::value;
         constexpr int MB2 = decltype(mb2_tag)::value;
-        mxfp8_w13_situ_grouped_kernel<MAX_G, CHUNK, USE_EXPPAL3, MB13><<<g1, 256, 0, stream>>>(
-            d_x_h, d_uniq, d_goff, d_gslots, d_nuniq,
-            w13_fp8, w13_pal, w13_sm4, w13_exp3, w13_row_esc_off, w13_esc_pairs, w13_scale_ue8m0, d_act_h);
-        mxfp8_w2_grouped_kernel<MAX_G, CHUNK, USE_EXPPAL3, MB2><<<g2, 256, 0, stream>>>(
-            d_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
-            w2_fp8, w2_pal, w2_sm4, w2_exp3, w2_row_esc_off, w2_esc_pairs, w2_scale_ue8m0, d_w2_slots);
+        auto launch_scales = [&](auto tag) {
+            constexpr bool PACKED = decltype(tag)::value;
+            mxfp8_w13_situ_grouped_kernel<MAX_G, CHUNK, USE_EXPPAL3, MB13, PACKED><<<g1, 256, 0, stream>>>(
+                d_x_h, d_uniq, d_goff, d_gslots, d_nuniq,
+                w13_fp8, w13_pal, w13_sm4, w13_exp3, w13_row_esc_off, w13_esc_pairs, w13_scale_ue8m0, d_act_h);
+            mxfp8_w2_grouped_kernel<MAX_G, CHUNK, USE_EXPPAL3, MB2, PACKED><<<g2, 256, 0, stream>>>(
+                d_act_h, expert_weights, d_uniq, d_goff, d_gslots, d_nuniq,
+                w2_fp8, w2_pal, w2_sm4, w2_exp3, w2_row_esc_off, w2_esc_pairs, w2_scale_ue8m0, d_w2_slots);
+        };
+        if (w13_scale_ue8m0.packed && w2_scale_ue8m0.packed) launch_scales(std::true_type{});
+        else launch_scales(std::false_type{});
     };
 
     static const bool t32_mb2_mx = []() {
@@ -2490,13 +2534,14 @@ extern "C" int inkling_cuda_mxfp8_moe_layer(
     const int32_t* expert_ids,
     const float* expert_weights,
     const uint8_t* w13_fp8,
-    const uint8_t* w13_scale_ue8m0,
+    InklingMxScaleView w13_scale_ue8m0,
     const uint8_t* w2_fp8,
-    const uint8_t* w2_scale_ue8m0,
+    InklingMxScaleView w2_scale_ue8m0,
     void* out_bf16,
     int M,
     void* cuda_stream
 ) {
+    if (!w13_scale_ue8m0.raw || !w2_scale_ue8m0.raw) return static_cast<int>(cudaErrorInvalidValue);
     return inkling::launch_mxfp8_moe_impl<false>(
         x_bf16, expert_ids, expert_weights,
         w13_fp8, nullptr, nullptr, nullptr, nullptr, nullptr, w13_scale_ue8m0,
@@ -2513,20 +2558,20 @@ extern "C" int inkling_cuda_mxfp8_moe_layer_exppal3(
     const uint16_t* w13_exp3,
     const uint32_t* w13_row_esc_off,
     const uint16_t* w13_esc_pairs,
-    const uint8_t* w13_scale_ue8m0,
+    InklingMxScaleView w13_scale_ue8m0,
     const uint8_t* w2_pal,
     const uint64_t* w2_sm4,
     const uint16_t* w2_exp3,
     const uint32_t* w2_row_esc_off,
     const uint16_t* w2_esc_pairs,
-    const uint8_t* w2_scale_ue8m0,
+    InklingMxScaleView w2_scale_ue8m0,
     void* out_bf16,
     int M,
     void* cuda_stream
 ) {
     if (M <= 0 || !x_bf16 || !expert_ids || !expert_weights || !out_bf16 ||
-        !w13_pal || !w13_sm4 || !w13_exp3 || !w13_row_esc_off || !w13_scale_ue8m0 ||
-        !w2_pal || !w2_sm4 || !w2_exp3 || !w2_row_esc_off || !w2_scale_ue8m0) {
+        !w13_pal || !w13_sm4 || !w13_exp3 || !w13_row_esc_off || !w13_scale_ue8m0.raw ||
+        !w2_pal || !w2_sm4 || !w2_exp3 || !w2_row_esc_off || !w2_scale_ue8m0.raw) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     return inkling::launch_mxfp8_moe_impl<true>(

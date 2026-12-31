@@ -1355,6 +1355,8 @@ struct LayerWeightsGpu {
     ExpPal3Gpu w13_ep3;
     ExpPal3Gpu w2_ep3;
     bool has_ep3;
+    InklingMxScaleView mx13, mx2;
+    uint8_t* mxsp2_owner; // Single allocation, stable for captured graphs
 };
 
 struct LoraSlotGpu {
@@ -1913,7 +1915,7 @@ static void run_visit(
     if (L.is_mxfp8) {
         inkling_cuda_mxfp8_moe_layer(
             rt->d_norm_q, rt->d_top8_ids, rt->d_top8_w,
-            L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+            L.w13_fp4, L.mx13, L.w2_fp4, L.mx2,
             rt->d_moe_out, 1, rt->stream);
     } else {
         if (L.has_pal4) {
@@ -2602,6 +2604,7 @@ extern "C" int inkling_runtime_upload_layer(
 ) {
     auto* rt = static_cast<InklingRuntimeHandle*>(handle);
     auto& L = rt->layers[phys];
+    if (L.mxsp2_owner) return static_cast<int>(cudaErrorInvalidValue);
     L.is_global = (is_global != 0);
 
     if (!is_global) {
@@ -2774,6 +2777,43 @@ extern "C" int inkling_runtime_upload_layer(
     if (sync_err != cudaSuccess) {
         fprintf(stderr, "[ERROR] inkling_runtime_upload_layer %d sync failed: %s\n", phys, cudaGetErrorString(sync_err));
         return static_cast<int>(sync_err);
+    }
+    if (L.is_mxfp8) {
+        if (!L.w13_scale || !L.w2_scale) return static_cast<int>(cudaErrorMemoryAllocation);
+        L.mx13 = {L.w13_scale, nullptr, 0};
+        L.mx2 = {L.w2_scale, nullptr, 0};
+        const size_t a = up->mxsp2_bytes[0], b = up->mxsp2_bytes[1];
+        if (!a && !b) return 0;
+        constexpr size_t n13 = 128ull * 2304 * 72, n2 = 128ull * 2304 * 36;
+        constexpr size_t f13 = 512 + n13 / 4 + n13 / 128;
+        constexpr size_t f2 = 512 + n2 / 4 + n2 / 128;
+        if (!up->mxsp2_data[0] || !up->mxsp2_data[1] ||
+            a < f13 || a - f13 > n13 / 16 || b < f2 || b - f2 > n2 / 16) {
+            fprintf(stderr, "[MXSCALEPAL2] L%d invalid sizes, using raw UE8M0\n", phys);
+            return 0;
+        }
+        const size_t split = (a + 3) & ~size_t(3);
+        uint8_t* d = nullptr;
+        cudaError_t rc = cudaMalloc(&d, split + b);
+        if (rc == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            fprintf(stderr, "[MXSCALEPAL2] L%d out of memory, using raw UE8M0\n", phys);
+            return 0;
+        }
+        if (rc != cudaSuccess) return static_cast<int>(rc);
+        rc = cudaMemcpyAsync(d, up->mxsp2_data[0], a, cudaMemcpyHostToDevice, rt->stream);
+        if (rc == cudaSuccess)
+            rc = cudaMemcpyAsync(d + split, up->mxsp2_data[1], b, cudaMemcpyHostToDevice, rt->stream);
+        sync_err = cudaStreamSynchronize(rt->stream);
+        if (rc != cudaSuccess || sync_err != cudaSuccess) {
+            cudaFree(d);
+            return static_cast<int>(rc != cudaSuccess ? rc : sync_err);
+        }
+        L.mxsp2_owner = d;
+        L.mx13 = {L.w13_scale, d, static_cast<uint32_t>(a - f13)};
+        L.mx2 = {L.w2_scale, d + split, static_cast<uint32_t>(b - f2)};
+        fprintf(stderr, "[MXSCALEPAL2] L%d bytes=%zu+%zu escapes=%zu+%zu\n",
+                phys, a, b, a - f13, b - f2);
     }
     return 0;
 }
@@ -3100,6 +3140,7 @@ extern "C" void inkling_runtime_destroy(void* handle) {
             scalepal4_destroy(&rt->layers[p].w2_pal4);
             rt->layers[p].has_pal4 = false;
         }
+        if (rt->layers[p].mxsp2_owner) cudaFree(rt->layers[p].mxsp2_owner);
         if (rt->layers[p].has_ep3) {
             exppal3_destroy(&rt->layers[p].w13_ep3);
             exppal3_destroy(&rt->layers[p].w2_ep3);
@@ -3468,13 +3509,13 @@ static void batch_run_visit(
         if (L.has_ep3) {
             inkling_cuda_mxfp8_moe_layer_exppal3(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.w13_scale,
-                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.w2_scale,
+                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.mx13,
+                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.mx2,
                 rt->d_b_moe_out, M, rt->stream);
         } else {
             inkling_cuda_mxfp8_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+                L.w13_fp4, L.mx13, L.w2_fp4, L.mx2,
                 rt->d_b_moe_out, M, rt->stream);
         }
     } else {
@@ -4133,13 +4174,13 @@ static void batch_run_visit_tree(
         if (L.has_ep3) {
             inkling_cuda_mxfp8_moe_layer_exppal3(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.w13_scale,
-                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.w2_scale,
+                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.mx13,
+                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.mx2,
                 rt->d_b_moe_out, M, rt->stream);
         } else {
             inkling_cuda_mxfp8_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+                L.w13_fp4, L.mx13, L.w2_fp4, L.mx2,
                 rt->d_b_moe_out, M, rt->stream);
         }
     } else if (L.has_pal4) {
@@ -6503,13 +6544,13 @@ static void multiseq_run_visit(
         if (L.has_ep3) {
             inkling_cuda_mxfp8_moe_layer_exppal3(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.w13_scale,
-                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.w2_scale,
+                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.mx13,
+                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.mx2,
                 rt->d_b_moe_out, B, rt->stream);
         } else {
             inkling_cuda_mxfp8_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+                L.w13_fp4, L.mx13, L.w2_fp4, L.mx2,
                 rt->d_b_moe_out, B, rt->stream);
         }
     } else {
@@ -7041,13 +7082,13 @@ static int multiseq_spec_run_visit(
         if (L.has_ep3) {
             moe_rc = inkling_cuda_mxfp8_moe_layer_exppal3(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.w13_scale,
-                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.w2_scale,
+                L.w13_ep3.d_pal, L.w13_ep3.d_sm4, L.w13_ep3.d_exp3, L.w13_ep3.d_row_esc_off, L.w13_ep3.d_esc_pairs, L.mx13,
+                L.w2_ep3.d_pal, L.w2_ep3.d_sm4, L.w2_ep3.d_exp3, L.w2_ep3.d_row_esc_off, L.w2_ep3.d_esc_pairs, L.mx2,
                 rt->d_b_moe_out, T, rt->stream);
         } else {
             moe_rc = inkling_cuda_mxfp8_moe_layer(
                 rt->d_b_norm_q, rt->d_b_top8_ids, rt->d_b_top8_w,
-                L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+                L.w13_fp4, L.mx13, L.w2_fp4, L.mx2,
                 rt->d_b_moe_out, T, rt->stream);
         }
     } else {

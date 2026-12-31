@@ -449,8 +449,8 @@ fn ms_r257_curve_mode() -> usize {
     static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("INKLING_MS_VERIFY_CURVE").ok().as_deref() {
         Some("r257g8") => 2,
-        Some("r257") => 1,
-        _ => 0,
+        Some("legacy" | "r253" | "r253d" | "0" | "off") => 0,
+        _ => 1,
     })
 }
 
@@ -479,13 +479,13 @@ fn ms_r253d_floor() -> usize {
     })
 }
 
-/// R255: Zero-allocation cooldown policy for short C6-C8 (default: `4_1`; overrides: `legacy`=2->3, `off`=disabled).
+/// R255/R257: Zero-allocation cooldown policy for short C6-C8 (default: `off` per bellatrix R257; overrides: `4_1`/`1`, `legacy`/`2_3`/`0`).
 fn ms_zero_alloc_cd_mode() -> usize {
     static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("INKLING_MS_ZERO_ALLOC_CD").ok().as_deref() {
         Some("legacy" | "2_3" | "0") => 0,
-        Some("off") => 2,
-        _ => 1,
+        Some("4_1" | "1" | "on") => 1,
+        _ => 2,
     })
 }
 
@@ -2501,9 +2501,9 @@ fn engine_worker(
                 let measured_draft_cost = if neural_calls == 0 {
                     0.0
                 } else if batch_draft && (4..=8).contains(&neural_calls) {
-                    let w4a4_on = matches!(std::env::var("INKLING_D5_W4A4_MLP").ok().as_deref(), Some("1" | "2"));
-                    let head_a4 = std::env::var("INKLING_D5_HEAD_W4A4").ok().as_deref() == Some("1");
-                    let attn_a4 = std::env::var("INKLING_D5_W4A4_ATTN").ok().as_deref() == Some("1");
+                    let w4a4_on = !matches!(std::env::var("INKLING_D5_W4A4_MLP").ok().as_deref(), Some("0"));
+                    let head_a4 = !matches!(std::env::var("INKLING_D5_HEAD_W4A4").ok().as_deref(), Some("0" | "2"));
+                    let attn_a4 = !matches!(std::env::var("INKLING_D5_W4A4_ATTN").ok().as_deref(), Some("0" | "off" | "wo" | "qkv"));
                     let p8 = if w4a4_on && head_a4 && attn_a4 { 5.24 } else if w4a4_on && head_a4 { 6.80 } else if w4a4_on { 7.94 } else if ms_r257_curve_enabled() { 10.02 } else { 8.60 };
                     let prior = [0.0, 2.6, 3.9, 4.8, 5.74, 6.79, 7.52, 8.31, p8][neural_calls];
                     if ms_prof_draft_ms.is_finite() && ms_prof_draft_ms > 0.0 {

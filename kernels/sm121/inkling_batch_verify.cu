@@ -21,6 +21,7 @@
 #include <cuda/atomic>
 #include <math.h>
 #include <math_constants.h>
+#include <stdlib.h>
 
 namespace inkling {
 
@@ -1051,7 +1052,8 @@ __global__ void batch_causal_attn_shared_kv_stage1_kernel(
 
     __shared__ uint4 s_k[16][16];
     __shared__ uint4 s_v[16][16];
-    const uint64_t l2_pol = l2_policy_evict_first();
+    // MR=2 is SWA-only. Compile out the streaming policy and global load path.
+    const uint64_t l2_pol = MR_SUB == 2 ? 0 : l2_policy_evict_first();
 
     // Fixed 128-token page-strided splits: identical KV elements & order per cur_pos across ALL M!
     for (int page = split; page < num_pages; page += num_splits) {
@@ -1078,7 +1080,7 @@ __global__ void batch_causal_attn_shared_kv_stage1_kernel(
                 }
                 const __nv_bfloat16* base_ptr = (is_v ? v_cache : k_cache) + (slot * B_KV_HEADS + kvh) * B_HEAD_DIM;
                 const uint4* src = reinterpret_cast<const uint4*>(base_ptr) + vi;
-                uint4 val = is_swa ? __ldg(src) : ld_stream_evict_first_u4(src, l2_pol);
+                uint4 val = (MR_SUB == 2 || is_swa) ? __ldg(src) : ld_stream_evict_first_u4(src, l2_pol);
                 if (is_v) s_v[ti][vi] = val;
                 else s_k[ti][vi] = val;
             }
@@ -1150,6 +1152,17 @@ void launch_batch_causal_attn_split_stage1(
     float* partial_l,
     cudaStream_t stream
 ) {
+    static const bool solo_mr2 = [] {
+        const char* p = getenv("INKLING_SOLO_SWA_MR2");
+        return !(p && p[0] == '0' && p[1] == '\0');
+    }();
+    if (solo_mr2 && is_swa && M >= 4 && M <= 8) {
+        const int nw = 3 * ((M + 1) / 2);
+        batch_causal_attn_shared_kv_stage1_kernel<2><<<dim3(8, num_splits), nw * 32, 0, stream>>>(
+            q, rel_bias, k_cache, v_cache, block_table, d_pos_base, is_swa, num_splits, M,
+            partial_out, partial_m, partial_l);
+        return;
+    }
     if (M <= 1) {
         // R13-C: Unify M=1 BF16 attention with shared-KV kernel (<1>, 3 warps) for exact 0-ULP M=1==M=16 parity!
         batch_causal_attn_shared_kv_stage1_kernel<1><<<dim3(8, num_splits), 96, 0, stream>>>(

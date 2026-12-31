@@ -1268,7 +1268,7 @@ static void d5_launch_nvfp4_bf16(
         } else {
             static const bool mt4_en = []() {
                 const char* ev = getenv("INKLING_D5_MT4");
-                return (ev && ev[0] == '1' && ev[1] == '\0');
+                return !(ev && ev[0] == '0' && ev[1] == '\0');
             }();
             if (mt4_en && M > 32 && M <= 64) {
                 dim3 grid((W.N + 31) / 32, 1);
@@ -1735,9 +1735,9 @@ static void d5_launch_fp8_bf16(
     } else {
         static const int conv_m = []() {
             const char* ev = getenv("INKLING_D5_CONV_M32");
-            if (ev && ev[0] == '2' && ev[1] == '\0') return 2;
+            if (ev && ev[0] == '0' && ev[1] == '\0') return 0;
             if (ev && ev[0] == '1' && ev[1] == '\0') return 1;
-            return 0;
+            return 2;
         }();
         if (conv_m == 2 && M <= 64) {
             if (M <= 32) {
@@ -5611,7 +5611,8 @@ static void d5_emit_draft_batch_graph_body(
 
     static const int w4a4_attn_mode = []() {
         const char* s = getenv("INKLING_D5_W4A4_ATTN");
-        if (!s || !s[0]) return 0;
+        if (!s || !s[0]) return 3;
+        if (strcmp(s, "0") == 0 || strcmp(s, "off") == 0) return 0;
         if (strcmp(s, "1") == 0) return 3;
         if (strcmp(s, "wo") == 0) return 1;
         if (strcmp(s, "qkv") == 0) return 2;
@@ -5722,9 +5723,9 @@ static void d5_emit_draft_batch_graph_body(
         }
         static const int w4a4_mlp_mode = []() {
             const char* s = getenv("INKLING_D5_W4A4_MLP");
+            if (s && s[0] == '0' && s[1] == '\0') return 0;
             if (s && s[0] == '2' && s[1] == '\0') return 2;
-            if (s && s[0] == '1' && s[1] == '\0') return 1;
-            return 0;
+            return 1;
         }();
         auto d5_valid_nv = [](const DFlashNvfp4Linear& w, int n, int k) {
             return w.w_fp4 && w.w_scale && w.row_outer && w.N == n && w.K == k && (n % 64 == 0) && (k % 128 == 0);
@@ -5790,9 +5791,9 @@ static void d5_emit_draft_batch_graph_body(
             }();
             static const int head_w4a4_mode = []() {
                 const char* ev = getenv("INKLING_D5_HEAD_W4A4");
+                if (ev && ev[0] == '0' && ev[1] == '\0') return 0;
                 if (ev && ev[0] == '2' && ev[1] == '\0') return 2;
-                if (ev && ev[0] == '1' && ev[1] == '\0') return 1;
-                return 0;
+                return 1;
             }();
             if (head_w4a4_mode > 0 && MD_tot > 0 && MD_tot <= 64 && D5_HIDDEN == 2304) {
                 D5A4 hx = {};

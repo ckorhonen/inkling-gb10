@@ -73,6 +73,144 @@ fn map_cuda_rc(rc: i32) -> Result<(), CudaError> {
 #[cfg(has_cuda_sm121)]
 use std::ffi::c_void;
 
+// One little-endian slab per projection: palettes, selectors, page bases, raw escapes.
+pub mod mxscalepal2 {
+    const EXPERTS: usize = 128;
+    const ROWS: usize = 2304;
+    const CODES: usize = 4 * EXPERTS;
+
+    pub fn pack(src: &[u8], stride: usize) -> Option<Vec<u8>> {
+        if !matches!(stride, 36 | 72) || src.len() != EXPERTS * ROWS * stride {
+            return None;
+        }
+        let n = src.len();
+        let dir = CODES + n / 4;
+        let tail = dir + 4 * (n / 512);
+        let cap = n / 16;
+        let mut out = Vec::new();
+        out.try_reserve_exact(tail + cap).ok()?;
+        out.resize(tail, 0u8);
+        let mut i = 0usize;
+        for (e, raw) in src.chunks_exact(ROWS * stride).enumerate() {
+            let mut hist = [0u32; 256];
+            for &v in raw {
+                hist[v as usize] += 1;
+            }
+            let mut keys: [u8; 256] = std::array::from_fn(|v| v as u8);
+            keys.sort_unstable_by_key(|&v| (std::cmp::Reverse(hist[v as usize]), v));
+            out[4 * e..4 * e + 3].copy_from_slice(&keys[..3]);
+            let mut map = [3u8; 256];
+            for c in 0..3 {
+                map[keys[c] as usize] = c as u8;
+            }
+
+            // Nine iterations per warp. W13 emits gate then up, W2 emits one group.
+            let width = stride / 9;
+            let planes = stride / 36;
+            for band in raw.chunks_exact(8 * stride) {
+                for step in 0..9 {
+                    for plane in 0..planes {
+                        if i % 512 == 0 {
+                            let p = dir + 4 * (i / 512);
+                            let base = (out.len() - tail) as u32;
+                            out[p..p + 4].copy_from_slice(&base.to_le_bytes());
+                        }
+                        for lane in 0..32 {
+                            let row = (lane / width) * planes + plane;
+                            let v = band[row * stride + step * width + lane % width];
+                            let c = map[v as usize];
+                            out[CODES + i / 4] |= c << (2 * (i % 4));
+                            if c == 3 {
+                                if out.len() == tail + cap {
+                                    return None;
+                                }
+                                out.push(v);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        verify(src, stride, &out).then_some(out)
+    }
+
+    // Walk the encoded stream independently, then check each original row/column.
+    fn verify(src: &[u8], stride: usize, buf: &[u8]) -> bool {
+        let n = src.len();
+        if !matches!(stride, 36 | 72) || n != EXPERTS * ROWS * stride {
+            return false;
+        }
+        let dir = CODES + n / 4;
+        let tail = dir + n / 128;
+        if buf.len() < tail || buf.len() - tail > n / 16 {
+            return false;
+        }
+        let mut cursor = tail;
+        let mut decoded = [0u8; 576];
+        for (b, band) in src.chunks_exact(8 * stride).enumerate() {
+            let pal = 4 * (b / (ROWS / 8));
+            for (j, dst) in decoded[..band.len()].iter_mut().enumerate() {
+                let i = b * band.len() + j;
+                if i % 512 == 0 {
+                    let p = dir + 4 * (i / 512);
+                    if buf[p..p + 4] != ((cursor - tail) as u32).to_le_bytes() {
+                        return false;
+                    }
+                }
+                let c = (buf[CODES + i / 4] >> (2 * (i % 4))) & 3;
+                *dst = if c == 3 {
+                    let Some(&v) = buf.get(cursor) else { return false };
+                    cursor += 1;
+                    v
+                } else {
+                    buf[pal + c as usize]
+                };
+            }
+            for (k, &v) in band.iter().enumerate() {
+                let (r, c) = (k / stride, k % stride);
+                let j = if stride == 72 {
+                    64 * (c / 8) + 32 * (r % 2) + 8 * (r / 2) + c % 8
+                } else {
+                    32 * (c / 4) + 4 * r + c % 4
+                };
+                if decoded[j] != v {
+                    return false;
+                }
+            }
+        }
+        cursor == buf.len()
+    }
+
+    #[test]
+    fn mxscalepal2_roundtrip() {
+        for stride in [36, 72] {
+            let n = EXPERTS * ROWS * stride;
+            let dir = CODES + n / 4;
+            let tail = dir + n / 128;
+            let mut src: Vec<u8> = (0..n).map(|i| (100 + i % 3) as u8).collect();
+            assert_eq!(pack(&src, stride).unwrap().len(), tail);
+            for i in 0..256 {
+                src[i] = i as u8;
+            }
+            src[n - 16 * stride..].fill(0);
+            src[n - 1] = 255;
+            let mut buf = pack(&src, stride).unwrap();
+            assert_eq!(buf.last(), Some(&255));
+            assert!(!verify(&src, stride, &buf[..buf.len() - 1]));
+            buf[dir + 4] ^= 1;
+            assert!(!verify(&src, stride, &buf));
+            buf[dir + 4] ^= 1;
+            buf[CODES] ^= 1;
+            assert!(!verify(&src, stride, &buf));
+            for (i, v) in src.iter_mut().enumerate() {
+                *v = i as u8;
+            }
+            assert!(pack(&src, stride).is_none());
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct InklingLayerUpload {
@@ -111,6 +249,8 @@ pub struct InklingLayerUpload {
     pub w2_scale: *const u8,
     pub w2_amax: *const u8,
     pub w2_outer_denom: f32,
+    pub mxsp2_data: [*const u8; 2],
+    pub mxsp2_bytes: [usize; 2],
 }
 
 #[repr(C)]

@@ -2385,6 +2385,22 @@ impl InklingEngineRuntime {
                 .get_info(&format!("{}.mlp.experts.w13_weight_amax", p))
                 .is_err();
 
+            let s13 = st.tensor_bytes(&format!("{}.mlp.experts.w13_weight_scale", p))?;
+            let s2 = st.tensor_bytes(&format!("{}.mlp.experts.w2_weight_scale", p))?;
+            let mut packed = [Vec::new(), Vec::new()];
+            if is_mxfp8 {
+                anyhow::ensure!(s13.len() == 128 * 2304 * 72 && s2.len() == 128 * 2304 * 36,
+                    "invalid raw MX scale lengths at layer {phys}");
+                if std::env::var("INKLING_MXSCALEPAL2").as_deref() != Ok("0") {
+                    use inkling_cuda::mxscalepal2::pack;
+                    if let Some((a, b)) = pack(s13, 72).zip(pack(s2, 36)) {
+                        packed = [a, b];
+                    } else {
+                        eprintln!("[MXSCALEPAL2] L{phys} pack or verification failed, using raw UE8M0");
+                    }
+                }
+            }
+            // Both owners live through upload_layer's stream synchronization.
             let up = InklingLayerUpload {
                 attn_norm,
                 q_input_norm: q_in,
@@ -2414,13 +2430,15 @@ impl InklingEngineRuntime {
                 mlp_gate_bias: st.tensor_bytes(&format!("{}.mlp.gate.bias", p))?.as_ptr(),
                 is_mxfp8: if is_mxfp8 { 1 } else { 0 },
                 w13_fp4: st.tensor_bytes(&format!("{}.mlp.experts.w13_weight", p))?.as_ptr(),
-                w13_scale: st.tensor_bytes(&format!("{}.mlp.experts.w13_weight_scale", p))?.as_ptr(),
+                w13_scale: s13.as_ptr(),
                 w13_amax: if is_mxfp8 { std::ptr::null() } else { st.tensor_bytes(&format!("{}.mlp.experts.w13_weight_amax", p))?.as_ptr() },
                 w13_outer_denom: if is_mxfp8 { 1.0 } else { read_f32(&format!("{}.mlp.experts.w13_weight_outer_scale_denominator", p))? },
                 w2_fp4: st.tensor_bytes(&format!("{}.mlp.experts.w2_weight", p))?.as_ptr(),
-                w2_scale: st.tensor_bytes(&format!("{}.mlp.experts.w2_weight_scale", p))?.as_ptr(),
+                w2_scale: s2.as_ptr(),
                 w2_amax: if is_mxfp8 { std::ptr::null() } else { st.tensor_bytes(&format!("{}.mlp.experts.w2_weight_amax", p))?.as_ptr() },
                 w2_outer_denom: if is_mxfp8 { 1.0 } else { read_f32(&format!("{}.mlp.experts.w2_weight_outer_scale_denominator", p))? },
+                mxsp2_data: packed.each_ref().map(|v| if v.is_empty() { std::ptr::null() } else { v.as_ptr() }),
+                mxsp2_bytes: packed.each_ref().map(Vec::len),
             };
             gpu.upload_layer(phys as i32, is_global, &up)?;
         }
