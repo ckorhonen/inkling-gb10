@@ -364,13 +364,19 @@ fn main() -> anyhow::Result<()> {
                 .get("add_generation_prompt")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut rendered = render_chat_template(&msgs, tools.as_deref(), effort, add_gen);
-            if server::should_force_no_think_prefix_from_parts(
+            let force_text = server::should_force_no_think_prefix_from_parts(
                 val.get("reasoning_effort"),
                 val.get("chat_template_kwargs"),
                 tools.as_deref(),
                 &msgs,
-            ) {
+            );
+            let mut rendered = render_chat_template(
+                &msgs,
+                tools.as_deref(),
+                effort,
+                if force_text { false } else { add_gen },
+            );
+            if force_text {
                 rendered.push_str("<|message_model|><|content_text|>");
             }
             print!("{}", rendered);

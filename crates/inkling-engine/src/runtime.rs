@@ -2831,11 +2831,15 @@ fn parse_dflash2_config_meta(cfg_json: &serde_json::Value) -> Result<DFlash2Conf
                 .iter()
                 .all(|x| x.as_str() == Some("sliding_attention"))
     });
-    let swa_window_i64 = dcfg
+    let swa_window_i64 = match dcfg
         .get("sliding_window")
         .or_else(|| cfg_json.get("sliding_window"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(2048);
+    {
+        None => 2048,
+        Some(v) => v.as_i64().ok_or_else(|| {
+            anyhow::anyhow!("invalid dflash2 sliding_window={v} (expected integer 1..=262144)")
+        })?,
+    };
     if !(1..=262_144).contains(&swa_window_i64) {
         anyhow::bail!("unsupported dflash2 sliding_window={swa_window_i64} (expected 1..=262144)");
     }
@@ -2852,12 +2856,24 @@ fn parse_dflash2_config_meta(cfg_json: &serde_json::Value) -> Result<DFlash2Conf
                 "unsupported dflash2 loop_controller.type={ty:?} (expected \"gated_hidden_recurrence\")"
             );
         }
-        let rank_i64 = lc.get("rank").and_then(|v| v.as_i64()).unwrap_or(64);
+        let rank_i64 = match lc.get("rank") {
+            None => 64,
+            Some(v) => v.as_i64().ok_or_else(|| {
+                anyhow::anyhow!("invalid dflash2 loop_controller.rank={v} (expected integer 64)")
+            })?,
+        };
         if rank_i64 != 64 {
             anyhow::bail!("unsupported dflash2 loop_controller.rank={rank_i64} (expected 64)");
         }
         let rank = rank_i64 as i32;
-        let max_loops_i64 = lc.get("max_loops").and_then(|v| v.as_i64()).unwrap_or(3);
+        let max_loops_i64 = match lc.get("max_loops") {
+            None => 3,
+            Some(v) => v.as_i64().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid dflash2 loop_controller.max_loops={v} (expected integer 1..=3)"
+                )
+            })?,
+        };
         if !(1..=3).contains(&max_loops_i64) {
             anyhow::bail!(
                 "unsupported dflash2 loop_controller.max_loops={max_loops_i64} (expected 1..=3)"
@@ -5222,6 +5238,7 @@ pub fn load_dflash2_v5(
                     let b_pos: Vec<usize> = chunk.iter().map(|x| x.3).collect();
                     let (drafts, probs, _margins, _means) = self.gpu.draft_block8_batch_seq(&b_slots, &b_toks, &b_pos)?;
                     let bsam = crate::suffix_automaton::batch_sam_config();
+                    let mut conf_lens = [0usize; 16];
                     for (k, &(idx, _slot, anchor, _pos, max_l)) in chunk.iter().enumerate() {
                         anyhow::ensure!(
                             drafts[k][0] == anchor,
@@ -5230,40 +5247,44 @@ pub fn load_dflash2_v5(
                             anchor
                         );
                         seg_drafts[idx][..max_l].copy_from_slice(&drafts[k][..max_l]);
-                        let mut eff_l = max_l;
+                        seg_lens[idx] = max_l;
                         if bsam.enabled && b <= 8 {
-                            // Trim trailing low-confidence positions so BatchSAM refinement is reachable (P2-03).
                             let mut conf_l = 1usize;
                             while conf_l < max_l && probs[k][conf_l - 1] >= 0.50 {
                                 conf_l += 1;
                             }
-                            if conf_l < max_l {
-                                eff_l = conf_l;
-                            }
+                            conf_lens[idx] = conf_l;
                         }
-                        seg_lens[idx] = eff_l;
                     }
                     // r258 (Apache-2.0, chafreaky/spark-plug@4d9ee1bf): opt-in greedy-only BatchSamMatcher.
+                    // Only replace the full draft when SAM actually produces an extension beyond conf_l (P2-R02).
                     if bsam.enabled && b <= 8 {
                         let max_total = if b <= 4 { 32usize } else { 64usize };
                         let mut cur_total: usize = seg_lens.iter().sum();
                         for &(idx, _slot, anchor, _pos, max_l) in chunk {
-                            let cur_l = seg_lens[idx];
+                            let conf_l = conf_lens[idx].max(1).min(max_l);
+                            if conf_l >= max_l {
+                                continue;
+                            }
                             if let Some(merged) = crate::suffix_automaton::batch_sam_match_draft(
                                 &active[idx].history,
                                 anchor,
-                                &seg_drafts[idx][..cur_l],
+                                &seg_drafts[idx][..conf_l],
                                 max_l,
                                 bsam.min_match,
                                 bsam.max_k,
                                 bsam.max_pos,
                             ) {
-                                let room = max_total.saturating_sub(cur_total);
-                                let new_l = (cur_l + room).min(merged.len());
-                                if new_l > cur_l {
-                                    seg_drafts[idx][..new_l].copy_from_slice(&merged[..new_l]);
-                                    seg_lens[idx] = new_l;
-                                    cur_total += new_l - cur_l;
+                                if merged.len() > seg_lens[idx] || merged.len() > conf_l {
+                                    let old_l = seg_lens[idx];
+                                    let base_total = cur_total.saturating_sub(old_l);
+                                    let room = max_total.saturating_sub(base_total);
+                                    let new_l = merged.len().min(room).max(conf_l);
+                                    if new_l > old_l {
+                                        seg_drafts[idx][..new_l].copy_from_slice(&merged[..new_l]);
+                                        seg_lens[idx] = new_l;
+                                        cur_total = base_total + new_l;
+                                    }
                                 }
                             }
                         }

@@ -4419,6 +4419,84 @@ fn top_token_entry_bytes(tokenizer: &Tokenizer, tid: u32) -> (String, Vec<u8>) {
     (s, b)
 }
 
+/// Phase-aware nonstreaming parser with stop matching applied ONLY to visible content (P1-R07).
+pub(crate) fn split_inkling_output_with_stop(
+    raw_text: &str,
+    ignore_eos: bool,
+    start_in_text: bool,
+    stop_seqs: &[String],
+) -> (Option<String>, String, Vec<ParsedToolCall>, Option<String>, bool) {
+    let mut parser = if start_in_text {
+        InklingStreamParser::new_in_text(ignore_eos)
+    } else {
+        InklingStreamParser::new(ignore_eos)
+    };
+    let mut sm = if stop_seqs.is_empty() {
+        None
+    } else {
+        Some(StopMatcher::new(stop_seqs.to_vec()))
+    };
+    let mut rc_acc = String::new();
+    let mut vis_acc = String::new();
+    let mut tcs_acc: Vec<ParsedToolCall> = Vec::new();
+    let mut matched_stop: Option<String> = None;
+
+    let mut consume = |out: StreamChunkOut| {
+        if matched_stop.is_some() {
+            return;
+        }
+        if let Some(rs) = out.reasoning {
+            rc_acc.push_str(&rs);
+        }
+        if let Some(cs) = out.content {
+            if let Some(m) = sm.as_mut() {
+                let (prefix, hit) = m.push(&cs);
+                vis_acc.push_str(&prefix);
+                if let Some(s) = hit {
+                    matched_stop = Some(s);
+                    return;
+                }
+            } else {
+                vis_acc.push_str(&cs);
+            }
+        }
+        if matched_stop.is_none() {
+            tcs_acc.extend(out.tool_calls);
+        }
+    };
+
+    consume(parser.push(raw_text));
+    consume(parser.finish());
+    if matched_stop.is_none() {
+        if let Some(mut m) = sm.take() {
+            vis_acc.push_str(&m.finish());
+        }
+    }
+    let hit_marker = parser.hit_stop_marker();
+    let rc_opt = if rc_acc.is_empty() { None } else { Some(rc_acc) };
+    (rc_opt, vis_acc, tcs_acc, matched_stop, hit_marker)
+}
+
+fn truncate_logprobs_to_visible_bytes(lp_entries: &mut Vec<Value>, vis_len: usize) {
+    let mut seen = 0usize;
+    let mut keep = 0usize;
+    for entry in lp_entries.iter() {
+        let blen = entry
+            .get("bytes")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .or_else(|| entry.get("token").and_then(|v| v.as_str()).map(|s| s.len()))
+            .unwrap_or(0);
+        if seen + blen <= vis_len {
+            seen += blen;
+            keep += 1;
+        } else {
+            break;
+        }
+    }
+    lp_entries.truncate(keep);
+}
+
 fn assemble_chat_logprobs_with<F>(
     traces: &[crate::runtime::TokenLogprobTrace],
     mut decode_step: F,
@@ -5685,6 +5763,21 @@ fn handle_client(
                     }
                 }
             } else if req.logprobs == Some(true) && vision_payload.is_none() {
+                if !soft_tool_choice_enabled()
+                    && matches!(tool_choice, ToolChoicePolicy::Required | ToolChoicePolicy::Named(_))
+                {
+                    send_openai_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &req_id,
+                        &cors_origin,
+                        "logprobs=true is not supported together with required/named tool_choice",
+                        "invalid_request_error",
+                        Some("logprobs"),
+                        Some("unsupported_parameter_combination"),
+                    );
+                    return;
+                }
                 let top_k = req.top_logprobs.unwrap_or(0).min(20);
                 let (reply_tx, reply_rx) = mpsc::channel();
                 match tx.try_send(EngineMsg::GenerateChatLogprobs {
@@ -5703,7 +5796,7 @@ fn handle_client(
                             } else {
                                 InklingStreamParser::new(req.ignore_eos)
                             };
-                            let (rc_acc, mut vis_acc, lp_entries, hit_marker) = assemble_chat_logprobs_with(
+                            let (rc_acc, mut vis_acc, mut lp_entries, hit_marker) = assemble_chat_logprobs_with(
                                 &res.traces,
                                 |opt_tid| match opt_tid {
                                     Some(tid) => dec.push(&tokenizer, &[tid]),
@@ -5719,6 +5812,7 @@ fn handle_client(
                                 if hit.is_some() {
                                     vis_acc = prefix;
                                     matched_stop = true;
+                                    truncate_logprobs_to_visible_bytes(&mut lp_entries, vis_acc.len());
                                 } else {
                                     vis_acc = format!("{prefix}{}", sm.finish());
                                 }
@@ -5737,19 +5831,6 @@ fn handle_client(
                                     );
                                     return;
                                 }
-                            }
-                            if !soft_tool_choice_enabled() && !tool_choice_satisfied(&tool_choice, 0) {
-                                send_openai_error(
-                                    &mut stream,
-                                    "422 Unprocessable Entity",
-                                    &req_id,
-                                    &cors_origin,
-                                    "model did not emit a required tool call",
-                                    "invalid_response_error",
-                                    Some("tool_choice"),
-                                    Some("tool_choice_not_satisfied"),
-                                );
-                                return;
                             }
                             let stopped = matched_stop || (!req.ignore_eos && (res.hit_eos || hit_marker));
                             let finish_reason = if stopped { "stop" } else { "length" };
@@ -5807,32 +5888,9 @@ fn handle_client(
                 ) {
                     Ok(res) => {
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let (mut raw_for_parse, mut matched_stop) = (raw_text.clone(), false);
-                        if !stop_seqs.is_empty() {
-                            // Truncate raw_text on the earliest matched stop BEFORE tool-call parsing (P1-10).
-                            let mut earliest: Option<usize> = None;
-                            for s in &stop_seqs {
-                                if let Some(pos) = raw_text.find(s.as_str()) {
-                                    earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
-                                }
-                            }
-                            if let Some(pos) = earliest {
-                                raw_for_parse.truncate(pos);
-                                matched_stop = true;
-                            }
-                        }
-                        let (reasoning_content, mut text, raw_tcs) =
-                            split_inkling_output_with_phase(&raw_for_parse, req.ignore_eos, force_text_prefix);
-                        if !stop_seqs.is_empty() && !matched_stop {
-                            let mut sm = StopMatcher::new(stop_seqs);
-                            let (prefix, hit) = sm.push(&text);
-                            if hit.is_some() {
-                                text = prefix;
-                                matched_stop = true;
-                            } else {
-                                text = format!("{prefix}{}", sm.finish());
-                            }
-                        }
+                        let (reasoning_content, text, raw_tcs, matched_stop_opt, _hit_marker) =
+                            split_inkling_output_with_stop(&raw_text, req.ignore_eos, force_text_prefix, &stop_seqs);
+                        let matched_stop = matched_stop_opt.is_some();
                         let mut tool_calls: Vec<ParsedToolCall> = raw_tcs
                             .into_iter()
                             .filter(|tc| tool_choice_allows_declared(&tool_choice, &tc.name, active_tools))

@@ -7548,8 +7548,7 @@ static int multiseq_spec_run_visit(
         allow_tc_moe = (ev && ev[0] == '1' && ev[1] == '\0') ? 1 : 0;
     }
     int moe_rc = 0;
-    static const bool sector_pf_enabled = inkling::sector_env_prefill_enabled();
-    if (sector_pf_enabled && rt->sector_scratch && T >= rt->sector_min_m && T <= rt->sector_max_m &&
+    if (rt->sector_scratch && T >= rt->sector_min_m && T <= rt->sector_max_m &&
         (L.is_mxfp8 ? L.sector.has_mxfp8 : L.sector.has_nvfp4)) {
         moe_rc = sector_launch_layer(
             rt->sector_scratch, L.sector, L.is_mxfp8, rt->sector_skip, rt->sector_det,

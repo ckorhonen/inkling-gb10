@@ -1283,38 +1283,13 @@ pub(crate) fn handle_messages(
         ) {
             Ok(res) => {
                 let raw_text = meta.tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                let mut matched_stop: Option<String> = None;
-                let mut raw_for_parse = raw_text.clone();
-                if !prep.stop_sequences.is_empty() {
-                    let mut best: Option<(usize, String)> = None;
-                    for s in &prep.stop_sequences {
-                        if let Some(pos) = raw_text.find(s.as_str()) {
-                            if best.as_ref().is_none_or(|(bp, _)| pos < *bp) {
-                                best = Some((pos, s.clone()));
-                            }
-                        }
-                    }
-                    if let Some((pos, s)) = best {
-                        raw_for_parse.truncate(pos);
-                        matched_stop = Some(s);
-                    }
-                }
-                let (rc, mut text, tcs) = crate::server::split_inkling_output_with_phase(
-                    &raw_for_parse,
-                    false,
-                    prep.force_text_prefix,
-                );
-                if !prep.stop_sequences.is_empty() && matched_stop.is_none() {
-                    let mut sm = StopMatcher::new(prep.stop_sequences.clone());
-                    let (prefix, hit) = sm.push(&text);
-                    if let Some(s) = hit {
-                        text = prefix;
-                        matched_stop = Some(s);
-                    } else {
-                        let rem = sm.finish();
-                        text = format!("{prefix}{rem}");
-                    }
-                }
+                let (rc, text, tcs, matched_stop, _hit_marker) =
+                    crate::server::split_inkling_output_with_stop(
+                        &raw_text,
+                        false,
+                        prep.force_text_prefix,
+                        &prep.stop_sequences,
+                    );
                 let mut filtered_tcs: Vec<ParsedToolCall> = tcs
                     .into_iter()
                     .filter(|tc| tool_call_allowed_declared(&prep.tool_choice, &tc.name, prep.tools.as_deref()))
