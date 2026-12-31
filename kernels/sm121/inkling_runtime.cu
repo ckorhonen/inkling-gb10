@@ -1,5 +1,10 @@
 // Full End-to-End 48-Visit Inkling-2-Mini (inkling2_loop) GPU Runtime for NVIDIA GB10 (sm_121a)
 //
+// Apache-2.0 §4(b) modification notice:
+//   This file integrates modified Apache-2.0-derived varlen/prefill components documented
+//   in THIRD_PARTY_NOTICES.md (including spark-plug/Frankengine-derived prefill attention
+//   and MoE integration). See LICENSE-APACHE-2.0 and THIRD_PARTY_NOTICES.md for full terms.
+//
 // Executes the EXACT mathematical forward pass of Thinking Machines Inkling-2-Mini:
 //   - 24 physical layers -> 48 logical visits (prelude 0..6, core 6..18 x3 passes, postlude 18..24)
 //   - 8 logical Global Attention visits (Paged BF16 KV up to 1M tokens) + 40 SWA-1024 ring-buffer visits
@@ -5135,12 +5140,14 @@ struct RtScopedEv {
 
 static int pf_ctrl_window_rows() {
     static const int w = []() {
+        const int def_w = pf_gate_fused_ctrl_enabled() ? 8192 : 256;
         const char* env = getenv("INKLING_PF_CTRL_WINDOW");
-        if (!env || !env[0]) return 8192;
+        if (!env || !env[0]) return def_w;
         char* end = nullptr;
         long v = strtol(env, &end, 10);
-        if (end == env || *end != '\0' || v <= 0) return 0;
-        return (v >= 32 && v <= 8192) ? static_cast<int>(v) : 8192;
+        if (end == env || *end != '\0' || v < 0) return def_w;
+        if (v == 0) return 0;
+        return (v >= 32 && v <= 8192) ? static_cast<int>(v) : def_w;
     }();
     return w;
 }
@@ -5966,6 +5973,7 @@ static int pf_run_visit(
                                M >= rt->sector_min_m && M <= rt->sector_max_m &&
                                (L.is_mxfp8 ? L.sector.has_mxfp8 : L.sector.has_nvfp4);
     const bool fuse_post = !use_sector_pf &&
+                           !(ckpt_st_visit && ckpt_m < M) &&
                            pf_fused_moe_sconv4_enabled() &&
                            M >= fuse_min_m && M <= PF_MAX && RT_HIDDEN == 2304 &&
                            pf->d_y_slots && pf->d_top8_w && pf->d_moe_out && cur_out &&

@@ -41,12 +41,12 @@ cargo run -q --locked --bin inkling-gb10 -- verify-smt --out-dir "$work_dir/expo
 cmp "$work_dir/exported/25_long_dp_and_route_prof.smt2" verification/smt/25_long_dp_and_route_prof.smt2
 echo "  Exported theorem 25 matches the checked-in proof byte-for-byte."
 
-# 58 theorem IDs, with four separate theorem-54 files: exactly 61 files.
+# 60 theorem IDs, with four separate theorem-54 files: exactly 63 files.
 # The fixed manifest checks coverage as well as exact ordered query signatures.
 shopt -s nullglob
 proof_files=(verification/smt/*.smt2)
-if [[ "${#proof_files[@]}" -ne 61 ]]; then
-  echo "ERROR: expected exactly 61 SMT files covering 01..58, found ${#proof_files[@]}" >&2
+if [[ "${#proof_files[@]}" -ne 63 ]]; then
+  echo "ERROR: expected exactly 63 SMT files covering 01..60, found ${#proof_files[@]}" >&2
   exit 1
 fi
 proved=0
@@ -137,18 +137,20 @@ done <<'THEOREMS'
 56_softcap_safe_pruning_and_tiebreak.smt2|unsat unsat
 57_bf11_mxscalepal2_roundtrip.smt2|unsat unsat unsat unsat unsat unsat unsat
 58_ddtree_swa40_winning_path_commit.smt2|unsat
+59_pf_fused_nvfp4_quant_barrier_discard.smt2|unsat
+60_single_pass_8k_fuse_post_ckpt_safety.smt2|unsat
 THEOREMS
-if [[ "$proved" -ne 61 || "$queries" -ne 80 ]]; then
-  echo "ERROR: expected exactly 61 theorem files and 80 query results, got $proved files/$queries queries" >&2
+if [[ "$proved" -ne 63 || "$queries" -ne 82 ]]; then
+  echo "ERROR: expected exactly 63 theorem files and 82 query results, got $proved files/$queries queries" >&2
   exit 1
 fi
-echo "  Verified $proved/61 standalone SMT files (80 exact query results)."
+echo "  Verified $proved/63 standalone SMT files (82 exact query results)."
 
 # Every *_sat file is required. Most emit just 'sat'; five also emit fixed
 # get-value results, compared exactly after whitespace normalization.
 witness_files=(verification/smt_sat/*_sat.smt2)
-if [[ "${#witness_files[@]}" -ne 37 ]]; then
-  echo "ERROR: expected exactly 37 SMT witnesses, found ${#witness_files[@]}" >&2
+if [[ "${#witness_files[@]}" -ne 39 ]]; then
+  echo "ERROR: expected exactly 39 SMT witnesses, found ${#witness_files[@]}" >&2
   exit 1
 fi
 sat_ok=0
@@ -203,12 +205,14 @@ done <<'WITNESSES'
 56_fp32_presaturation_division_collapse_sat.smt2|sat
 56_softcap_safe_pruning_and_tiebreak_sat.smt2|sat
 57_bf11_mxscalepal2_roundtrip_sat.smt2|sat
+59_pf_fused_nvfp4_quant_barrier_discard_sat.smt2|sat
+60_single_pass_8k_fuse_post_ckpt_safety_sat.smt2|sat
 WITNESSES
-if [[ "$sat_ok" -ne 37 ]]; then
-  echo "ERROR: expected exactly 37 witness checks, got $sat_ok" >&2
+if [[ "$sat_ok" -ne 39 ]]; then
+  echo "ERROR: expected exactly 39 witness checks, got $sat_ok" >&2
   exit 1
 fi
-echo "  Verified $sat_ok/37 premise and counterexample witnesses."
+echo "  Verified $sat_ok/39 premise and counterexample witnesses."
 
 echo "=== 3. Byte-for-Byte Inkling-2-Mini Marker & Chat Template Parity ==="
 python3 scripts/check_marker_parity.py

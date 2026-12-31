@@ -1,5 +1,5 @@
 ; Theorem 28. Enabled window path, no LoRA, one ordered stream.
-; inkling_runtime.cu:4700-4723,5021-5096,5338-5346,5365-5404,5581-5601.
+; inkling_runtime.cu:5141-5153,5466-5506,5879-5906.
 (set-logic QF_NIA)
 (define-const P Int 8192)
 (define-const H Int 2304)
@@ -13,9 +13,9 @@
 (declare-const n Int)
 (declare-const fused Bool)
 ; Post-parser values. Disabled attention is outside the window path.
-(assert (and (<= 1 M P) (<= 32 w 1024) (or (= o (- 1)) (= o 0) (<= 32 o P))))
+(assert (and (<= 1 M P) (<= 32 w P) (or (= o (- 1)) (= o 0) (<= 32 o P))))
 (assert (and (<= 6 phys 17) (<= 0 b 7)))
-(define-fun v () Int (ite (= o 0) M (ite (> o 0) o (* 2 w))))
+(define-fun v () Int (ite (= o 0) M (ite (> o 0) o (ite (> (* 2 w) P) P (* 2 w)))))
 (define-fun bp () Int (+ b (ite (= (mod phys 6) 0) 1 0)))
 ; n = number of attention iterations. a,p are arbitrary live iterations.
 (assert (and (> n 0) (< (* (- n 1) w) M) (<= M (* n w))))
@@ -40,17 +40,17 @@
 (define-fun regen3 () Int (+ (* 2 n) 1 (* 2 p)))
 (define-fun use3 () Int (+ regen3 1))
 (define-fun mend () Int (+ regen3 2))
-; Only the default unfused five-buffer footprint. No cache residency claim.
+; Only the default unfused five-buffer footprint at w in {192, 256}. No cache residency claim.
 (define-fun ws ((r Int) (planes Int)) Int
   (+ (* r H (+ (* planes 4) 8)) (* r 64 2)))
 ; REFUTE
-(assert (or (not (<= 1 v P)) (and (= o (- 1)) (> v 2048))
+(assert (or (not (<= 1 v P))
             (and (= o 0) (or (distinct p 0) (distinct D M)))
             (not (<= 0 bp 8)) (not (slice x w A)) (not (slice y v D))
             (not (fits A 3 (ite (= (mod phys 6) 5) 3 1)
-                           (ite (and fused (<= b 4)) 3 1)))
+                           (ite (and fused (<= b 4) (<= (* 3 w) P)) 3 1)))
             (not (fits D 1 1 1))
             (> aend regen3) (>= regen3 use3) (>= use3 mend)
-            (and (= w 192) (= o (- 1)) (not fused)
+            (and (or (= w 192) (= w 256)) (= o (- 1)) (not fused)
                  (or (> (ws A 6) 25165824) (> (ws D 2) 25165824)))))
 (check-sat)

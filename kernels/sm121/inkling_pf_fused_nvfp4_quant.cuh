@@ -96,9 +96,10 @@ __device__ __forceinline__ bool pf_fused_nvfp4_claim_last_cta(
     return is_last_cta != 0;
 }
 
-// Per-row FP16 -> NVFP4 quantization inside the final W13 CTA (16 warps, 1 row per warp).
+// Per-row FP16 -> NVFP4 quantization inside the final W13 CTA (1 row per warp;
+// production instantiates WARPS=8 -> 18,432 B SMEM, default template WARPS=16 -> 36,864 B SMEM).
 // Bit-exact to pf_quant_to_nvfp4_row_kernel<__half, K_DIM, USE_46_MAE, USE_46_AMAX256, false>.
-// Requires smem capacity >= WARPS * K_DIM * sizeof(__half) (16 * 1152 * 2 = 36,864 B).
+// Requires smem capacity >= WARPS * K_DIM * sizeof(__half).
 template <int K_DIM, bool USE_46_MAE, bool USE_46_AMAX256, int WARPS = 16>
 __device__ __forceinline__ void pf_fused_nvfp4_quant_tile_impl(
     const __half* __restrict__ inter_h,
@@ -134,6 +135,10 @@ __device__ __forceinline__ void pf_fused_nvfp4_quant_tile_impl(
         }
         __syncwarp();
 
+// Policy note: discard.global.L2 is NOT gated by INKLING_L2_HINTS (build.rs sets
+// -DINKLING_L2_HINTS=0 on CUDA < 13.4 only for createpolicy.L2::evict_first helpers in
+// inkling_l2.cuh). discard.global.L2 is supported on sm_100+ / CUDA 13.0 and is controlled
+// independently at runtime by INKLING_PF_WGEMM_FUSED_DISCARD=0/1.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
         if (fq.discard_l2 && lane < L2_LINES) {
             const uint8_t* line = reinterpret_cast<const uint8_t*>(src) + lane * 128;

@@ -1,4 +1,4 @@
-; Theorem 28 premises at the last attention window and full MLP. Expected sat.
+; Theorem 28 premises at the expanded maximum window w=8192, o=-1, n=1. Expected sat.
 (set-logic QF_NIA)
 (define-const P Int 8192)
 (declare-const M Int)
@@ -9,13 +9,13 @@
 (declare-const a Int)
 (declare-const p Int)
 (declare-const n Int)
-(assert (and (<= 1 M P) (<= 32 w 1024) (or (= o (- 1)) (= o 0) (<= 32 o P))))
+(assert (and (<= 1 M P) (<= 32 w P) (or (= o (- 1)) (= o 0) (<= 32 o P))))
 (assert (and (<= 6 phys 17) (<= 0 b 7)))
-(define-fun v () Int (ite (= o 0) M (ite (> o 0) o (* 2 w))))
+(define-fun v () Int (ite (= o 0) M (ite (> o 0) o (ite (> (* 2 w) P) P (* 2 w)))))
 (assert (and (> n 0) (< (* (- n 1) w) M) (<= M (* n w))))
 (define-fun x () Int (* a w))
 (define-fun y () Int (* p v))
 (assert (and (>= a 0) (>= p 0) (< x M) (< y M)))
-(assert (and (= M P) (= w 192) (= o 0) (= phys 12) (= b 7)
-             (= a 42) (= n 43) (= p 0) (= v P)))
+(assert (and (= M P) (= w P) (= o (- 1)) (= phys 12) (= b 7)
+             (= a 0) (= n 1) (= p 0) (= v P)))
 (check-sat)

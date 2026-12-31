@@ -7,12 +7,15 @@
 //   - ScaleSteps=4 direct-register W scales for NVFP4 (4x fewer scale loads), __ldg W scales for MXFP8.
 //   - Consumes inkling-gb10's existing LPT flat worklist (d_moe_worklist/d_moe_num_tiles/d_exp_offsets/d_exp_tokens).
 //   - Uses official Inkling-2-Mini w13_outer_denom + exact FP32 pf_situ_softcap (NO fixed-0.5 outer scale hack).
-//   - NVFP4 writes __half [n_pairs, 1152] (feeds existing Four-Over-Six quant_h + r257 W2).
+//   - NVFP4 writes __half [n_pairs, 1152] with optional last-CTA fused Four-Over-Six
+//     NVFP4 quantization and 128B discard.global.L2 (inkling_pf_fused_nvfp4_quant.cuh;
+//     INKLING_PF_WGEMM_FUSED_QUANT=0 / INKLING_PF_WGEMM_FUSED_DISCARD=0 kill-switches).
 //   - MXFP8 writes __nv_bfloat16 [n_pairs, 1152] (feeds existing MXFP8 quant + r257 W2).
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 #include "inkling_pf_fused_nvfp4_quant.cuh"
@@ -513,15 +516,43 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_mxfp8_w13_wl_kernel(
 #endif
 }
 
+inline bool wg_ensure_smem_mxfp8() {
+    static std::atomic<int> state{0};
+    int s = state.load(std::memory_order_acquire);
+    if (s != 0) return s > 0;
+    cudaError_t e2 = cudaFuncSetAttribute(
+        pf_wgemm_mxfp8_w13_wl_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        Mxfp8W13Cfg::SMEM);
+    if (e2 != cudaSuccess) cudaGetLastError();
+    int next = (e2 == cudaSuccess) ? 1 : -1;
+    state.store(next, std::memory_order_release);
+    return next > 0;
+}
+
+inline bool wg_ensure_smem_nvfp4(bool fused) {
+    static std::atomic<int> state_unfused{0};
+    static std::atomic<int> state_fused{0};
+    std::atomic<int>& state = fused ? state_fused : state_unfused;
+    int s = state.load(std::memory_order_acquire);
+    if (s != 0) return s > 0;
+    cudaError_t err = fused
+        ? cudaFuncSetAttribute(
+              pf_wgemm_nvfp4_w13_wl_kernel<true>,
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              Nvfp4W13Cfg::SMEM)
+        : cudaFuncSetAttribute(
+              pf_wgemm_nvfp4_w13_wl_kernel<false>,
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              Nvfp4W13Cfg::SMEM);
+    if (err != cudaSuccess) cudaGetLastError();
+    int next = (err == cudaSuccess) ? 1 : -1;
+    state.store(next, std::memory_order_release);
+    return next > 0;
+}
+
 inline bool wg_ensure_smem() {
-    static int state = 0;
-    if (state != 0) return state > 0;
-    cudaError_t e1 = cudaFuncSetAttribute(pf_wgemm_nvfp4_w13_wl_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Nvfp4W13Cfg::SMEM);
-    cudaError_t e1f = cudaFuncSetAttribute(pf_wgemm_nvfp4_w13_wl_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Nvfp4W13Cfg::SMEM);
-    cudaError_t e2 = cudaFuncSetAttribute(pf_wgemm_mxfp8_w13_wl_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Mxfp8W13Cfg::SMEM);
-    state = (e1 == cudaSuccess && e1f == cudaSuccess && e2 == cudaSuccess) ? 1 : -1;
-    if (state < 0) cudaGetLastError();
-    return state > 0;
+    return wg_ensure_smem_nvfp4(false) && wg_ensure_smem_mxfp8();
 }
 
 } // namespace inkling::pf_wgemm
