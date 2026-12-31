@@ -1,5 +1,6 @@
 //! CLI entrypoint for `inkling-gb10` (NVIDIA DGX Spark GB10 `sm_121a` Inkling-2-Mini Engine).
 
+mod anthropic;
 mod online_budget;
 mod runtime;
 mod scheduler;

@@ -141,6 +141,54 @@ fn role_token(role: &str) -> &'static str {
     }
 }
 
+/// Validate that every assistant `tool_calls[].function.arguments` entry is either a JSON object
+/// or a JSON string whose parsed value is a JSON object.
+/// Leaves `render_chat_template` byte-identical for valid inputs while allowing HTTP handlers to
+/// fail loudly with HTTP 400 instead of silently collapsing malformed arguments to `{}`.
+pub fn validate_assistant_tool_call_arguments(messages: &[ChatMessage]) -> Result<(), String> {
+    for (msg_idx, m) in messages.iter().enumerate() {
+        if m.role != "assistant" {
+            continue;
+        }
+        let Some(tcs) = &m.tool_calls else {
+            continue;
+        };
+        for (tc_idx, tc) in tcs.iter().enumerate() {
+            match &tc.function.arguments {
+                Value::Object(_) => {}
+                Value::String(s) => {
+                    let parsed = serde_json::from_str::<Value>(s.trim()).map_err(|e| {
+                        format!(
+                            "messages[{msg_idx}].tool_calls[{tc_idx}].function.arguments ({}) is not valid JSON: {e}",
+                            tc.function.name
+                        )
+                    })?;
+                    if !parsed.is_object() {
+                        return Err(format!(
+                            "messages[{msg_idx}].tool_calls[{tc_idx}].function.arguments ({}) must decode to a JSON object",
+                            tc.function.name
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "messages[{msg_idx}].tool_calls[{tc_idx}].function.arguments ({}) must be a JSON object or JSON object string, got {}",
+                        tc.function.name,
+                        match other {
+                            Value::Null => "null",
+                            Value::Bool(_) => "boolean",
+                            Value::Number(_) => "number",
+                            Value::Array(_) => "array",
+                            _ => "unexpected value",
+                        }
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exact Rust mirror of `render_inkling_engine_chat_template` in `validate_markers.py`.
 pub fn render_chat_template(
     messages: &[ChatMessage],
@@ -304,12 +352,31 @@ pub fn render_chat_template(
             for tc in m.tool_calls.as_ref().unwrap() {
                 let fn_name = &tc.function.name;
                 let parsed_args: Value = match &tc.function.arguments {
-                    Value::String(s) => serde_json::from_str::<Value>(s)
-                        .ok()
-                        .filter(|v| v.is_object())
-                        .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+                    Value::String(s) => match serde_json::from_str::<Value>(s) {
+                        Ok(v) if v.is_object() => v,
+                        Ok(_) => {
+                            eprintln!(
+                                "[TEMPLATE] warning: assistant tool_call '{}' arguments string is not a JSON object; falling back to {{}}",
+                                fn_name
+                            );
+                            Value::Object(serde_json::Map::new())
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[TEMPLATE] warning: assistant tool_call '{}' has malformed JSON arguments ({}); falling back to {{}}",
+                                fn_name, err
+                            );
+                            Value::Object(serde_json::Map::new())
+                        }
+                    },
                     Value::Object(o) => Value::Object(o.clone()),
-                    _ => Value::Object(serde_json::Map::new()),
+                    _ => {
+                        eprintln!(
+                            "[TEMPLATE] warning: assistant tool_call '{}' arguments is not an object or JSON string; falling back to {{}}",
+                            fn_name
+                        );
+                        Value::Object(serde_json::Map::new())
+                    }
                 };
                 // Exact C++ key order: {"name":...,"args":{...}}
                 let name_json = serde_json::to_string(fn_name).unwrap();
@@ -513,5 +580,30 @@ mod tests {
         assert!(rendered.contains("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"a\":{\"b\":3,\"d\":2},\"z\":1}}<|end_message|>"));
         assert!(rendered.contains("<|message_tool|>get_weather<|content_text|>{\"temp_f\": 38}<|end_message|>"));
         assert!(validate_rendered_trajectory(&rendered, Some(1)).is_empty());
+    }
+
+    #[test]
+    fn validates_assistant_tool_call_arguments() {
+        let mk = |args: Value| {
+            vec![ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                name: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: Some("call_1".into()),
+                    function: ToolFunctionCall {
+                        name: "lookup".into(),
+                        arguments: args,
+                    },
+                }]),
+            }]
+        };
+        assert!(validate_assistant_tool_call_arguments(&mk(json!({"k": "v"}))).is_ok());
+        assert!(validate_assistant_tool_call_arguments(&mk(json!("{\"k\":\"v\"}"))).is_ok());
+        assert!(validate_assistant_tool_call_arguments(&mk(json!("{bad"))).is_err());
+        assert!(validate_assistant_tool_call_arguments(&mk(json!("[1,2]"))).is_err());
+        assert!(validate_assistant_tool_call_arguments(&mk(json!(null))).is_err());
     }
 }

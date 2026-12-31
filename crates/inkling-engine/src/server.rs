@@ -16,7 +16,9 @@ use anyhow::Result;
 use inkling_core::budget::{MemoryBudgetPlan, MemoryBudgetRequest};
 use inkling_core::config::Inkling2Config;
 use inkling_core::lora_pool::AdapterDescriptor;
-use inkling_core::template::{render_chat_template, ChatMessage, ReasoningEffort};
+use inkling_core::template::{
+    render_chat_template, validate_assistant_tool_call_arguments, ChatMessage, ReasoningEffort,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -54,12 +56,15 @@ struct CompletionRequest {
     #[serde(default = "default_completion_max_tokens")]
     max_tokens: usize,
     #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
     ignore_eos: bool,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     stream_options: Option<Value>,
+    #[serde(default)]
+    stop: Option<Value>,
     #[serde(default)]
     cache_salt: Option<String>,
     #[serde(default)]
@@ -68,6 +73,10 @@ struct CompletionRequest {
     echo: bool,
     #[serde(default)]
     logprobs: Option<Value>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +87,14 @@ struct ChatCompletionRequest {
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
     max_completion_tokens: Option<usize>,
@@ -86,7 +103,6 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     stream_options: Option<Value>,
     #[serde(default)]
     cache_salt: Option<String>,
@@ -98,6 +114,10 @@ struct ChatCompletionRequest {
     logprobs: Option<bool>,
     #[serde(default)]
     top_logprobs: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
 }
 
 #[allow(dead_code)]
@@ -127,7 +147,7 @@ fn pages_for_tokens(tokens: usize) -> usize {
     }
 }
 
-fn validate_generation_bounds(
+pub(crate) fn validate_generation_bounds(
     prompt_tokens: usize,
     max_tokens: usize,
     max_context_tokens: usize,
@@ -901,7 +921,7 @@ fn ms_spec_max_l_for_pos(pos: usize, desired_l: usize, max_kv_toks: usize) -> us
     limit.max(1)
 }
 
-fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
+pub(crate) fn validate_prompt_token_ids(ids: &[u32]) -> Result<(), String> {
     let vocab_size = inkling_core::config::Inkling2Config::INKLING_2_MINI.vocab_size_unpadded as u32;
     if let Some(&bad) = ids.iter().find(|&&id| id >= vocab_size) {
         return Err(format!(
@@ -955,7 +975,7 @@ fn resolve_prompt_ids(
 /// O(1) rolling-window UTF-8 safe incremental decoder.
 /// Keeps only the last `CTX_WINDOW` tokens before `new_ids` to preserve BPE leading-space
 /// context without O(N^2) full-prefix re-decoding on 4K+ token generations.
-struct IncrementalUtf8Decoder {
+pub(crate) struct IncrementalUtf8Decoder {
     ctx_window: Vec<u32>,
     pending_ids: Vec<u32>,
 }
@@ -963,7 +983,7 @@ struct IncrementalUtf8Decoder {
 impl IncrementalUtf8Decoder {
     const CTX_WINDOW: usize = 8;
 
-    fn new(_capacity: usize) -> Self {
+    pub(crate) fn new(_capacity: usize) -> Self {
         Self {
             ctx_window: Vec::with_capacity(Self::CTX_WINDOW),
             pending_ids: Vec::with_capacity(16),
@@ -992,7 +1012,7 @@ impl IncrementalUtf8Decoder {
         full[start..].to_string()
     }
 
-    fn push(&mut self, tokenizer: &Tokenizer, new_ids: &[u32]) -> String {
+    pub(crate) fn push(&mut self, tokenizer: &Tokenizer, new_ids: &[u32]) -> String {
         if new_ids.is_empty() {
             return String::new();
         }
@@ -1036,7 +1056,7 @@ impl IncrementalUtf8Decoder {
         String::new()
     }
 
-    fn finish(&mut self, tokenizer: &Tokenizer) -> String {
+    pub(crate) fn finish(&mut self, tokenizer: &Tokenizer) -> String {
         if self.pending_ids.is_empty() {
             return String::new();
         }
@@ -1294,6 +1314,7 @@ impl InklingStreamParser {
         self.malformed_tool_calls
     }
 
+    #[allow(dead_code)]
     pub fn emitted_tool_calls(&self) -> usize {
         self.next_tool_idx
     }
@@ -1583,7 +1604,7 @@ fn split_inkling_output(raw: &str, ignore_eos: bool) -> (Option<String>, String,
     split_inkling_output_with_phase(raw, ignore_eos, false)
 }
 
-fn split_inkling_output_with_phase(
+pub(crate) fn split_inkling_output_with_phase(
     raw: &str,
     ignore_eos: bool,
     start_in_text: bool,
@@ -1632,17 +1653,17 @@ fn usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usi
     })
 }
 
-struct ServerMeta {
-    budget: MemoryBudgetPlan,
-    adapter_slots: BTreeMap<String, i32>,
-    max_concurrent_seqs: usize,
-    max_context_tokens: usize,
-    worker_alive: Arc<AtomicBool>,
-    tokenizer: Arc<Tokenizer>,
+pub(crate) struct ServerMeta {
+    pub(crate) budget: MemoryBudgetPlan,
+    pub(crate) adapter_slots: BTreeMap<String, i32>,
+    pub(crate) max_concurrent_seqs: usize,
+    pub(crate) max_context_tokens: usize,
+    pub(crate) worker_alive: Arc<AtomicBool>,
+    pub(crate) tokenizer: Arc<Tokenizer>,
 }
 
 impl ServerMeta {
-    fn resolve_slot(&self, model_name: &str) -> Result<i32> {
+    pub(crate) fn resolve_slot(&self, model_name: &str) -> Result<i32> {
         if model_name == "base" || model_name == "Inkling-2-Mini" {
             return Ok(-1);
         }
@@ -1653,13 +1674,13 @@ impl ServerMeta {
     }
 }
 
-enum GenEvent {
+pub(crate) enum GenEvent {
     Tokens(Vec<u32>),
     Done(StreamGenResult),
     Error(String),
 }
 
-struct GenJob {
+pub(crate) struct GenJob {
     prompt_ids: Vec<u32>,
     vision: Option<Vec<(PreprocessedImage, usize)>>,
     max_tokens: usize,
@@ -1678,7 +1699,7 @@ impl Drop for ClientClosedGuard {
     }
 }
 
-enum EngineMsg {
+pub(crate) enum EngineMsg {
     Generate(GenJob),
     ScoreLogprobs {
         prompt_ids: Vec<u32>,
@@ -3454,7 +3475,7 @@ fn engine_worker(
 }
 
 #[derive(Debug)]
-enum DispatchErr {
+pub(crate) enum DispatchErr {
     Busy,
     Disconnected,
     Failed(String),
@@ -3470,7 +3491,7 @@ impl std::fmt::Display for DispatchErr {
     }
 }
 
-fn dispatch_generation(
+pub(crate) fn dispatch_generation(
     tx: &mpsc::SyncSender<EngineMsg>,
     prompt_ids: &[u32],
     vision: Option<Vec<(PreprocessedImage, usize)>>,
@@ -3513,11 +3534,172 @@ fn dispatch_generation(
     Err(DispatchErr::Disconnected)
 }
 
-fn send_json(stream: &mut TcpStream, status: &str, body: &Value) -> std::io::Result<()> {
+// --- Phase A OpenAI & Anthropic shared HTTP compatibility helpers (zero GPU hot-path overhead) ---
+
+static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn server_boot_unix_secs() -> u64 {
+    static BOOT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BOOT.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    })
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_else(|_| server_boot_unix_secs())
+}
+
+pub(crate) fn next_request_id(prefix: &str) -> String {
+    let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", server_boot_unix_secs())
+}
+
+fn sanitize_incoming_request_id(raw: Option<&str>) -> String {
+    if let Some(s) = raw {
+        let t = s.trim();
+        if !t.is_empty()
+            && t.len() <= 128
+            && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return t.to_string();
+        }
+    }
+    next_request_id("req")
+}
+
+fn configured_cors_origin() -> String {
+    std::env::var("INKLING_CORS_ORIGIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "*".to_string())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_api_auth(authorization: Option<&str>, x_api_key: Option<&str>) -> bool {
+    let Ok(expected) = std::env::var("INKLING_API_KEY") else {
+        return true;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    let expected_bytes = expected.as_bytes();
+    if let Some(key) = x_api_key.map(|s| s.trim()) {
+        if constant_time_eq(key.as_bytes(), expected_bytes) {
+            return true;
+        }
+    }
+    if let Some(auth) = authorization.map(|s| s.trim()) {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            if constant_time_eq(tok.trim().as_bytes(), expected_bytes) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn strict_sampling_enabled() -> bool {
+    std::env::var("INKLING_STRICT_SAMPLING").ok().as_deref() == Some("1")
+}
+
+fn validate_openai_sampling(
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+) -> Result<(), (String, &'static str, &'static str)> {
+    if let Some(t) = temperature {
+        if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+            return Err((
+                "temperature must be a finite number in [0.0, 2.0]".to_string(),
+                "temperature",
+                "invalid_value",
+            ));
+        }
+        if t != 0.0 {
+            if strict_sampling_enabled() {
+                return Err((
+                    "greedy-only backend: nonzero temperature is unsupported (unset INKLING_STRICT_SAMPLING to allow fallback)".to_string(),
+                    "temperature",
+                    "unsupported_value",
+                ));
+            }
+            eprintln!("[API] warning: nonzero temperature={t} requested on greedy-only backend");
+        }
+    }
+    if let Some(p) = top_p {
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err((
+                "top_p must be a finite number in (0.0, 1.0]".to_string(),
+                "top_p",
+                "invalid_value",
+            ));
+        }
+        if p != 1.0 {
+            if strict_sampling_enabled() {
+                return Err((
+                    "greedy-only backend: top_p != 1.0 is unsupported (unset INKLING_STRICT_SAMPLING to allow fallback)".to_string(),
+                    "top_p",
+                    "unsupported_value",
+                ));
+            }
+            eprintln!("[API] warning: top_p={p} requested on greedy-only backend");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn openai_error_json(
+    message: &str,
+    err_type: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Value {
+    json!({
+        "error": {
+            "message": message,
+            "type": err_type,
+            "param": param,
+            "code": code
+        }
+    })
+}
+
+pub(crate) fn send_json_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &Value,
+    req_id: &str,
+    cors_origin: &str,
+    sampling_disclosed: bool,
+) -> std::io::Result<()> {
     let payload = serde_json::to_string(body).unwrap();
+    let extra = if sampling_disclosed {
+        "X-Inkling-Sampling: greedy-only\r\n"
+    } else {
+        ""
+    };
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Request-Id: {req_id}\r\nRequest-Id: {req_id}\r\nAccess-Control-Allow-Origin: {cors_origin}\r\nAccess-Control-Expose-Headers: X-Request-Id, Request-Id, X-Inkling-Sampling\r\n{extra}Connection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -3525,8 +3707,36 @@ fn send_json(stream: &mut TcpStream, status: &str, body: &Value) -> std::io::Res
     stream.flush()
 }
 
-fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+fn send_openai_error(
+    stream: &mut TcpStream,
+    status: &str,
+    req_id: &str,
+    cors_origin: &str,
+    message: &str,
+    err_type: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) {
+    let body = openai_error_json(message, err_type, param, code);
+    let _ = send_json_with_headers(stream, status, &body, req_id, cors_origin, true);
+}
+
+fn send_cors_preflight(stream: &mut TcpStream, req_id: &str, cors_origin: &str) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 204 No Content\r\nX-Request-Id: {req_id}\r\nAccess-Control-Allow-Origin: {cors_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-Request-Id\r\nAccess-Control-Expose-Headers: X-Request-Id, Request-Id, X-Inkling-Sampling\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes())?;
+    stream.flush()
+}
+
+fn write_sse_headers_with_meta(
+    stream: &mut TcpStream,
+    req_id: &str,
+    cors_origin: &str,
+) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Request-Id: {req_id}\r\nRequest-Id: {req_id}\r\nAccess-Control-Allow-Origin: {cors_origin}\r\nAccess-Control-Expose-Headers: X-Request-Id, Request-Id, X-Inkling-Sampling\r\nX-Inkling-Sampling: greedy-only\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(hdr.as_bytes())?;
     stream.flush()
 }
@@ -3536,9 +3746,463 @@ fn write_sse_event(stream: &mut TcpStream, payload: &Value) -> std::io::Result<(
     stream.flush()
 }
 
+pub(crate) fn write_sse_named_event(
+    stream: &mut TcpStream,
+    event_name: &str,
+    payload: &Value,
+) -> std::io::Result<()> {
+    write!(stream, "event: {event_name}\ndata: {payload}\n\n")?;
+    stream.flush()
+}
+
 fn write_sse_done(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.write_all(b"data: [DONE]\n\n")?;
     stream.flush()
+}
+
+fn parse_stream_include_usage(val: Option<&Value>) -> Result<bool, String> {
+    let Some(v) = val else {
+        return Ok(false);
+    };
+    if v.is_null() {
+        return Ok(false);
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "stream_options must be an object".to_string())?;
+    match obj.get("include_usage") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("stream_options.include_usage must be a boolean".to_string()),
+    }
+}
+
+pub(crate) fn parse_stop_sequences(val: Option<&Value>, max_count: usize) -> Result<Vec<String>, String> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => {
+            if s.is_empty() {
+                return Err("stop string must be non-empty".to_string());
+            }
+            Ok(vec![s.clone()])
+        }
+        Value::Array(arr) => {
+            if arr.len() > max_count {
+                return Err(format!("stop array exceeds maximum of {max_count} sequences"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("stop[{i}] must be a string"));
+                };
+                if s.is_empty() {
+                    return Err(format!("stop[{i}] must be non-empty"));
+                }
+                if !out.contains(&s.to_string()) {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("stop must be a string or an array of strings".to_string()),
+    }
+}
+
+/// Rolling suffix-buffered stop-sequence matcher (only allocated when `stop` is non-empty).
+pub(crate) struct StopMatcher {
+    stops: Vec<String>,
+    max_len: usize,
+    pending: String,
+}
+
+impl StopMatcher {
+    pub(crate) fn new(stops: Vec<String>) -> Self {
+        let max_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        Self {
+            stops,
+            max_len,
+            pending: String::new(),
+        }
+    }
+
+    /// Push a text chunk; returns `(safe_prefix_to_emit, matched_stop_if_any)`.
+    pub(crate) fn push(&mut self, chunk: &str) -> (String, Option<String>) {
+        self.pending.push_str(chunk);
+        // Find earliest stop match in pending buffer.
+        let mut best: Option<(usize, &str)> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.pending.find(s.as_str()) {
+                if best.is_none_or(|(bp, bl)| pos < bp || (pos == bp && s.len() > bl.len())) {
+                    best = Some((pos, s.as_str()));
+                }
+            }
+        }
+        if let Some((pos, matched)) = best {
+            let prefix = self.pending[..pos].to_string();
+            let hit = matched.to_string();
+            self.pending.clear();
+            return (prefix, Some(hit));
+        }
+        // Keep up to `max_len - 1` trailing bytes that might start a stop string across chunk boundary.
+        let keep_target = self.max_len.saturating_sub(1);
+        if self.pending.len() <= keep_target {
+            return (String::new(), None);
+        }
+        let mut split_idx = self.pending.len() - keep_target;
+        while split_idx < self.pending.len() && !self.pending.is_char_boundary(split_idx) {
+            split_idx += 1;
+        }
+        let emit = self.pending[..split_idx].to_string();
+        self.pending.drain(..split_idx);
+        (emit, None)
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ParsedResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema {
+        name: String,
+        strict: bool,
+        schema: Value,
+    },
+}
+
+fn parse_response_format(val: Option<&Value>) -> Result<ParsedResponseFormat, String> {
+    let Some(v) = val else {
+        return Ok(ParsedResponseFormat::Text);
+    };
+    if v.is_null() {
+        return Ok(ParsedResponseFormat::Text);
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "response_format must be an object".to_string())?;
+    let rtype = obj
+        .get("type")
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "response_format.type is required".to_string())?;
+    match rtype {
+        "text" => Ok(ParsedResponseFormat::Text),
+        "json_object" => Ok(ParsedResponseFormat::JsonObject),
+        "json_schema" => {
+            let js = obj
+                .get("json_schema")
+                .and_then(|x| x.as_object())
+                .ok_or_else(|| "response_format.json_schema must be an object".to_string())?;
+            let name = js
+                .get("name")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "response_format.json_schema.name must be a non-empty string".to_string())?;
+            let strict = js.get("strict").and_then(|b| b.as_bool()).unwrap_or(false);
+            let schema = js
+                .get("schema")
+                .filter(|s| s.is_object())
+                .cloned()
+                .ok_or_else(|| "response_format.json_schema.schema must be a JSON object".to_string())?;
+            Ok(ParsedResponseFormat::JsonSchema {
+                name: name.to_string(),
+                strict,
+                schema,
+            })
+        }
+        other => Err(format!("unsupported response_format.type '{other}'")),
+    }
+}
+
+fn json_type_matches(val: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "string" => val.is_string(),
+        "boolean" => val.is_boolean(),
+        "null" => val.is_null(),
+        "integer" => val
+            .as_i64()
+            .is_some()
+            || val.as_u64().is_some()
+            || val
+                .as_f64()
+                .is_some_and(|f| f.is_finite() && f.fract() == 0.0),
+        "number" => val.is_number(),
+        _ => true,
+    }
+}
+
+fn validate_json_schema(val: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    let Some(sobj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(const_val) = sobj.get("const") {
+        if val != const_val {
+            return Err(format!("{path}: value does not match const {const_val}"));
+        }
+    }
+    if let Some(Value::Array(variants)) = sobj.get("enum") {
+        if !variants.iter().any(|v| v == val) {
+            return Err(format!("{path}: value is not one of the allowed enum values"));
+        }
+    }
+    if let Some(tval) = sobj.get("type") {
+        let matched = match tval {
+            Value::String(s) => json_type_matches(val, s),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| x.as_str())
+                .any(|t| json_type_matches(val, t)),
+            _ => true,
+        };
+        if !matched {
+            return Err(format!("{path}: JSON value does not match expected type {tval}"));
+        }
+    }
+    if let Some(Value::Array(all_of)) = sobj.get("allOf") {
+        for sub in all_of {
+            validate_json_schema(val, sub, path)?;
+        }
+    }
+    if let Some(Value::Array(any_of)) = sobj.get("anyOf") {
+        if !any_of.iter().any(|sub| validate_json_schema(val, sub, path).is_ok()) {
+            return Err(format!("{path}: value did not satisfy any anyOf schema"));
+        }
+    }
+    if let Some(Value::Array(one_of)) = sobj.get("oneOf") {
+        let ok_count = one_of
+            .iter()
+            .filter(|sub| validate_json_schema(val, sub, path).is_ok())
+            .count();
+        if ok_count != 1 {
+            return Err(format!("{path}: value matched {ok_count} oneOf schemas (expected 1)"));
+        }
+    }
+    match val {
+        Value::String(s) => {
+            let len = s.chars().count();
+            if let Some(min_l) = sobj.get("minLength").and_then(|v| v.as_u64()) {
+                if (len as u64) < min_l {
+                    return Err(format!("{path}: string length {len} < minLength {min_l}"));
+                }
+            }
+            if let Some(max_l) = sobj.get("maxLength").and_then(|v| v.as_u64()) {
+                if (len as u64) > max_l {
+                    return Err(format!("{path}: string length {len} > maxLength {max_l}"));
+                }
+            }
+        }
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if let Some(min_v) = sobj.get("minimum").and_then(|v| v.as_f64()) {
+                    if f < min_v {
+                        return Err(format!("{path}: number {f} < minimum {min_v}"));
+                    }
+                }
+                if let Some(max_v) = sobj.get("maximum").and_then(|v| v.as_f64()) {
+                    if f > max_v {
+                        return Err(format!("{path}: number {f} > maximum {max_v}"));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            if let Some(min_i) = sobj.get("minItems").and_then(|v| v.as_u64()) {
+                if (arr.len() as u64) < min_i {
+                    return Err(format!("{path}: array length {} < minItems {min_i}", arr.len()));
+                }
+            }
+            if let Some(max_i) = sobj.get("maxItems").and_then(|v| v.as_u64()) {
+                if (arr.len() as u64) > max_i {
+                    return Err(format!("{path}: array length {} > maxItems {max_i}", arr.len()));
+                }
+            }
+            if let Some(item_schema) = sobj.get("items") {
+                for (i, elem) in arr.iter().enumerate() {
+                    validate_json_schema(elem, item_schema, &format!("{path}[{i}]"))?;
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(Value::Array(req_keys)) = sobj.get("required") {
+                for rk in req_keys {
+                    if let Some(k) = rk.as_str() {
+                        if !map.contains_key(k) {
+                            return Err(format!("{path}: missing required key '{k}'"));
+                        }
+                    }
+                }
+            }
+            let props = sobj.get("properties").and_then(|v| v.as_object());
+            let addl = sobj.get("additionalProperties");
+            for (k, v) in map {
+                if let Some(p_schema) = props.and_then(|p| p.get(k)) {
+                    validate_json_schema(v, p_schema, &format!("{path}.{k}"))?;
+                } else if let Some(addl_rule) = addl {
+                    if addl_rule == &Value::Bool(false) {
+                        return Err(format!("{path}: unexpected additional property '{k}'"));
+                    } else if addl_rule.is_object() {
+                        validate_json_schema(v, addl_rule, &format!("{path}.{k}"))?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_structured_content(content: &str, fmt: &ParsedResponseFormat) -> Result<(), String> {
+    match fmt {
+        ParsedResponseFormat::Text => Ok(()),
+        ParsedResponseFormat::JsonObject => {
+            let trimmed = content.trim();
+            let parsed = serde_json::from_str::<StrictJsonValue>(trimmed)
+                .map_err(|e| format!("output is not valid strict JSON: {e}"))?
+                .0;
+            if !parsed.is_object() {
+                return Err("json_object response_format requires a JSON object output".to_string());
+            }
+            Ok(())
+        }
+        ParsedResponseFormat::JsonSchema { schema, .. } => {
+            let trimmed = content.trim();
+            let parsed = serde_json::from_str::<StrictJsonValue>(trimmed)
+                .map_err(|e| format!("output is not valid strict JSON: {e}"))?
+                .0;
+            validate_json_schema(&parsed, schema, "$")
+        }
+    }
+}
+
+fn structured_format_hint(fmt: &ParsedResponseFormat) -> Option<String> {
+    match fmt {
+        ParsedResponseFormat::Text => None,
+        ParsedResponseFormat::JsonObject => Some(
+            "Respond with a single valid JSON object only. Do not include markdown fences or extra prose.".to_string(),
+        ),
+        ParsedResponseFormat::JsonSchema { name, schema, .. } => Some(format!(
+            "Respond with a single valid JSON value conforming strictly to schema `{name}`: {}. Do not include markdown fences, duplicate keys, or extra prose.",
+            serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_string())
+        )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolChoicePolicy {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+fn parse_tool_choice(
+    val: Option<&Value>,
+    tools: Option<&[Value]>,
+) -> Result<ToolChoicePolicy, String> {
+    let Some(v) = val else {
+        return Ok(ToolChoicePolicy::Auto);
+    };
+    if v.is_null() {
+        return Ok(ToolChoicePolicy::Auto);
+    }
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    match v {
+        Value::String(s) => match s.as_str() {
+            "auto" => Ok(ToolChoicePolicy::Auto),
+            "none" => Ok(ToolChoicePolicy::None),
+            "required" => {
+                if !has_tools {
+                    return Err("tool_choice='required' requires non-empty tools".to_string());
+                }
+                Ok(ToolChoicePolicy::Required)
+            }
+            other => Err(format!("unsupported tool_choice '{other}'")),
+        },
+        Value::Object(obj) => {
+            if obj.get("type").and_then(|x| x.as_str()) != Some("function") {
+                return Err("tool_choice object must have type='function'".to_string());
+            }
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "tool_choice.function.name must be a non-empty string".to_string())?;
+            let found = tools.is_some_and(|list| {
+                list.iter().any(|t| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .or_else(|| t.get("name"))
+                        .and_then(|n| n.as_str())
+                        == Some(name)
+                })
+            });
+            if !found {
+                return Err(format!("tool_choice function '{name}' is not declared in tools"));
+            }
+            Ok(ToolChoicePolicy::Named(name.to_string()))
+        }
+        _ => Err("tool_choice must be a string or function object".to_string()),
+    }
+}
+
+fn tool_choice_allows(policy: &ToolChoicePolicy, name: &str) -> bool {
+    match policy {
+        ToolChoicePolicy::None => false,
+        ToolChoicePolicy::Named(target) => name == target,
+        ToolChoicePolicy::Auto | ToolChoicePolicy::Required => true,
+    }
+}
+
+fn tool_choice_satisfied(policy: &ToolChoicePolicy, emitted_count: usize) -> bool {
+    match policy {
+        ToolChoicePolicy::Required | ToolChoicePolicy::Named(_) => emitted_count > 0,
+        ToolChoicePolicy::Auto | ToolChoicePolicy::None => true,
+    }
+}
+
+fn soft_tool_choice_enabled() -> bool {
+    std::env::var("INKLING_SOFT_TOOL_CHOICE").ok().as_deref() == Some("1")
+}
+
+fn tool_choice_hint(policy: &ToolChoicePolicy) -> Option<String> {
+    match policy {
+        ToolChoicePolicy::Auto | ToolChoicePolicy::None => None,
+        ToolChoicePolicy::Required => {
+            Some("You must respond by calling one of the declared tools.".to_string())
+        }
+        ToolChoicePolicy::Named(name) => {
+            Some(format!("You must respond by calling the tool named `{name}`."))
+        }
+    }
+}
+
+fn percent_decode_path_segment(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn byte_level_inverse_map() -> &'static std::collections::HashMap<char, u8> {
@@ -3733,6 +4397,9 @@ fn handle_client(
     let path = parts[1].split_once('?').map(|(p, _)| p).unwrap_or(parts[1]);
 
     let mut content_length = 0usize;
+    let mut authorization: Option<String> = None;
+    let mut x_api_key: Option<String> = None;
+    let mut incoming_req_id: Option<String> = None;
     loop {
         let mut hline = String::new();
         if reader.read_line(&mut hline).is_err() || hline == "\r\n" || hline.is_empty() {
@@ -3741,16 +4408,46 @@ fn handle_client(
         if let Some((k, v)) = hline.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("x-api-key") {
+                x_api_key = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("x-request-id") {
+                incoming_req_id = Some(v.trim().to_string());
             }
         }
     }
+    let req_id = sanitize_incoming_request_id(incoming_req_id.as_deref());
+    let cors_origin = configured_cors_origin();
+
+    if method == "OPTIONS" {
+        let _ = send_cors_preflight(&mut stream, &req_id, &cors_origin);
+        return;
+    }
 
     if content_length > MAX_HTTP_BODY_BYTES {
-        let _ = send_json(
-            &mut stream,
-            "413 Payload Too Large",
-            &json!({"error": format!("request body exceeds {} bytes limit", MAX_HTTP_BODY_BYTES)}),
-        );
+        let msg = format!("request body exceeds {} bytes limit", MAX_HTTP_BODY_BYTES);
+        if path.starts_with("/v1/messages") {
+            crate::anthropic::send_anthropic_error(
+                &mut stream,
+                "413 Payload Too Large",
+                &req_id,
+                &cors_origin,
+                "invalid_request_error",
+                &msg,
+            );
+        } else {
+            send_openai_error(
+                &mut stream,
+                "413 Payload Too Large",
+                &req_id,
+                &cors_origin,
+                &msg,
+                "invalid_request_error",
+                None,
+                Some("payload_too_large"),
+            );
+        }
         return;
     }
 
@@ -3759,78 +4456,266 @@ fn handle_client(
         return;
     }
 
+    if (path.starts_with("/v1/") || path == "/tokenize")
+        && !check_api_auth(authorization.as_deref(), x_api_key.as_deref())
+    {
+        if path.starts_with("/v1/messages") {
+            crate::anthropic::send_anthropic_error(
+                &mut stream,
+                "401 Unauthorized",
+                &req_id,
+                &cors_origin,
+                "authentication_error",
+                "invalid API key",
+            );
+        } else {
+            send_openai_error(
+                &mut stream,
+                "401 Unauthorized",
+                &req_id,
+                &cors_origin,
+                "invalid API key",
+                "authentication_error",
+                None,
+                Some("invalid_api_key"),
+            );
+        }
+        return;
+    }
+
     match (method, path) {
         ("GET", "/health") => {
             if meta.worker_alive.load(Ordering::Acquire) {
-                let _ = send_json(&mut stream, "200 OK", &json!({"status": "ok", "engine": "inkling-gb10"}));
+                let _ = send_json_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"status": "ok", "engine": "inkling-gb10"}),
+                    &req_id,
+                    &cors_origin,
+                    false,
+                );
             } else {
-                let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"status": "error", "error": "engine worker stopped"}));
+                send_openai_error(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &req_id,
+                    &cors_origin,
+                    "engine worker stopped",
+                    "server_error",
+                    None,
+                    Some("engine_unavailable"),
+                );
             }
         }
         ("GET", "/v1/budget") => {
-            let _ = send_json(&mut stream, "200 OK", &serde_json::to_value(&meta.budget).unwrap());
+            let _ = send_json_with_headers(
+                &mut stream,
+                "200 OK",
+                &serde_json::to_value(&meta.budget).unwrap(),
+                &req_id,
+                &cors_origin,
+                false,
+            );
         }
         ("GET", "/v1/models") => {
+            let created = server_boot_unix_secs();
             let mut models = vec![json!({
                 "id": "Inkling-2-Mini",
                 "object": "model",
+                "created": created,
                 "owned_by": "base",
                 "max_concurrent_seqs": meta.max_concurrent_seqs
             })];
             for (alias, &slot) in &meta.adapter_slots {
-                models.push(json!({"id": alias, "object": "model", "owned_by": "multi-lora", "gpu_slot": slot}));
+                models.push(json!({
+                    "id": alias,
+                    "object": "model",
+                    "created": created,
+                    "owned_by": "multi-lora",
+                    "gpu_slot": slot
+                }));
             }
-            let _ = send_json(&mut stream, "200 OK", &json!({"object": "list", "data": models}));
+            let _ = send_json_with_headers(
+                &mut stream,
+                "200 OK",
+                &json!({"object": "list", "data": models}),
+                &req_id,
+                &cors_origin,
+                false,
+            );
+        }
+        ("GET", p) if p.starts_with("/v1/models/") => {
+            let raw_id = &p["/v1/models/".len()..];
+            let model_id = percent_decode_path_segment(raw_id);
+            let created = server_boot_unix_secs();
+            if model_id == "Inkling-2-Mini" || model_id == "base" {
+                let _ = send_json_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "id": model_id,
+                        "object": "model",
+                        "created": created,
+                        "owned_by": "base",
+                        "max_concurrent_seqs": meta.max_concurrent_seqs
+                    }),
+                    &req_id,
+                    &cors_origin,
+                    false,
+                );
+            } else if let Some(&slot) = meta.adapter_slots.get(&model_id) {
+                let _ = send_json_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "id": model_id,
+                        "object": "model",
+                        "created": created,
+                        "owned_by": "multi-lora",
+                        "gpu_slot": slot
+                    }),
+                    &req_id,
+                    &cors_origin,
+                    false,
+                );
+            } else {
+                send_openai_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &req_id,
+                    &cors_origin,
+                    &format!("The model '{}' does not exist", model_id),
+                    "invalid_request_error",
+                    Some("model"),
+                    Some("model_not_found"),
+                );
+            }
         }
         ("POST", "/v1/adapters/swap") => {
             let Ok(_req) = serde_json::from_slice::<SwapRequest>(&body) else {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "invalid JSON"}));
+                send_openai_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &req_id,
+                    &cors_origin,
+                    "invalid JSON",
+                    "invalid_request_error",
+                    None,
+                    Some("invalid_json"),
+                );
                 return;
             };
-            let _ = send_json(
+            send_openai_error(
                 &mut stream,
                 "409 Conflict",
-                &json!({
-                    "error": "in-place BF16 weight mutation is disabled to keep base weights strictly immutable; select adapters per request via the `model` field (resident Multi-LoRA SGMV)"
-                }),
+                &req_id,
+                &cors_origin,
+                "in-place BF16 weight mutation is disabled to keep base weights strictly immutable; select adapters per request via the `model` field (resident Multi-LoRA SGMV)",
+                "invalid_request_error",
+                None,
+                Some("adapter_swap_disabled"),
             );
         }
         ("POST", "/tokenize") => {
             let Ok(req) = serde_json::from_slice::<TokenizeRequest>(&body) else {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "invalid tokenize JSON"}));
+                send_openai_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &req_id,
+                    &cors_origin,
+                    "invalid tokenize JSON",
+                    "invalid_request_error",
+                    None,
+                    Some("invalid_json"),
+                );
                 return;
             };
             match tokenizer.encode(req.prompt.as_str(), req.add_special_tokens) {
                 Ok(enc) => {
                     let tokens: Vec<u32> = enc.get_ids().to_vec();
                     let count = tokens.len();
-                    let _ = send_json(&mut stream, "200 OK", &json!({"tokens": tokens, "count": count}));
+                    let _ = send_json_with_headers(
+                        &mut stream,
+                        "200 OK",
+                        &json!({"tokens": tokens, "count": count}),
+                        &req_id,
+                        &cors_origin,
+                        false,
+                    );
                 }
                 Err(e) => {
-                    let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                    send_openai_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &req_id,
+                        &cors_origin,
+                        &e.to_string(),
+                        "server_error",
+                        None,
+                        None,
+                    );
                 }
             }
         }
+        ("POST", "/v1/messages") => {
+            crate::anthropic::handle_messages(&mut stream, &body, &tx, &meta, &req_id, &cors_origin);
+        }
+        ("POST", "/v1/messages/count_tokens") => {
+            crate::anthropic::handle_count_tokens(&mut stream, &body, &meta, &req_id, &cors_origin);
+        }
         ("POST", "/v1/completions") => {
-            let Ok(req) = serde_json::from_slice::<CompletionRequest>(&body) else {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "invalid completion JSON"}));
-                return;
+            let req = match serde_json::from_slice::<CompletionRequest>(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_openai_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &req_id,
+                        &cors_origin,
+                        &format!("invalid completion JSON: {e}"),
+                        "invalid_request_error",
+                        None,
+                        Some("invalid_json"),
+                    );
+                    return;
+                }
             };
+            if let Err((msg, param, code)) = validate_openai_sampling(req.temperature, req.top_p) {
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some(param), Some(code));
+                return;
+            }
+            let include_usage = match parse_stream_include_usage(req.stream_options.as_ref()) {
+                Ok(b) => b,
+                Err(msg) => {
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("stream_options"), Some("invalid_value"));
+                    return;
+                }
+            };
+            let stop_seqs = match parse_stop_sequences(req.stop.as_ref(), 4) {
+                Ok(s) => s,
+                Err(msg) => {
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("stop"), Some("invalid_value"));
+                    return;
+                }
+            };
+            let max_tokens = req.max_completion_tokens.unwrap_or(req.max_tokens);
+            let cmpl_id = next_request_id("cmpl");
+            let created = current_unix_secs();
             let prompt_ids = match resolve_prompt_ids(&req.prompt, &tokenizer, req.add_special_tokens) {
                 Ok(ids) => ids,
                 Err(msg) => {
-                    let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("prompt"), Some("invalid_value"));
                     return;
                 }
             };
             if prompt_ids.is_empty() {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "prompt must be non-empty"}));
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, "prompt must be non-empty", "invalid_request_error", Some("prompt"), Some("invalid_value"));
                 return;
             }
             let slot = match meta.resolve_slot(&req.model) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = send_json(&mut stream, "404 Not Found", &json!({"error": e.to_string()}));
+                    send_openai_error(&mut stream, "404 Not Found", &req_id, &cors_origin, &e.to_string(), "invalid_request_error", Some("model"), Some("model_not_found"));
                     return;
                 }
             };
@@ -3840,19 +4725,20 @@ fn handle_client(
                 match tx.try_send(EngineMsg::ScoreLogprobs { prompt_ids: prompt_ids.clone(), adapter_slot: slot, reply_tx }) {
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Full(_)) => {
-                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                        send_openai_error(&mut stream, "503 Service Unavailable", &req_id, &cors_origin, "server busy", "server_error", None, Some("server_busy"));
                         return;
                     }
                     Err(mpsc::TrySendError::Disconnected(_)) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, "engine worker disconnected", "server_error", None, Some("engine_disconnected"));
                         return;
                     }
                 }
                 match reply_rx.recv() {
                     Ok(Ok(token_logprobs)) => {
                         let resp = json!({
-                            "id": "cmpl-inkling-gb10",
+                            "id": cmpl_id,
                             "object": "text_completion",
+                            "created": created,
                             "model": req.model,
                             "choices": [{
                                 "index": 0,
@@ -3864,41 +4750,62 @@ fn handle_client(
                             }],
                             "usage": usage_json(prompt_ids.len(), 0, 0)
                         });
-                        let _ = send_json(&mut stream, "200 OK", &resp);
+                        let _ = send_json_with_headers(&mut stream, "200 OK", &resp, &req_id, &cors_origin, true);
                     }
                     Ok(Err(e)) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, &e.to_string(), "server_error", None, None);
                     }
                     Err(_) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, "engine worker disconnected", "server_error", None, Some("engine_disconnected"));
                     }
                 }
                 return;
             }
 
-            if let Err(msg) = validate_generation_bounds(prompt_ids.len(), req.max_tokens, meta.max_context_tokens) {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+            if let Err(msg) = validate_generation_bounds(prompt_ids.len(), max_tokens, meta.max_context_tokens) {
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("max_tokens"), Some("context_length_exceeded"));
                 return;
             }
             if req.stream {
-                if write_sse_headers(&mut stream).is_err() {
+                if write_sse_headers_with_meta(&mut stream, &req_id, &cors_origin).is_err() {
                     return;
                 }
-                let mut decoder = IncrementalUtf8Decoder::new(req.max_tokens);
+                let mut decoder = IncrementalUtf8Decoder::new(max_tokens);
+                let mut stop_matcher = if stop_seqs.is_empty() {
+                    None
+                } else {
+                    Some(StopMatcher::new(stop_seqs))
+                };
+                let mut matched_stop: Option<String> = None;
                 let model = req.model.clone();
                 let tok_cb = Arc::clone(&tokenizer);
                 let mut client_ok = true;
                 let mut on_tokens = |ids: &[u32]| -> bool {
-                    let text_delta = decoder.push(&tok_cb, ids);
-                    if !text_delta.is_empty() {
-                        let chunk = json!({
-                            "id": "cmpl-inkling-gb10",
-                            "object": "text_completion",
-                            "model": model,
-                            "choices": [{"index": 0, "text": text_delta, "finish_reason": null}]
-                        });
-                        if write_sse_event(&mut stream, &chunk).is_err() {
-                            client_ok = false;
+                    let raw_delta = decoder.push(&tok_cb, ids);
+                    if !raw_delta.is_empty() {
+                        let text_delta = if let Some(sm) = stop_matcher.as_mut() {
+                            let (prefix, hit) = sm.push(&raw_delta);
+                            if hit.is_some() {
+                                matched_stop = hit;
+                            }
+                            prefix
+                        } else {
+                            raw_delta
+                        };
+                        if !text_delta.is_empty() {
+                            let chunk = json!({
+                                "id": cmpl_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
+                                "choices": [{"index": 0, "text": text_delta, "finish_reason": null}]
+                            });
+                            if write_sse_event(&mut stream, &chunk).is_err() {
+                                client_ok = false;
+                                return false;
+                            }
+                        }
+                        if matched_stop.is_some() {
                             return false;
                         }
                     }
@@ -3908,30 +4815,48 @@ fn handle_client(
                     &tx,
                     &prompt_ids,
                     None,
-                    req.max_tokens,
+                    max_tokens,
                     slot,
                     req.ignore_eos,
                     req.cache_salt.as_deref(),
                     &mut on_tokens,
                 ) {
                     Ok(res) => {
-                        let tail = decoder.finish(&tokenizer);
-                        if !tail.is_empty() {
-                            let chunk = json!({
-                                "id": "cmpl-inkling-gb10",
-                                "object": "text_completion",
-                                "model": req.model,
-                                "choices": [{"index": 0, "text": tail, "finish_reason": null}]
-                            });
-                            let _ = write_sse_event(&mut stream, &chunk);
+                        if matched_stop.is_none() {
+                            let tail = decoder.finish(&tokenizer);
+                            let mut emit_tail = if let Some(sm) = stop_matcher.as_mut() {
+                                let (prefix, hit) = sm.push(&tail);
+                                if hit.is_some() {
+                                    matched_stop = hit;
+                                    prefix
+                                } else {
+                                    format!("{prefix}{}", sm.finish())
+                                }
+                            } else {
+                                tail
+                            };
+                            if !emit_tail.is_empty() {
+                                let chunk = json!({
+                                    "id": cmpl_id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": req.model,
+                                    "choices": [{"index": 0, "text": std::mem::take(&mut emit_tail), "finish_reason": null}]
+                                });
+                                let _ = write_sse_event(&mut stream, &chunk);
+                            }
                         }
-                        let finish_reason = if res.hit_eos && !req.ignore_eos { "stop" } else { "length" };
+                        let finish_reason = if matched_stop.is_some() || (res.hit_eos && !req.ignore_eos) {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         let final_chunk = json!({
-                            "id": "cmpl-inkling-gb10",
+                            "id": cmpl_id,
                             "object": "text_completion",
+                            "created": created,
                             "model": req.model,
                             "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-                            "usage": usage_json(prompt_ids.len(), res.generated_tokens.len(), res.cached_prompt_tokens),
                             "inkling_metrics": {
                                 "ttft_ms": res.ttft_ms,
                                 "decode_tps": res.decode_tps,
@@ -3941,19 +4866,42 @@ fn handle_client(
                             }
                         });
                         let _ = write_sse_event(&mut stream, &final_chunk);
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": cmpl_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [],
+                                "usage": usage_json(prompt_ids.len(), res.generated_tokens.len(), res.cached_prompt_tokens)
+                            });
+                            let _ = write_sse_event(&mut stream, &usage_chunk);
+                        }
                         let _ = write_sse_done(&mut stream);
                     }
                     Err(DispatchErr::Busy) => {
-                        let _ = write_sse_event(&mut stream, &json!({"error": "server busy"}));
+                        let _ = write_sse_event(&mut stream, &openai_error_json("server busy", "server_error", None, Some("server_busy")));
                         let _ = write_sse_done(&mut stream);
                     }
                     Err(DispatchErr::Disconnected) => {
-                        let _ = write_sse_event(&mut stream, &json!({"error": "engine worker disconnected"}));
+                        let _ = write_sse_event(&mut stream, &openai_error_json("engine worker disconnected", "server_error", None, Some("engine_disconnected")));
                         let _ = write_sse_done(&mut stream);
                     }
                     Err(DispatchErr::Failed(e)) => {
-                        let _ = write_sse_event(&mut stream, &json!({"error": e}));
-                        let _ = write_sse_done(&mut stream);
+                        if matched_stop.is_some() {
+                            let final_chunk = json!({
+                                "id": cmpl_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [{"index": 0, "text": "", "finish_reason": "stop"}]
+                            });
+                            let _ = write_sse_event(&mut stream, &final_chunk);
+                            let _ = write_sse_done(&mut stream);
+                        } else {
+                            let _ = write_sse_event(&mut stream, &openai_error_json(&e, "server_error", None, None));
+                            let _ = write_sse_done(&mut stream);
+                        }
                     }
                 }
             } else {
@@ -3962,18 +4910,30 @@ fn handle_client(
                     &tx,
                     &prompt_ids,
                     None,
-                    req.max_tokens,
+                    max_tokens,
                     slot,
                     req.ignore_eos,
                     req.cache_salt.as_deref(),
                     &mut noop,
                 ) {
                     Ok(res) => {
-                        let text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let finish_reason = if res.hit_eos && !req.ignore_eos { "stop" } else { "length" };
+                        let mut text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
+                        let mut matched_stop = false;
+                        if !stop_seqs.is_empty() {
+                            let mut sm = StopMatcher::new(stop_seqs);
+                            let (prefix, hit) = sm.push(&text);
+                            if hit.is_some() {
+                                text = prefix;
+                                matched_stop = true;
+                            } else {
+                                text = format!("{prefix}{}", sm.finish());
+                            }
+                        }
+                        let finish_reason = if matched_stop || (res.hit_eos && !req.ignore_eos) { "stop" } else { "length" };
                         let resp = json!({
-                            "id": "cmpl-inkling-gb10",
+                            "id": cmpl_id,
                             "object": "text_completion",
+                            "created": created,
                             "model": req.model,
                             "choices": [{"index": 0, "text": text, "finish_reason": finish_reason}],
                             "usage": usage_json(prompt_ids.len(), res.generated_tokens.len(), res.cached_prompt_tokens),
@@ -3985,25 +4945,76 @@ fn handle_client(
                                 "cached_prompt_tokens": res.cached_prompt_tokens
                             }
                         });
-                        let _ = send_json(&mut stream, "200 OK", &resp);
+                        let _ = send_json_with_headers(&mut stream, "200 OK", &resp, &req_id, &cors_origin, true);
                     }
                     Err(DispatchErr::Busy) => {
-                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                        send_openai_error(&mut stream, "503 Service Unavailable", &req_id, &cors_origin, "server busy", "server_error", None, Some("server_busy"));
                     }
                     Err(DispatchErr::Disconnected) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, "engine worker disconnected", "server_error", None, Some("engine_disconnected"));
                     }
                     Err(DispatchErr::Failed(e)) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, &e, "server_error", None, None);
                     }
                 }
             }
         }
         ("POST", "/v1/chat/completions") => {
-            let Ok(req) = serde_json::from_slice::<ChatCompletionRequest>(&body) else {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "invalid chat completion JSON"}));
-                return;
+            let req = match serde_json::from_slice::<ChatCompletionRequest>(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_openai_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &req_id,
+                        &cors_origin,
+                        &format!("invalid chat completion JSON: {e}"),
+                        "invalid_request_error",
+                        None,
+                        Some("invalid_json"),
+                    );
+                    return;
+                }
             };
+            if let Err((msg, param, code)) = validate_openai_sampling(req.temperature, req.top_p) {
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some(param), Some(code));
+                return;
+            }
+            let include_usage = match parse_stream_include_usage(req.stream_options.as_ref()) {
+                Ok(b) => b,
+                Err(msg) => {
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("stream_options"), Some("invalid_value"));
+                    return;
+                }
+            };
+            let stop_seqs = match parse_stop_sequences(req.stop.as_ref(), 4) {
+                Ok(s) => s,
+                Err(msg) => {
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("stop"), Some("invalid_value"));
+                    return;
+                }
+            };
+            let response_fmt = match parse_response_format(req.response_format.as_ref()) {
+                Ok(f) => f,
+                Err(msg) => {
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("response_format"), Some("invalid_value"));
+                    return;
+                }
+            };
+            let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), req.tools.as_deref()) {
+                Ok(tc) => tc,
+                Err(msg) => {
+                    send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("tool_choice"), Some("invalid_value"));
+                    return;
+                }
+            };
+            if let Err(msg) = validate_assistant_tool_call_arguments(&req.messages) {
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("messages"), Some("invalid_tool_arguments"));
+                return;
+            }
+            let parallel_tools = req.parallel_tool_calls.unwrap_or(true);
+            let chat_id = next_request_id("chatcmpl");
+            let created = current_unix_secs();
             let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(128);
             let effort = resolve_chat_reasoning_effort(
                 req.reasoning_effort.as_ref(),
@@ -4011,30 +5022,69 @@ fn handle_client(
             );
 
             let force_text_prefix = should_force_no_think_text_prefix(&req);
-            let image_urls = vision::extract_image_urls_from_messages(&req.messages);
+            let fmt_hint = structured_format_hint(&response_fmt);
+            let tc_hint = tool_choice_hint(&tool_choice);
+            let active_tools = if tool_choice == ToolChoicePolicy::None {
+                None
+            } else {
+                req.tools.as_deref()
+            };
+            // Zero-overhead invariant: when no response_format or tool_choice hint is active,
+            // render directly from `&req.messages` (byte-identical to unconstrained baseline!).
+            let hinted_messages_opt: Option<Vec<ChatMessage>> = if fmt_hint.is_some() || tc_hint.is_some() {
+                let mut cloned = req.messages.clone();
+                if let Some(h) = fmt_hint {
+                    cloned.push(ChatMessage {
+                        role: "system".to_string(),
+                        content: Some(Value::String(h)),
+                        name: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    });
+                }
+                if let Some(h) = tc_hint {
+                    cloned.push(ChatMessage {
+                        role: "system".to_string(),
+                        content: Some(Value::String(h)),
+                        name: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                        tool_calls: None,
+                    });
+                }
+                Some(cloned)
+            } else {
+                None
+            };
+            let messages_for_template: &[ChatMessage] = hinted_messages_opt
+                .as_deref()
+                .unwrap_or(&req.messages);
+
+            let image_urls = vision::extract_image_urls_from_messages(messages_for_template);
             let mut decoded_images: Vec<PreprocessedImage> = Vec::with_capacity(image_urls.len());
             for u in &image_urls {
                 let raw = match vision::decode_data_url(u) {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": e.to_string()}));
+                        send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &e.to_string(), "invalid_request_error", Some("messages"), Some("invalid_image_url"));
                         return;
                     }
                 };
                 match vision::preprocess_image_bytes(&raw) {
                     Ok(im) => decoded_images.push(im),
                     Err(e) => {
-                        let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": e.to_string()}));
+                        send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &e.to_string(), "invalid_request_error", Some("messages"), Some("invalid_image"));
                         return;
                     }
                 }
             }
-            let mut rendered = render_chat_template(&req.messages, req.tools.as_deref(), effort, false);
+            let mut rendered = render_chat_template(messages_for_template, active_tools, effort, false);
             if force_text_prefix {
                 rendered.push_str("<|message_model|><|content_text|>");
             }
             let Ok(enc) = tokenizer.encode(rendered.as_str(), false) else {
-                let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "tokenization failed"}));
+                send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, "tokenization failed", "server_error", None, None);
                 return;
             };
             let (prompt_ids, vision_payload): (Vec<u32>, Option<Vec<(PreprocessedImage, usize)>>) =
@@ -4047,7 +5097,7 @@ fn handle_client(
                     for &tok in enc.get_ids() {
                         if tok == vision::IMAGE_TOKEN_ID {
                             let Some(im) = img_iter.next() else {
-                                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "image placeholder count exceeds provided images"}));
+                                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, "image placeholder count exceeds provided images", "invalid_request_error", Some("messages"), Some("invalid_image"));
                                 return;
                             };
                             let start = expanded.len();
@@ -4059,30 +5109,30 @@ fn handle_client(
                         }
                     }
                     if img_iter.next().is_some() {
-                        let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": "provided more images than image placeholders"}));
+                        send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, "provided more images than image placeholders", "invalid_request_error", Some("messages"), Some("invalid_image"));
                         return;
                     }
                     (expanded, Some(vis_list))
                 };
             if let Err(msg) = validate_prompt_token_ids(&prompt_ids) {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("messages"), Some("invalid_value"));
                 return;
             }
             if let Err(msg) = validate_generation_bounds(prompt_ids.len(), max_tokens, meta.max_context_tokens) {
-                let _ = send_json(&mut stream, "400 Bad Request", &json!({"error": msg}));
+                send_openai_error(&mut stream, "400 Bad Request", &req_id, &cors_origin, &msg, "invalid_request_error", Some("max_tokens"), Some("context_length_exceeded"));
                 return;
             }
 
             let slot = match meta.resolve_slot(&req.model) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = send_json(&mut stream, "404 Not Found", &json!({"error": e.to_string()}));
+                    send_openai_error(&mut stream, "404 Not Found", &req_id, &cors_origin, &e.to_string(), "invalid_request_error", Some("model"), Some("model_not_found"));
                     return;
                 }
             };
 
             if req.stream {
-                if write_sse_headers(&mut stream).is_err() {
+                if write_sse_headers_with_meta(&mut stream, &req_id, &cors_origin).is_err() {
                     return;
                 }
                 let mut decoder = IncrementalUtf8Decoder::new(max_tokens);
@@ -4091,23 +5141,69 @@ fn handle_client(
                 } else {
                     InklingStreamParser::new(req.ignore_eos)
                 };
+                let mut stop_matcher = if stop_seqs.is_empty() {
+                    None
+                } else {
+                    Some(StopMatcher::new(stop_seqs))
+                };
+                let mut matched_stop: Option<String> = None;
+                let buffer_structured = response_fmt != ParsedResponseFormat::Text
+                    && std::env::var("INKLING_STREAM_STRUCTURED_UNVALIDATED").ok().as_deref() != Some("1");
+                let mut structured_buf = if buffer_structured {
+                    Some(String::new())
+                } else {
+                    None
+                };
                 let mut sent_role = false;
                 let mut rc_chars = 0usize;
                 let mut vis_chars = 0usize;
+                let mut emitted_tc_allowed = 0usize;
                 let model = req.model.clone();
 
                 let emit_chat_delta = |stream: &mut TcpStream,
-                                       sent_role: &mut bool,
-                                       rc_chars: &mut usize,
-                                       vis_chars: &mut usize,
-                                       out: StreamChunkOut|
+                                           sent_role: &mut bool,
+                                           rc_chars: &mut usize,
+                                           vis_chars: &mut usize,
+                                           emitted_tc_allowed: &mut usize,
+                                           stop_matcher: &mut Option<StopMatcher>,
+                                           matched_stop: &mut Option<String>,
+                                           structured_buf: &mut Option<String>,
+                                           out: StreamChunkOut|
                  -> bool {
                     let mut delta = Map::new();
                     let has_r = out.reasoning.as_ref().is_some_and(|s| !s.is_empty());
-                    let has_c = out.content.as_ref().is_some_and(|s| !s.is_empty());
-                    let has_tc = !out.tool_calls.is_empty();
+                    let filtered_tcs: Vec<ParsedToolCall> = out
+                        .tool_calls
+                        .into_iter()
+                        .filter(|tc| tool_choice_allows(&tool_choice, &tc.name))
+                        .filter(|_| parallel_tools || *emitted_tc_allowed == 0)
+                        .take(if parallel_tools { usize::MAX } else { 1 })
+                        .collect();
+                    let content_piece = if let Some(cs) = out.content {
+                        let clean = if let Some(sm) = stop_matcher.as_mut() {
+                            let (prefix, hit) = sm.push(&cs);
+                            if hit.is_some() {
+                                *matched_stop = hit;
+                            }
+                            prefix
+                        } else {
+                            cs
+                        };
+                        if clean.is_empty() {
+                            None
+                        } else if let Some(sb) = structured_buf.as_mut() {
+                            sb.push_str(&clean);
+                            None
+                        } else {
+                            Some(clean)
+                        }
+                    } else {
+                        None
+                    };
+                    let has_c = content_piece.as_ref().is_some_and(|s| !s.is_empty());
+                    let has_tc = !filtered_tcs.is_empty();
                     if !has_r && !has_c && !has_tc {
-                        return true;
+                        return matched_stop.is_none();
                     }
                     if !*sent_role {
                         delta.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -4119,15 +5215,15 @@ fn handle_client(
                             delta.insert("reasoning_content".to_string(), Value::String(rs));
                         }
                     }
-                    if let Some(cs) = out.content {
+                    if let Some(cs) = content_piece {
                         if !cs.is_empty() {
                             *vis_chars += cs.chars().count();
                             delta.insert("content".to_string(), Value::String(cs));
                         }
                     }
                     if has_tc {
-                        let tc_arr: Vec<Value> = out
-                            .tool_calls
+                        *emitted_tc_allowed += filtered_tcs.len();
+                        let tc_arr: Vec<Value> = filtered_tcs
                             .into_iter()
                             .map(|tc| {
                                 json!({
@@ -4144,12 +5240,16 @@ fn handle_client(
                         delta.insert("tool_calls".to_string(), Value::Array(tc_arr));
                     }
                     let chunk = json!({
-                        "id": "chatcmpl-inkling-gb10",
+                        "id": chat_id,
                         "object": "chat.completion.chunk",
+                        "created": created,
                         "model": model,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
                     });
-                    write_sse_event(stream, &chunk).is_ok()
+                    if write_sse_event(stream, &chunk).is_err() {
+                        return false;
+                    }
+                    matched_stop.is_none()
                 };
 
                 let tok_cb = Arc::clone(&tokenizer);
@@ -4158,12 +5258,24 @@ fn handle_client(
                     let text_delta = decoder.push(&tok_cb, ids);
                     if !text_delta.is_empty() {
                         let out = parser.push(&text_delta);
-                        if !emit_chat_delta(&mut stream, &mut sent_role, &mut rc_chars, &mut vis_chars, out) {
-                            client_ok = false;
+                        if !emit_chat_delta(
+                            &mut stream,
+                            &mut sent_role,
+                            &mut rc_chars,
+                            &mut vis_chars,
+                            &mut emitted_tc_allowed,
+                            &mut stop_matcher,
+                            &mut matched_stop,
+                            &mut structured_buf,
+                            out,
+                        ) {
+                            if matched_stop.is_none() {
+                                client_ok = false;
+                            }
                             return false;
                         }
                     }
-                    client_ok
+                    client_ok && matched_stop.is_none()
                 };
 
                 match dispatch_generation(
@@ -4177,17 +5289,106 @@ fn handle_client(
                     &mut on_tokens,
                 ) {
                     Ok(res) => {
-                        let tail = decoder.finish(&tokenizer);
-                        if !tail.is_empty() {
-                            let out = parser.push(&tail);
-                            emit_chat_delta(&mut stream, &mut sent_role, &mut rc_chars, &mut vis_chars, out);
+                        if matched_stop.is_none() {
+                            let tail = decoder.finish(&tokenizer);
+                            if !tail.is_empty() {
+                                let out = parser.push(&tail);
+                                let _ = emit_chat_delta(
+                                    &mut stream,
+                                    &mut sent_role,
+                                    &mut rc_chars,
+                                    &mut vis_chars,
+                                    &mut emitted_tc_allowed,
+                                    &mut stop_matcher,
+                                    &mut matched_stop,
+                                    &mut structured_buf,
+                                    out,
+                                );
+                            }
+                            let fout = parser.finish();
+                            let _ = emit_chat_delta(
+                                &mut stream,
+                                &mut sent_role,
+                                &mut rc_chars,
+                                &mut vis_chars,
+                                &mut emitted_tc_allowed,
+                                &mut stop_matcher,
+                                &mut matched_stop,
+                                &mut structured_buf,
+                                fout,
+                            );
+                            if matched_stop.is_none() {
+                                let rem = stop_matcher.as_mut().map(|sm| sm.finish()).unwrap_or_default();
+                                if !rem.is_empty() {
+                                    if let Some(sb) = structured_buf.as_mut() {
+                                        sb.push_str(&rem);
+                                    } else {
+                                        let _ = emit_chat_delta(
+                                            &mut stream,
+                                            &mut sent_role,
+                                            &mut rc_chars,
+                                            &mut vis_chars,
+                                            &mut emitted_tc_allowed,
+                                            &mut stop_matcher,
+                                            &mut matched_stop,
+                                            &mut structured_buf,
+                                            StreamChunkOut {
+                                                reasoning: None,
+                                                content: Some(rem),
+                                                tool_calls: Vec::new(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        let fout = parser.finish();
-                        emit_chat_delta(&mut stream, &mut sent_role, &mut rc_chars, &mut vis_chars, fout);
+                        if let Some(sb) = structured_buf.take() {
+                            if let Err(err_msg) = validate_structured_content(&sb, &response_fmt) {
+                                let _ = write_sse_event(
+                                    &mut stream,
+                                    &openai_error_json(
+                                        &err_msg,
+                                        "invalid_response_error",
+                                        Some("response_format"),
+                                        Some("structured_output_validation_failed"),
+                                    ),
+                                );
+                                let _ = write_sse_done(&mut stream);
+                                return;
+                            }
+                            let mut delta = Map::new();
+                            if !sent_role {
+                                delta.insert("role".to_string(), Value::String("assistant".to_string()));
+                            }
+                            delta.insert("content".to_string(), Value::String(sb));
+                            let chunk = json!({
+                                "id": chat_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                            });
+                            let _ = write_sse_event(&mut stream, &chunk);
+                        }
+                        if !soft_tool_choice_enabled()
+                            && !tool_choice_satisfied(&tool_choice, emitted_tc_allowed)
+                        {
+                            let _ = write_sse_event(
+                                &mut stream,
+                                &openai_error_json(
+                                    "model did not emit a required tool call",
+                                    "invalid_response_error",
+                                    Some("tool_choice"),
+                                    Some("tool_choice_not_satisfied"),
+                                ),
+                            );
+                            let _ = write_sse_done(&mut stream);
+                            return;
+                        }
 
-                        let emitted_tc = parser.emitted_tool_calls();
-                        let stopped = !req.ignore_eos && (res.hit_eos || parser.hit_stop_marker());
-                        let finish_reason = if stopped && emitted_tc > 0 {
+                        let stopped = matched_stop.is_some()
+                            || (!req.ignore_eos && (res.hit_eos || parser.hit_stop_marker()));
+                        let finish_reason = if stopped && emitted_tc_allowed > 0 && matched_stop.is_none() {
                             "tool_calls"
                         } else if stopped {
                             "stop"
@@ -4209,18 +5410,18 @@ fn handle_client(
                             res.mean_verify_ms,
                             rc_chars,
                             vis_chars,
-                            emitted_tc,
+                            emitted_tc_allowed,
                             parser.malformed_tool_calls(),
                             req.ignore_eos,
                             force_text_prefix,
                             finish_reason
                         );
                         let final_chunk = json!({
-                            "id": "chatcmpl-inkling-gb10",
+                            "id": chat_id,
                             "object": "chat.completion.chunk",
+                            "created": created,
                             "model": req.model,
                             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                            "usage": usage_json(prompt_ids.len(), res.generated_tokens.len(), res.cached_prompt_tokens),
                             "inkling_metrics": {
                                 "ttft_ms": res.ttft_ms,
                                 "decode_tps": res.decode_tps,
@@ -4230,11 +5431,42 @@ fn handle_client(
                             }
                         });
                         let _ = write_sse_event(&mut stream, &final_chunk);
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": chat_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [],
+                                "usage": usage_json(prompt_ids.len(), res.generated_tokens.len(), res.cached_prompt_tokens)
+                            });
+                            let _ = write_sse_event(&mut stream, &usage_chunk);
+                        }
                         let _ = write_sse_done(&mut stream);
                     }
                     Err(e) => {
-                        let _ = write_sse_event(&mut stream, &json!({"error": e.to_string()}));
-                        let _ = write_sse_done(&mut stream);
+                        if matched_stop.is_some() {
+                            let final_chunk = json!({
+                                "id": chat_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                            });
+                            let _ = write_sse_event(&mut stream, &final_chunk);
+                            let _ = write_sse_done(&mut stream);
+                        } else {
+                            let code = match e {
+                                DispatchErr::Busy => Some("server_busy"),
+                                DispatchErr::Disconnected => Some("engine_disconnected"),
+                                DispatchErr::Failed(_) => None,
+                            };
+                            let _ = write_sse_event(
+                                &mut stream,
+                                &openai_error_json(&e.to_string(), "server_error", None, code),
+                            );
+                            let _ = write_sse_done(&mut stream);
+                        }
                     }
                 }
             } else if req.logprobs == Some(true) && vision_payload.is_none() {
@@ -4274,8 +5506,9 @@ fn handle_client(
                                 message.insert("reasoning_content".to_string(), Value::String(rc_acc));
                             }
                             let resp = json!({
-                                "id": "chatcmpl-inkling-gb10",
+                                "id": chat_id,
                                 "object": "chat.completion",
+                                "created": created,
                                 "model": req.model,
                                 "choices": [{
                                     "index": 0,
@@ -4290,20 +5523,20 @@ fn handle_client(
                                     "adapter_slot": slot
                                 }
                             });
-                            let _ = send_json(&mut stream, "200 OK", &resp);
+                            let _ = send_json_with_headers(&mut stream, "200 OK", &resp, &req_id, &cors_origin, true);
                         }
                         Ok(Err(e)) => {
-                            let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                            send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, &e.to_string(), "server_error", None, None);
                         }
                         Err(_) => {
-                            let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                            send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, "engine worker disconnected", "server_error", None, Some("engine_disconnected"));
                         }
                     },
                     Err(mpsc::TrySendError::Full(_)) => {
-                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                        send_openai_error(&mut stream, "503 Service Unavailable", &req_id, &cors_origin, "server busy", "server_error", None, Some("server_busy"));
                     }
                     Err(mpsc::TrySendError::Disconnected(_)) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": "engine worker disconnected"}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, "engine worker disconnected", "server_error", None, Some("engine_disconnected"));
                     }
                 }
             } else {
@@ -4320,12 +5553,61 @@ fn handle_client(
                 ) {
                     Ok(res) => {
                         let raw_text = tokenizer.decode(&res.generated_tokens, false).unwrap_or_default();
-                        let (reasoning_content, text, tool_calls) =
+                        let (reasoning_content, mut text, raw_tcs) =
                             split_inkling_output_with_phase(&raw_text, req.ignore_eos, force_text_prefix);
+                        let mut matched_stop = false;
+                        if !stop_seqs.is_empty() {
+                            let mut sm = StopMatcher::new(stop_seqs);
+                            let (prefix, hit) = sm.push(&text);
+                            if hit.is_some() {
+                                text = prefix;
+                                matched_stop = true;
+                            } else {
+                                text = format!("{prefix}{}", sm.finish());
+                            }
+                        }
+                        let mut tool_calls: Vec<ParsedToolCall> = raw_tcs
+                            .into_iter()
+                            .filter(|tc| tool_choice_allows(&tool_choice, &tc.name))
+                            .collect();
+                        if !parallel_tools && tool_calls.len() > 1 {
+                            tool_calls.truncate(1);
+                        }
+                        if response_fmt != ParsedResponseFormat::Text {
+                            if let Err(err_msg) = validate_structured_content(&text, &response_fmt) {
+                                send_openai_error(
+                                    &mut stream,
+                                    "422 Unprocessable Entity",
+                                    &req_id,
+                                    &cors_origin,
+                                    &err_msg,
+                                    "invalid_response_error",
+                                    Some("response_format"),
+                                    Some("structured_output_validation_failed"),
+                                );
+                                return;
+                            }
+                        }
                         let emitted_tc = tool_calls.len();
-                        let stopped = !req.ignore_eos
-                            && (res.hit_eos || raw_text.contains("<|content_model_end_sampling|>"));
-                        let finish_reason = if stopped && emitted_tc > 0 {
+                        if !soft_tool_choice_enabled()
+                            && !tool_choice_satisfied(&tool_choice, emitted_tc)
+                        {
+                            send_openai_error(
+                                &mut stream,
+                                "422 Unprocessable Entity",
+                                &req_id,
+                                &cors_origin,
+                                "model did not emit a required tool call",
+                                "invalid_response_error",
+                                Some("tool_choice"),
+                                Some("tool_choice_not_satisfied"),
+                            );
+                            return;
+                        }
+                        let stopped = matched_stop
+                            || (!req.ignore_eos
+                                && (res.hit_eos || raw_text.contains("<|content_model_end_sampling|>")));
+                        let finish_reason = if stopped && emitted_tc > 0 && !matched_stop {
                             "tool_calls"
                         } else if stopped {
                             "stop"
@@ -4381,8 +5663,9 @@ fn handle_client(
                             message.insert("tool_calls".to_string(), Value::Array(tc_arr));
                         }
                         let resp = json!({
-                            "id": "chatcmpl-inkling-gb10",
+                            "id": chat_id,
                             "object": "chat.completion",
+                            "created": created,
                             "model": req.model,
                             "choices": [{
                                 "index": 0,
@@ -4398,19 +5681,39 @@ fn handle_client(
                                 "cached_prompt_tokens": res.cached_prompt_tokens
                             }
                         });
-                        let _ = send_json(&mut stream, "200 OK", &resp);
+                        let _ = send_json_with_headers(&mut stream, "200 OK", &resp, &req_id, &cors_origin, true);
                     }
                     Err(DispatchErr::Busy) => {
-                        let _ = send_json(&mut stream, "503 Service Unavailable", &json!({"error": "server busy"}));
+                        send_openai_error(&mut stream, "503 Service Unavailable", &req_id, &cors_origin, "server busy", "server_error", None, Some("server_busy"));
                     }
                     Err(e) => {
-                        let _ = send_json(&mut stream, "500 Internal Server Error", &json!({"error": e.to_string()}));
+                        send_openai_error(&mut stream, "500 Internal Server Error", &req_id, &cors_origin, &e.to_string(), "server_error", None, None);
                     }
                 }
             }
         }
         _ => {
-            let _ = send_json(&mut stream, "404 Not Found", &json!({"error": "not found"}));
+            if path.starts_with("/v1/messages") {
+                crate::anthropic::send_anthropic_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &req_id,
+                    &cors_origin,
+                    "not_found_error",
+                    &format!("route '{method} {path}' not found"),
+                );
+            } else {
+                send_openai_error(
+                    &mut stream,
+                    "404 Not Found",
+                    &req_id,
+                    &cors_origin,
+                    &format!("route '{method} {path}' not found"),
+                    "invalid_request_error",
+                    None,
+                    Some("not_found"),
+                );
+            }
         }
     }
 }
@@ -5329,5 +6632,116 @@ mod tests {
         assert_eq!(super::ms_spec_draft_k_info_with(6, none4, 0, 0, false), (0, false));
         assert_eq!(super::ms_spec_draft_k_info_with(6, [None, None, Some(0), None], 0, 0, true), (0, true));
         assert_eq!(super::ms_spec_draft_k_info_with(8, [None, None, None, Some(0)], 0, 0, true), (0, true));
+    }
+
+    #[test]
+    fn phase_a_stop_matcher_splits_across_chunks() {
+        let mut sm = super::StopMatcher::new(vec!["END!".to_string(), "STOP".to_string()]);
+        let (p1, h1) = sm.push("hello EN");
+        assert_eq!(p1, "hello");
+        assert_eq!(h1, None);
+        let (p2, h2) = sm.push("D! trailing");
+        assert_eq!(p2, " ");
+        assert_eq!(format!("{p1}{p2}"), "hello ");
+        assert_eq!(h2.as_deref(), Some("END!"));
+    }
+
+    #[test]
+    fn phase_a_response_format_and_json_schema_validation() {
+        use super::{parse_response_format, validate_structured_content, ParsedResponseFormat};
+        use serde_json::json;
+
+        assert_eq!(parse_response_format(None).unwrap(), ParsedResponseFormat::Text);
+        assert_eq!(
+            parse_response_format(Some(&json!({"type": "text"}))).unwrap(),
+            ParsedResponseFormat::Text
+        );
+        let jf = parse_response_format(Some(&json!({"type": "json_object"}))).unwrap();
+        assert!(validate_structured_content(r#"{"ok":true}"#, &jf).is_ok());
+        assert!(validate_structured_content("[1,2]", &jf).is_err());
+        assert!(validate_structured_content(r#"{"a":1,"a":2}"#, &jf).is_err());
+
+        let sf = parse_response_format(Some(&json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "echo",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string", "minLength": 2}},
+                    "required": ["code"],
+                    "additionalProperties": false
+                }
+            }
+        })))
+        .unwrap();
+        assert!(validate_structured_content(r#"{"code":"ab12"}"#, &sf).is_ok());
+        assert!(validate_structured_content(r#"{"code":"a"}"#, &sf).is_err());
+        assert!(validate_structured_content(r#"{"code":"ab","extra":1}"#, &sf).is_err());
+        assert!(validate_structured_content(r#"{}"#, &sf).is_err());
+    }
+
+    #[test]
+    fn phase_a_tool_choice_and_stream_options_validation() {
+        use super::{
+            parse_stop_sequences, parse_stream_include_usage, parse_tool_choice,
+            tool_choice_allows, tool_choice_satisfied, ToolChoicePolicy,
+        };
+        use serde_json::json;
+
+        let tools = vec![json!({"type": "function", "function": {"name": "lookup"}})];
+        assert_eq!(parse_tool_choice(None, Some(&tools)).unwrap(), ToolChoicePolicy::Auto);
+        assert_eq!(
+            parse_tool_choice(Some(&json!("none")), Some(&tools)).unwrap(),
+            ToolChoicePolicy::None
+        );
+        assert_eq!(
+            parse_tool_choice(Some(&json!("required")), Some(&tools)).unwrap(),
+            ToolChoicePolicy::Required
+        );
+        assert!(parse_tool_choice(Some(&json!("required")), None).is_err());
+        assert_eq!(
+            parse_tool_choice(
+                Some(&json!({"type": "function", "function": {"name": "lookup"}})),
+                Some(&tools)
+            )
+            .unwrap(),
+            ToolChoicePolicy::Named("lookup".to_string())
+        );
+        assert!(parse_tool_choice(
+            Some(&json!({"type": "function", "function": {"name": "missing"}})),
+            Some(&tools)
+        )
+        .is_err());
+        assert!(tool_choice_allows(&ToolChoicePolicy::Named("lookup".to_string()), "lookup"));
+        assert!(!tool_choice_allows(&ToolChoicePolicy::Named("lookup".to_string()), "other"));
+        assert!(!tool_choice_satisfied(&ToolChoicePolicy::Required, 0));
+        assert!(tool_choice_satisfied(&ToolChoicePolicy::Required, 1));
+
+        assert!(!parse_stream_include_usage(None).unwrap());
+        assert!(parse_stream_include_usage(Some(&json!({"include_usage": true}))).unwrap());
+        assert!(parse_stream_include_usage(Some(&json!({"include_usage": "yes"}))).is_err());
+
+        assert_eq!(parse_stop_sequences(Some(&json!("END")), 4).unwrap(), vec!["END"]);
+        assert_eq!(
+            parse_stop_sequences(Some(&json!(["A", "B", "A"])), 4).unwrap(),
+            vec!["A", "B"]
+        );
+        assert!(parse_stop_sequences(Some(&json!([""])), 4).is_err());
+        assert!(parse_stop_sequences(Some(&json!(["1", "2", "3", "4", "5"])), 4).is_err());
+    }
+
+    #[test]
+    fn phase_a_openai_error_envelope_and_unique_ids() {
+        let e = super::openai_error_json("bad req", "invalid_request_error", Some("stop"), Some("invalid_value"));
+        assert_eq!(e["error"]["message"], "bad req");
+        assert_eq!(e["error"]["type"], "invalid_request_error");
+        assert_eq!(e["error"]["param"], "stop");
+        assert_eq!(e["error"]["code"], "invalid_value");
+
+        let a = super::next_request_id("chatcmpl");
+        let b = super::next_request_id("chatcmpl");
+        assert_ne!(a, b);
+        assert!(a.starts_with("chatcmpl-"));
     }
 }
