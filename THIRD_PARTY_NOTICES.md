@@ -17,6 +17,16 @@ inline notices identifying their origin and changes.
     - Consumes `inkling-gb10`'s LPT flat worklist and official Inkling-2-Mini
       `w13_outer_denom` + exact FP32 `pf_situ_softcap`.
     - Enabled by default (`INKLING_PF_WGEMM_W13=0` kill-switch).
+  - `kernels/sm121/inkling_pf_fused_nvfp4_quant.cuh` (from Frankengine /
+    `spark-plug` `third_party/native/src/kernels/prefill/wgemm.cu:197-232,
+    571-585, 1176-1187`):
+    - Adapted `quantize_nvfp4_tile` and the `atom.acq_rel.gpu` last-CTA
+      self-resetting barrier for `inkling-gb10`'s `__half PF_INTER=1152` W13
+      output layout with 0-ULP parity across all three Four-Over-Six modes.
+    - Enabled by default inside `pf_wgemm_nvfp4_w13_wl_kernel<true>` with
+      `discard.global.L2` on dead `d_inter_sorted` lines
+      (`INKLING_PF_WGEMM_FUSED_QUANT=0`, `INKLING_PF_WGEMM_FUSED_DISCARD=0`
+      kill-switches).
   - `kernels/sm121/inkling_gate_fused_ctrl.cuh` (from
     `third_party/native/src/kernels/prefill/rows.cu:440-850` and `common.cuh`):
     - Adapted `h` / `msg` inputs to exact FP32 RMSNorm sum-of-squares, `gamma`
@@ -102,8 +112,8 @@ limitations under the License.
 - **Adapted components & modifications:**
   - `kernels/sm121/inkling_pf_swa_direct.cuh`: direct coalesced `rel_proj_t`
     Tensor-Core SWA prefill attention with zero-sink softmax and BF16-boundary
-    sigmoid gate epilogue, enabled by default (`INKLING_PF_SWA_DIRECT=1`, `=0`
-    kill-switch, `=2` alternate `kW=8` mode).
+    sigmoid gate epilogue, default OFF (`INKLING_PF_SWA_DIRECT=0`, opt-in `=1`
+    `kW=4` / `=2` `kW=8`; preserves exact FP32 `rel_bias` by default).
   - `kernels/sm121/pf_swa_tc_bias.cuh`: optional Tensor-Core relative-bias SWA
     prefill attention (`INKLING_PF_SWA_TC_BIAS`, default `0` / OFF).
 

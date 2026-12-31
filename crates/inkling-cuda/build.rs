@@ -56,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_head_score.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_prefill.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("pf_wgemm_w13.cuh").display());
+    println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_pf_fused_nvfp4_quant.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("pf_swa_tc_bias.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_gate_fused_ctrl.cuh").display());
     println!("cargo:rerun-if-changed={}", kernels_dir.join("inkling_pf_swa_direct.cuh").display());
@@ -104,6 +105,7 @@ fn main() {
         "inkling_head_score.cuh",
         "inkling_prefill.cuh",
         "pf_wgemm_w13.cuh",
+        "inkling_pf_fused_nvfp4_quant.cuh",
         "pf_swa_tc_bias.cuh",
         "inkling_gate_fused_ctrl.cuh",
         "inkling_pf_swa_direct.cuh",

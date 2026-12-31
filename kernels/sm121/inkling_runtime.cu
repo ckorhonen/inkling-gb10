@@ -5136,11 +5136,11 @@ struct RtScopedEv {
 static int pf_ctrl_window_rows() {
     static const int w = []() {
         const char* env = getenv("INKLING_PF_CTRL_WINDOW");
-        if (!env || !env[0]) return 192;
+        if (!env || !env[0]) return 8192;
         char* end = nullptr;
         long v = strtol(env, &end, 10);
         if (end == env || *end != '\0' || v <= 0) return 0;
-        return (v >= 32 && v <= 1024) ? static_cast<int>(v) : 192;
+        return (v >= 32 && v <= 8192) ? static_cast<int>(v) : 8192;
     }();
     return w;
 }
@@ -5873,7 +5873,7 @@ static int pf_run_visit(
         } else {
             const int ctrl_win = pf_ctrl_window_rows();
             const int mlp_override = pf_ctrl_mlp_window_rows();
-            const int mlp_win = (mlp_override == 0) ? M : ((mlp_override > 0) ? mlp_override : (ctrl_win * 2));
+            const int mlp_win = (mlp_override == 0) ? M : ((mlp_override > 0) ? mlp_override : ((ctrl_win * 2 > 8192) ? 8192 : (ctrl_win * 2)));
             const bool use_gfc_mlp = (pass_bank_n >= 0 && pass_bank_n <= 4 && num_blocks <= 8 &&
                                       !(ls && ls->loaded) && L.ctrl_down[3] && L.ctrl_forget[3] && L.ctrl_gain[3] &&
                                       !pf_legacy_dm_ctrl_enabled() &&

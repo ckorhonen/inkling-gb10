@@ -135,6 +135,8 @@ struct PrefillScratch {
     uint8_t* d_x_ue8m0;            // [PF_MAX, PF_HIDDEN / 32]
     uint8_t* d_inter_fp8;          // [PF_MAX * PF_TOP_K, PF_INTER]
     uint8_t* d_inter_ue8m0;        // [PF_MAX * PF_TOP_K, PF_INTER / 32]
+    uint32_t* d_nvfp4_tile_done;   // [PF_MOE_WORKLIST_CAP]
+    int nvfp4_tile_done_cap;
 };
 
 void pf_prewarm_cublas(cublasHandle_t cublas, PrefillScratch* pf, cudaStream_t stream);

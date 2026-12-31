@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <type_traits>
+#include "inkling_pf_fused_nvfp4_quant.cuh"
 
 namespace inkling::pf_wgemm {
 
@@ -162,6 +163,7 @@ struct Nvfp4W13Cfg {
 };
 
 // NVFP4 W13+SiTU -> __half [n_pairs, 1152], reading existing LPT worklist (grid = (18, max_tiles)).
+template <bool FUSE_Q = false>
 __global__ void __launch_bounds__(kNT, 2) pf_wgemm_nvfp4_w13_wl_kernel(
     const uint8_t* __restrict__ x_fp4,
     const uint8_t* __restrict__ x_sc,
@@ -174,7 +176,8 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_nvfp4_w13_wl_kernel(
     const uint8_t* __restrict__ w13_scale,
     const float* __restrict__ w13_amax,
     float w13_outer_denom,
-    __half* __restrict__ inter_out
+    __half* __restrict__ inter_out,
+    PfFusedNvfp4QuantArgs fq = {}
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     using C = Nvfp4W13Cfg;
@@ -317,6 +320,14 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_nvfp4_w13_wl_kernel(
         if (n0 / 2 + col >= kInter) continue;
         uint16_t* dst = reinterpret_cast<uint16_t*>(inter_out) + (size_t)(pb + i / cols) * kInter + n0 / 2 + col;
         *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(activated + i);
+    }
+    if constexpr (FUSE_Q) {
+        if (fq.tile_done != nullptr) {
+            __syncthreads();
+            if (pf_fused_nvfp4_claim_last_cta(fq.tile_done, w_idx, fq.n_tiles_n)) {
+                pf_fused_nvfp4_quant_tile<kInter, 8>(inter_out, smem, fq, pb, n);
+            }
+        }
     }
 #endif
 }
@@ -505,9 +516,10 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_mxfp8_w13_wl_kernel(
 inline bool wg_ensure_smem() {
     static int state = 0;
     if (state != 0) return state > 0;
-    cudaError_t e1 = cudaFuncSetAttribute(pf_wgemm_nvfp4_w13_wl_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Nvfp4W13Cfg::SMEM);
+    cudaError_t e1 = cudaFuncSetAttribute(pf_wgemm_nvfp4_w13_wl_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Nvfp4W13Cfg::SMEM);
+    cudaError_t e1f = cudaFuncSetAttribute(pf_wgemm_nvfp4_w13_wl_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Nvfp4W13Cfg::SMEM);
     cudaError_t e2 = cudaFuncSetAttribute(pf_wgemm_mxfp8_w13_wl_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Mxfp8W13Cfg::SMEM);
-    state = (e1 == cudaSuccess && e2 == cudaSuccess) ? 1 : -1;
+    state = (e1 == cudaSuccess && e1f == cudaSuccess && e2 == cudaSuccess) ? 1 : -1;
     if (state < 0) cudaGetLastError();
     return state > 0;
 }
