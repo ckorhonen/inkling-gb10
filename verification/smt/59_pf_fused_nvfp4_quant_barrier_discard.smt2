@@ -1,5 +1,9 @@
-; Theorem 59. Last-CTA election uniqueness, reset exclusivity, 128B L2 discard
-; alignment/disjointness, and 8-warp SMEM staging capacity.
+; Theorem 59. Explicit 18-step serialized atomic counter transition for last-CTA
+; election and self-reset, 128B discard.global.L2 alignment/disjointness, and
+; 8-warp shared-memory staging capacity.
+; Hardware memory-model assumption (outside QF_NIA): CUDA atom.acq_rel.gpu
+; publishes prior sibling CTA writes to tail_bf16/inter_sorted before the
+; winning CTA issues __ldcg and discard.global.L2.
 ; inkling_pf_fused_nvfp4_quant.cuh:80-145, pf_wgemm_w13.cuh:164-165.
 (set-logic QF_NIA)
 (define-const N_TILES_N Int 18)
@@ -13,18 +17,29 @@
 (define-const VEC_BYTES Int 16)
 (define-const SMEM_CAP Int 49152)
 
-; Part 1: distinct arrival ranks from atomicAdd(&tile_done[slot], 1)
-(declare-const c1 Int)
-(declare-const c2 Int)
-(declare-const ord1 Int)
-(declare-const ord2 Int)
-(assert (and (<= 0 c1) (< c1 N_TILES_N)
-             (<= 0 c2) (< c2 N_TILES_N)
-             (<= 0 ord1) (< ord1 N_TILES_N)
-             (<= 0 ord2) (< ord2 N_TILES_N)
-             (=> (distinct c1 c2) (distinct ord1 ord2))))
-(define-fun wins ((o Int)) Bool (= (+ o 1) N_TILES_N))
-(define-fun resets ((o Int)) Bool (wins o))
+; Part 1: Explicit 18-step serialized atomic arrival transition starting at c0 = 0.
+(define-fun step_next ((c Int)) Int (ite (= (+ c 1) N_TILES_N) 0 (+ c 1)))
+(define-fun step_win  ((c Int)) Bool (= (+ c 1) N_TILES_N))
+(declare-const c0  Int)
+(assert (= c0 0))
+(define-fun c1  () Int (step_next c0))
+(define-fun c2  () Int (step_next c1))
+(define-fun c3  () Int (step_next c2))
+(define-fun c4  () Int (step_next c3))
+(define-fun c5  () Int (step_next c4))
+(define-fun c6  () Int (step_next c5))
+(define-fun c7  () Int (step_next c6))
+(define-fun c8  () Int (step_next c7))
+(define-fun c9  () Int (step_next c8))
+(define-fun c10 () Int (step_next c9))
+(define-fun c11 () Int (step_next c10))
+(define-fun c12 () Int (step_next c11))
+(define-fun c13 () Int (step_next c12))
+(define-fun c14 () Int (step_next c13))
+(define-fun c15 () Int (step_next c14))
+(define-fun c16 () Int (step_next c15))
+(define-fun c17 () Int (step_next c16))
+(define-fun c18 () Int (step_next c17))
 
 ; Part 2: 128B-aligned discard.global.L2 intervals across two disjoint tiles
 (declare-const base Int)
@@ -37,7 +52,6 @@
 (assert (and (>= base 0) (= (mod base LINE_BYTES) 0)))
 (assert (and (>= pb1 0) (<= 1 nr1) (<= nr1 128)))
 (assert (and (>= pb2 0) (<= 1 nr2) (<= nr2 128)))
-; Disjoint tile pair ranges: [pb1, pb1 + nr1) and [pb2, pb2 + nr2)
 (assert (or (<= (+ pb1 nr1) pb2) (<= (+ pb2 nr2) pb1)))
 (assert (and (<= 0 row1) (< row1 nr1) (<= 0 lane1) (< lane1 L2_LINES)))
 
@@ -53,10 +67,16 @@
 
 ; REFUTE any safety violation
 (assert (or
-  ; Multiple winners or winner sees incomplete tile or non-winner resets counter
-  (and (distinct c1 c2) (wins ord1) (wins ord2))
-  (and (wins ord1) (distinct (+ ord1 1) N_TILES_N))
-  (and (resets ord1) (not (wins ord1)))
+  ; Any early arrival (0..16) wins
+  (step_win c0)  (step_win c1)  (step_win c2)  (step_win c3)
+  (step_win c4)  (step_win c5)  (step_win c6)  (step_win c7)
+  (step_win c8)  (step_win c9)  (step_win c10) (step_win c11)
+  (step_win c12) (step_win c13) (step_win c14) (step_win c15)
+  (step_win c16)
+  ; Final (18th) arrival fails to win
+  (not (step_win c17))
+  ; Counter is not cleanly reset to 0 for the next launch
+  (distinct c18 0)
   ; Row/discard geometry, alignment, containment, or disjoint-tile overlap
   (distinct ROW_BYTES (* L2_LINES LINE_BYTES))
   (distinct (mod d_start LINE_BYTES) 0)

@@ -5154,13 +5154,14 @@ static int pf_ctrl_window_rows() {
 
 static int pf_ctrl_mlp_window_rows() {
     static const int w = []() {
+        const int def_w = pf_gate_fused_ctrl_enabled() ? -1 : 256;
         const char* env = getenv("INKLING_PF_CTRL_MLP_WINDOW");
-        if (!env || !env[0]) return -1; // default: 2 * pf_ctrl_window_rows()
+        if (!env || !env[0]) return def_w; // default: 256 for GFC=0 (9.03 MiB L2 set), 2*ctrl_win for GFC=1
         char* end = nullptr;
         long v = strtol(env, &end, 10);
-        if (end == env || *end != '\0') return -1;
-        if (v <= 0) return 0; // 0 = full-chunk MLP window (explicit msg-3 regen!)
-        return (v >= 32 && v <= 8192) ? static_cast<int>(v) : -1;
+        if (end == env || *end != '\0' || v < 0) return def_w;
+        if (v == 0) return 0; // 0 = full-chunk MLP window (explicit msg-3 regen!)
+        return (v >= 32 && v <= 8192) ? static_cast<int>(v) : def_w;
     }();
     return w;
 }

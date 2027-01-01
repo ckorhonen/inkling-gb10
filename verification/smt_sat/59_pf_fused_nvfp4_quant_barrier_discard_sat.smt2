@@ -1,13 +1,12 @@
-; Theorem 59 satisfiable premise witness: last CTA wins, disjoint tiles, 128B base.
+; Theorem 59 satisfiable premise witness: full 18-step counter cycle from c0=0
+; returning c18=0, plus disjoint 128B-aligned tiles.
 (set-logic QF_NIA)
 (define-const N_TILES_N Int 18)
 (define-const ROW_BYTES Int 2304)
 (define-const LINE_BYTES Int 128)
 (define-const L2_LINES Int 18)
-(declare-const c1 Int)
-(declare-const c2 Int)
-(declare-const ord1 Int)
-(declare-const ord2 Int)
+(define-fun step_next ((c Int)) Int (ite (= (+ c 1) N_TILES_N) 0 (+ c 1)))
+(declare-const c0 Int)
 (declare-const base Int)
 (declare-const pb1 Int)
 (declare-const nr1 Int)
@@ -15,11 +14,16 @@
 (declare-const nr2 Int)
 (declare-const row1 Int)
 (declare-const lane1 Int)
-(assert (and (= c1 17) (= ord1 17) (= c2 0) (= ord2 0)
+(assert (= c0 0))
+(define-fun c17 () Int
+  (step_next (step_next (step_next (step_next (step_next (step_next
+  (step_next (step_next (step_next (step_next (step_next (step_next
+  (step_next (step_next (step_next (step_next (step_next c0))))))))))))))))))
+(assert (and (= c17 17)
+             (= (step_next c17) 0)
              (= base 4096) (= (mod base LINE_BYTES) 0)
              (= pb1 0) (= nr1 128) (= pb2 128) (= nr2 128)
              (= row1 127) (= lane1 17)
-             (= (+ ord1 1) N_TILES_N)
              (<= (+ pb1 nr1) pb2)
              (= ROW_BYTES (* L2_LINES LINE_BYTES))
              (= (mod (+ base (* (+ pb1 row1) ROW_BYTES) (* lane1 LINE_BYTES)) LINE_BYTES) 0)))

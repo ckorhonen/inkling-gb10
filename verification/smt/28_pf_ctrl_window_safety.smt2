@@ -1,5 +1,5 @@
 ; Theorem 28. Enabled window path, no LoRA, one ordered stream.
-; inkling_runtime.cu:5141-5153,5466-5506,5879-5906.
+; inkling_runtime.cu:5141-5167,5468-5508,5881-5908.
 (set-logic QF_NIA)
 (define-const P Int 8192)
 (define-const H Int 2304)
@@ -51,6 +51,6 @@
                            (ite (and fused (<= b 4) (<= (* 3 w) P)) 3 1)))
             (not (fits D 1 1 1))
             (> aend regen3) (>= regen3 use3) (>= use3 mend)
-            (and (or (= w 192) (= w 256)) (= o (- 1)) (not fused)
+            (and (or (= w 192) (= w 256)) (or (= o (- 1)) (= o 256)) (not fused)
                  (or (> (ws A 6) 25165824) (> (ws D 2) 25165824)))))
 (check-sat)

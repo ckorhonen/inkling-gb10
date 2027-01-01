@@ -516,18 +516,28 @@ __global__ void __launch_bounds__(kNT, 2) pf_wgemm_mxfp8_w13_wl_kernel(
 #endif
 }
 
+inline bool wg_is_smem_cap_error(cudaError_t e) {
+    return e == cudaErrorInvalidValue || e == cudaErrorNotSupported || e == cudaErrorUnsupportedLimit;
+}
+
 inline bool wg_ensure_smem_mxfp8() {
     static std::atomic<int> state{0};
     int s = state.load(std::memory_order_acquire);
     if (s != 0) return s > 0;
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
     cudaError_t e2 = cudaFuncSetAttribute(
         pf_wgemm_mxfp8_w13_wl_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         Mxfp8W13Cfg::SMEM);
-    if (e2 != cudaSuccess) cudaGetLastError();
-    int next = (e2 == cudaSuccess) ? 1 : -1;
-    state.store(next, std::memory_order_release);
-    return next > 0;
+    if (e2 == cudaSuccess) {
+        state.store(1, std::memory_order_release);
+        return true;
+    }
+    if (wg_is_smem_cap_error(e2)) {
+        cudaGetLastError();
+        state.store(-1, std::memory_order_release);
+    }
+    return false;
 }
 
 inline bool wg_ensure_smem_nvfp4(bool fused) {
@@ -536,6 +546,7 @@ inline bool wg_ensure_smem_nvfp4(bool fused) {
     std::atomic<int>& state = fused ? state_fused : state_unfused;
     int s = state.load(std::memory_order_acquire);
     if (s != 0) return s > 0;
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
     cudaError_t err = fused
         ? cudaFuncSetAttribute(
               pf_wgemm_nvfp4_w13_wl_kernel<true>,
@@ -545,10 +556,15 @@ inline bool wg_ensure_smem_nvfp4(bool fused) {
               pf_wgemm_nvfp4_w13_wl_kernel<false>,
               cudaFuncAttributeMaxDynamicSharedMemorySize,
               Nvfp4W13Cfg::SMEM);
-    if (err != cudaSuccess) cudaGetLastError();
-    int next = (err == cudaSuccess) ? 1 : -1;
-    state.store(next, std::memory_order_release);
-    return next > 0;
+    if (err == cudaSuccess) {
+        state.store(1, std::memory_order_release);
+        return true;
+    }
+    if (wg_is_smem_cap_error(err)) {
+        cudaGetLastError();
+        state.store(-1, std::memory_order_release);
+    }
+    return false;
 }
 
 inline bool wg_ensure_smem() {

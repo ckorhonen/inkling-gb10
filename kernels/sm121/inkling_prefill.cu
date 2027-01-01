@@ -4820,6 +4820,10 @@ int pf_run_moe_layer_pal4(
                 const bool use_wg_mx = wg_w13_mx && bm128 && w13_fp4 && w13_scale &&
                                        pf->d_x_fp8 && pf->d_x_ue8m0 && pf->d_inter_sorted &&
                                        pf_wgemm::wg_ensure_smem_mxfp8();
+                if (!use_wg_mx) {
+                    cudaError_t mx_aerr = cudaPeekAtLastError();
+                    if (mx_aerr != cudaSuccess) return -static_cast<int>(mx_aerr);
+                }
                 {
                     ScopedEventTimer _t(_prof, stream, PFP_MOE_MXFP8_W13);
                     pf_quant_to_mxfp8_row_kernel<__nv_bfloat16, PF_HIDDEN><<<M, 128, 0, stream>>>(
@@ -5032,38 +5036,44 @@ int pf_run_moe_layer_pal4(
                         bool launched_wg = false;
                         if (wg_w13_nv && bm128 && w13_fp4 && w13_scale &&
                             pf->d_x_fp4 && pf->d_x_sc && pf->d_x_rscale && pf->d_inter_sorted) {
+                            cudaError_t wg_prior = cudaPeekAtLastError();
+                            if (wg_prior != cudaSuccess) return -static_cast<int>(wg_prior);
                             const bool want_fuse_q = wg_fq_en && pf->d_inter_fp4 && pf->d_inter_sc && pf->d_inter_rscale &&
                                                      max_tiles <= PF_MOE_WORKLIST_CAP && pf_wgemm::Nvfp4W13Cfg::SMEM >= 18432;
-                            if (want_fuse_q && pf_wgemm::wg_ensure_smem_nvfp4(true)) {
-                                if (!pf->d_nvfp4_tile_done) {
-                                    cudaError_t prior = cudaPeekAtLastError();
-                                    if (prior != cudaSuccess) return -static_cast<int>(prior);
-                                    size_t bytes = (size_t)PF_MOE_WORKLIST_CAP * sizeof(uint32_t);
-                                    cudaError_t merr = cudaMalloc(&pf->d_nvfp4_tile_done, bytes);
-                                    if (merr == cudaSuccess) {
-                                        cudaError_t serr = cudaMemsetAsync(pf->d_nvfp4_tile_done, 0, bytes, stream);
-                                        if (serr == cudaSuccess) {
-                                            pf->nvfp4_tile_done_cap = PF_MOE_WORKLIST_CAP;
+                            if (want_fuse_q) {
+                                bool fq_attr_ok = pf_wgemm::wg_ensure_smem_nvfp4(true);
+                                if (!fq_attr_ok) {
+                                    cudaError_t aerr = cudaPeekAtLastError();
+                                    if (aerr != cudaSuccess) return -static_cast<int>(aerr);
+                                } else {
+                                    if (!pf->d_nvfp4_tile_done) {
+                                        size_t bytes = (size_t)PF_MOE_WORKLIST_CAP * sizeof(uint32_t);
+                                        cudaError_t merr = cudaMalloc(&pf->d_nvfp4_tile_done, bytes);
+                                        if (merr == cudaSuccess) {
+                                            cudaError_t serr = cudaMemsetAsync(pf->d_nvfp4_tile_done, 0, bytes, stream);
+                                            if (serr == cudaSuccess) {
+                                                pf->nvfp4_tile_done_cap = PF_MOE_WORKLIST_CAP;
+                                            } else {
+                                                cudaFree(pf->d_nvfp4_tile_done);
+                                                pf->d_nvfp4_tile_done = nullptr;
+                                                return -static_cast<int>(serr);
+                                            }
+                                        } else if (merr == cudaErrorMemoryAllocation) {
+                                            cudaGetLastError();
                                         } else {
-                                            cudaFree(pf->d_nvfp4_tile_done);
-                                            pf->d_nvfp4_tile_done = nullptr;
-                                            return -static_cast<int>(serr);
+                                            return -static_cast<int>(merr);
                                         }
-                                    } else if (merr == cudaErrorMemoryAllocation) {
-                                        cudaGetLastError();
-                                    } else {
-                                        return -static_cast<int>(merr);
                                     }
-                                }
-                                if (pf->d_nvfp4_tile_done && pf->nvfp4_tile_done_cap >= max_tiles) {
-                                    fq_args.tile_done = pf->d_nvfp4_tile_done;
-                                    fq_args.inter_fp4 = pf->d_inter_fp4;
-                                    fq_args.inter_sc = pf->d_inter_sc;
-                                    fq_args.inter_rscale = pf->d_inter_rscale;
-                                    fq_args.use_46 = use_46;
-                                    fq_args.n_tiles_n = static_cast<int>(g_w13.x);
-                                    fq_args.discard_l2 = ((reinterpret_cast<uintptr_t>(pf->d_inter_sorted) & 127u) == 0u) ? wg_fq_discard : 0;
-                                    did_fuse_q = true;
+                                    if (pf->d_nvfp4_tile_done && pf->nvfp4_tile_done_cap >= max_tiles) {
+                                        fq_args.tile_done = pf->d_nvfp4_tile_done;
+                                        fq_args.inter_fp4 = pf->d_inter_fp4;
+                                        fq_args.inter_sc = pf->d_inter_sc;
+                                        fq_args.inter_rscale = pf->d_inter_rscale;
+                                        fq_args.use_46 = use_46;
+                                        fq_args.n_tiles_n = static_cast<int>(g_w13.x);
+                                        fq_args.discard_l2 = ((reinterpret_cast<uintptr_t>(pf->d_inter_sorted) & 127u) == 0u) ? wg_fq_discard : 0;
+                                        did_fuse_q = true;
+                                    }
                                 }
                             }
                             if (did_fuse_q) {
@@ -5075,17 +5085,23 @@ int pf_run_moe_layer_pal4(
                                 cudaError_t fq_err = cudaGetLastError();
                                 if (fq_err != cudaSuccess) return -static_cast<int>(fq_err);
                                 launched_wg = true;
-                            } else if (pf_wgemm::wg_ensure_smem_nvfp4(false)) {
-                                pf_wgemm::pf_wgemm_nvfp4_w13_wl_kernel<false><<<g_w13, pf_wgemm::kNT, pf_wgemm::Nvfp4W13Cfg::SMEM, stream>>>(
-                                    pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
-                                    pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
-                                    w13_fp4, w13_scale, w13_amax, w13_outer_denom,
-                                    reinterpret_cast<__half*>(pf->d_inter_sorted));
-                                launched_wg = true;
+                            } else {
+                                bool unf_attr_ok = pf_wgemm::wg_ensure_smem_nvfp4(false);
+                                if (!unf_attr_ok) {
+                                    cudaError_t aerr = cudaPeekAtLastError();
+                                    if (aerr != cudaSuccess) return -static_cast<int>(aerr);
+                                } else {
+                                    pf_wgemm::pf_wgemm_nvfp4_w13_wl_kernel<false><<<g_w13, pf_wgemm::kNT, pf_wgemm::Nvfp4W13Cfg::SMEM, stream>>>(
+                                        pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
+                                        pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
+                                        w13_fp4, w13_scale, w13_amax, w13_outer_denom,
+                                        reinterpret_cast<__half*>(pf->d_inter_sorted));
+                                    launched_wg = true;
+                                }
                             }
                         }
-                        if (launched_wg) {
-                        } else if (use_ldm_w13 && do_w13_t) {
+                        if (!launched_wg) {
+                        if (use_ldm_w13 && do_w13_t) {
                             pf_nvfp4_tc_128x256_ldm_w13_wl_kernel<true, true><<<g_w13_256, 512, kNvfp4Bn256LdmSmem, stream>>>(
                                 pf->d_x_fp4, pf->d_x_sc, pf->d_x_rscale,
                                 pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
@@ -5121,6 +5137,7 @@ int pf_run_moe_layer_pal4(
                                 pf->d_exp_offsets, pf->d_exp_tokens, pf->d_moe_worklist, pf->d_moe_num_tiles,
                                 w13_fp4, nullptr, w13_pal4->d_pal, w13_pal4->d_nibbles, w13_pal4->d_row_esc_off, w13_pal4->d_esc_pairs,
                                 w13_amax, w13_outer_denom, pf->d_inter_sorted);
+                        }
                         }
                     }
                     if (!did_fuse_q) {
@@ -8151,6 +8168,9 @@ void launch_pf_sconv4_residual_add_parallel(
     pf_sconv4_update_state_kernel<<<(C + 255) / 256, 256, 0, stream>>>(cur, state, M, C);
 }
 
+// Precondition: ckpt_state == nullptr || ckpt_m == M (enforced by caller guard in
+// inkling_runtime.cu:5973-5980), because the fused kernel writes only the last min(M, 3)
+// rows to tail_bf16.
 void launch_pf_fused_moe_reduce_sconv4_res(
     const __nv_bfloat16* y_slots, const float* top8_w,
     const __nv_bfloat16* w_stat, float* state,
